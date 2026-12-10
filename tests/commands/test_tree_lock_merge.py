@@ -130,6 +130,15 @@ def _branch_adding(root: Path, branch: str, rel: str, *, start: str) -> None:
     _commit(root, f"add {rel}")
 
 
+def _branch_removing(root: Path, branch: str, rel: str, *, start: str) -> None:
+    """Branch off *start*, delete *rel*, re-snapshot and commit."""
+    _git(root, "checkout", "-q", "-b", branch, start)
+    _git(root, "rm", "-q", rel)
+    _snapshot()
+    _git(root, "add", "-A")
+    _commit(root, f"remove {rel}")
+
+
 def _merge(root: Path, other: str) -> subprocess.CompletedProcess[str]:
     return _git(root, "-c", "commit.gpgsign=false", "merge", "--no-edit", other, check=False)
 
@@ -141,7 +150,7 @@ def _lock_lines(root: Path) -> list[str]:
 def test_parallel_branches_adding_files_in_different_dirs_merge_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    base = ["a/", "a/x.py", "b/", "b/y.py"]
+    base = ["a/x.py", "b/y.py"]
     left, right = _pick_pair(base, _names("a/new{n}.py"), _names("b/new{n}.py"), same_gap=False)
     assert _gap(base, left) != _gap(base, right)
     monkeypatch.chdir(tmp_path)
@@ -186,7 +195,7 @@ def test_noop_resnapshot_branch_merges_cleanly(
 def test_neighbouring_new_files_merge_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    base = ["notes/", "notes/0001.md"]
+    base = ["notes/0001.md"]
     candidates = _names("notes/{n:04d}.md")[1:]
     left, right = _pick_pair(base, candidates, candidates, same_gap=False)
     assert _gap(base, left) != _gap(base, right)
@@ -204,7 +213,7 @@ def test_neighbouring_new_files_merge_cleanly(
 
 def _diverge_at_same_spot(root: Path, *, driver: bool) -> subprocess.CompletedProcess[str]:
     """Merge two branches whose new lock lines share one insertion point."""
-    base = ["notes/", "notes/0001.md"]
+    base = ["notes/0001.md"]
     candidates = _names("notes/{n:04d}.md")[1:]
     left, right = _pick_pair(base, candidates, candidates, same_gap=True)
     assert _gap(base, left) == _gap(base, right)
@@ -231,5 +240,40 @@ def test_merge_driver_resolves_same_spot_insertions(
     monkeypatch.chdir(tmp_path)
     result = _diverge_at_same_spot(tmp_path, driver=True)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert not any(line.startswith(("<<<<<<<", ">>>>>>>")) for line in _lock_lines(tmp_path))
+    assert _check_strict() == 0
+
+
+def test_branches_deleting_different_children_leave_no_stale_directory_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _base_repo(tmp_path, ["d/x", "d/y", "keep.py"], driver=True)
+    _branch_removing(tmp_path, "one", "d/x", start="main")
+    _branch_removing(tmp_path, "two", "d/y", start="main")
+    _git(tmp_path, "checkout", "-q", "one")
+
+    result = _merge(tmp_path, "two")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (tmp_path / "d").exists()
+    assert not any(line.startswith(("<<<<<<<", ">>>>>>>")) for line in _lock_lines(tmp_path))
+    assert _check_strict() == 0
+
+
+def test_branch_removing_a_directory_merges_with_a_branch_adding_a_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _base_repo(tmp_path, ["d/x", "keep.py"], driver=True)
+    _branch_removing(tmp_path, "one", "d/x", start="main")
+    _branch_adding(tmp_path, "two", "d/y", start="main")
+    _git(tmp_path, "checkout", "-q", "one")
+
+    result = _merge(tmp_path, "two")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "d" / "y").exists()
+    assert not (tmp_path / "d" / "x").exists()
     assert not any(line.startswith(("<<<<<<<", ">>>>>>>")) for line in _lock_lines(tmp_path))
     assert _check_strict() == 0

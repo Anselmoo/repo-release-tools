@@ -121,9 +121,7 @@ def test_snapshot_from_subdirectory_root(tmp_path: Path, monkeypatch: pytest.Mon
 
     lock = tmp_path / "src" / LOCK_REL
     data = tomllib.loads(lock.read_text(encoding="utf-8"))
-    assert data["snapshot"]["paths"] == sorted(
-        ["app.py", "pkg/", "pkg/mod.py"], key=tree_lock_sort_key
-    )
+    assert data["snapshot"]["paths"] == sorted(["app.py", "pkg/mod.py"], key=tree_lock_sort_key)
 
 
 def test_max_depth_keeps_directories_with_deep_tracked_files(
@@ -138,6 +136,46 @@ def test_max_depth_keeps_directories_with_deep_tracked_files(
     assert _lock_paths(tmp_path) == ["a/"]
 
 
+def test_snapshot_lists_leaves_only_and_counts_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["d/x", "d/y", "top.py"])
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(snapshot=True)) == 0
+
+    assert _lock_paths(tmp_path) == sorted(["d/x", "d/y", "top.py"], key=tree_lock_sort_key)
+    assert "Tree snapshot written to .rrt/tree.lock.toml (3 entries)" in capsys.readouterr().out
+
+
+def test_check_passes_for_a_lock_that_still_lists_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, ["d/x"])
+    (tmp_path / ".rrt").mkdir()
+    (tmp_path / LOCK_REL).write_text(
+        '[meta]\nschema = 2\n\n[snapshot]\npaths = ["d/", "d/x"]\n', encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(check=True, strict=True)) == 0
+
+
+def test_snapshot_rewrites_a_lock_that_lists_directories_as_leaves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, ["d/x"])
+    (tmp_path / ".rrt").mkdir()
+    (tmp_path / LOCK_REL).write_text(
+        '[meta]\nschema = 2\n\n[snapshot]\npaths = ["d/", "d/x"]\n', encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(snapshot=True)) == 0
+
+    assert _lock_paths(tmp_path) == ["d/x"]
+
+
 def test_dirs_only_snapshot_lists_tracked_directories(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -147,7 +185,7 @@ def test_dirs_only_snapshot_lists_tracked_directories(
 
     assert tree.cmd_tree(_args(snapshot=True, dirs_only=True)) == 0
 
-    assert _lock_paths(tmp_path) == sorted(["a/", "a/b/"], key=tree_lock_sort_key)
+    assert _lock_paths(tmp_path) == ["a/b/"]
 
 
 def test_check_reports_added_path(
@@ -264,7 +302,7 @@ def test_non_git_directory_uses_filesystem_walk(
 
     assert tree.cmd_tree(_args(snapshot=True)) == 0
 
-    assert _lock_paths(tmp_path) == sorted(["a.py", "pkg/", "pkg/b.py"], key=tree_lock_sort_key)
+    assert _lock_paths(tmp_path) == sorted(["a.py", "pkg/b.py"], key=tree_lock_sort_key)
 
 
 def test_lock_paths_gitlink_directory_is_kept() -> None:
@@ -277,16 +315,8 @@ def test_lock_paths_gitlink_directory_is_kept() -> None:
 def test_lock_paths_without_tracked_keeps_everything() -> None:
     entries: list[tree.TreeEntry] = [("d", True, [("f", False, None)]), ("g", False, None)]
     root = Path("/repo")
-    assert tree._lock_paths(entries, root=root, repo_root=None, tracked=None) == [
-        "d/",
-        "d/f",
-        "g",
-    ]
-    assert tree._lock_paths(entries, root=root, repo_root=root, tracked=None) == [
-        "d/",
-        "d/f",
-        "g",
-    ]
+    assert tree._lock_paths(entries, root=root, repo_root=None, tracked=None) == ["d/f", "g"]
+    assert tree._lock_paths(entries, root=root, repo_root=root, tracked=None) == ["d/f", "g"]
 
 
 def test_lock_paths_root_outside_repo_keeps_everything() -> None:

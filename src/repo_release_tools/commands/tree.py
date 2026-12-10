@@ -100,6 +100,8 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
 - Rich formatting is optional and never required for baseline output.
 - `--snapshot` records only git-tracked paths (the index, so staged new
     files count), and untracked or ignored files never appear in the lock.
+- The lock lists leaves only: a directory is implied by the paths beneath it
+    and has its own line only when nothing beneath it is recorded.
 - The lock holds paths in a stable hash order, not alphabetical, with no
     timestamps. It is rewritten only when that list changes.
 - A merge conflict in `.rrt/tree.lock.toml` is resolved by re-running
@@ -160,6 +162,7 @@ from repo_release_tools.state import (
     rrt_dir,
     tree_lock_is_current,
     tree_lock_is_legacy,
+    tree_lock_leaves,
     tree_lock_path,
     tree_manifest_gz_path,
     tree_manifest_path,
@@ -573,7 +576,9 @@ def _lock_paths(
     path, so untracked and ignored files never reach the lock. Without
     *tracked* (no git, or git failed) every walked entry is kept. Paths that
     cannot be encoded as UTF-8 (non-UTF-8 file names) are always dropped,
-    because they cannot be written to a TOML lock.
+    because they cannot be written to a TOML lock. The survivors are reduced to
+    leaves by :func:`~repo_release_tools.state.tree_lock_leaves`, so ancestor
+    directories are implied and never listed.
 
     Args:
         entries: The walked tree model.
@@ -583,12 +588,12 @@ def _lock_paths(
         warnings: Collects one message naming how many non-UTF-8 paths were skipped.
 
     Returns:
-        The kept paths in walk order.
+        The kept leaves in path order.
     """
     flat = _flatten_lock_paths(entries)
     if tracked is not None and repo_root is not None:
         flat = _filter_tracked(flat, root=root, repo_root=repo_root, tracked=tracked)
-    return _encodable_paths(flat, warnings)
+    return tree_lock_leaves(_encodable_paths(flat, warnings))
 
 
 def _entry_count(entries: list[TreeEntry]) -> int:

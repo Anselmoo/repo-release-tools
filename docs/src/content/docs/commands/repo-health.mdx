@@ -1995,6 +1995,8 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
 - Rich formatting is optional and never required for baseline output.
 - `--snapshot` records only git-tracked paths (the index, so staged new
     files count), and untracked or ignored files never appear in the lock.
+- The lock lists leaves only: a directory is implied by the paths beneath it
+    and has its own line only when nothing beneath it is recorded.
 - The lock holds paths in a stable hash order, not alphabetical, with no
     timestamps. It is rewritten only when that list changes.
 - A merge conflict in `.rrt/tree.lock.toml` is resolved by re-running

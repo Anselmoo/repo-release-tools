@@ -319,6 +319,35 @@ def tree_lock_sort_key(path: str) -> tuple[str, str]:
     return (hashlib.sha256(path.encode("utf-8")).hexdigest(), path)
 
 
+def tree_lock_leaves(paths: Iterable[str]) -> list[str]:
+    """Reduce *paths* to the leaves the tree lock stores.
+
+    A path is a leaf when no other path lies beneath it. Ancestor directories
+    are implied by their descendants, so the lock never lists them. Two
+    branches that delete different children of one directory then change
+    different lines, and a branch that removes a directory while another adds
+    a file below it does not leave a stale directory line behind. Files,
+    submodule gitlinks, ``--dirs-only`` leaf directories and directories cut
+    off by ``--max-depth`` are all leaves.
+
+    Snapshot, check, summary and the merge driver all use this one rule.
+
+    Args:
+        paths: Repository-relative tree entries; directories end in ``/``.
+
+    Returns:
+        The leaves, unique and in path order.
+    """
+    unique = set(paths)
+    ancestors = {
+        path[: index + 1]
+        for path in unique
+        for index, char in enumerate(path)
+        if char == "/" and index + 1 < len(path)
+    }
+    return sorted(unique - ancestors)
+
+
 def render_tree_lock(paths: Iterable[str]) -> str:
     """Render the schema-2 tree lock for *paths* as deterministic TOML.
 
@@ -330,6 +359,8 @@ def render_tree_lock(paths: Iterable[str]) -> str:
 
     Args:
         paths: Repository-relative tree entries; directories end in ``/``.
+            Pass leaves (see :func:`tree_lock_leaves`); this function writes
+            exactly what it is given.
 
     Returns:
         The lock text, ending in a single newline. An empty input renders
@@ -410,7 +441,9 @@ def merge_tree_lock_paths(base: set[str], ours: set[str], theirs: set[str]) -> l
     A path survives when every side still has it, or when either side added
     it relative to the base. A path one side deleted therefore stays
     deleted, and a path both sides added appears once. An add/add merge
-    passes an empty *base*.
+    passes an empty *base*. Every input and the result are reduced to leaves
+    with :func:`tree_lock_leaves`, so a directory that gained a child on the
+    other side is not kept as a leaf of its own.
 
     Args:
         base: Paths in the common ancestor lock.
@@ -418,10 +451,11 @@ def merge_tree_lock_paths(base: set[str], ours: set[str], theirs: set[str]) -> l
         theirs: Paths in the merged-in branch's lock.
 
     Returns:
-        The merged paths, sorted and unique. Pass them to
+        The merged leaves, sorted and unique. Pass them to
         :func:`render_tree_lock`, which applies the lock's own line order.
     """
-    return sorted((base & ours & theirs) | (ours - base) | (theirs - base))
+    base, ours, theirs = (set(tree_lock_leaves(side)) for side in (base, ours, theirs))
+    return tree_lock_leaves((base & ours & theirs) | (ours - base) | (theirs - base))
 
 
 def tree_lock_is_legacy(data: dict[str, Any]) -> bool:
@@ -442,8 +476,9 @@ def tree_lock_summary(data: dict[str, Any]) -> dict[str, Any]:
         legacy lock, ``0`` for an empty dict), ``entry_count`` (``int`` or
         ``None``), ``tree_hash`` (``str`` or ``None``) and ``paths``
         (``list[str]`` in lock (hash) order for schema 2, otherwise ``None``).
-        For schema 2 the paths are de-duplicated, and the count and hash are
-        derived from them in that order, so the hash ignores file order.
+        For schema 2 the paths are reduced to leaves by
+        :func:`tree_lock_leaves`, so ``entry_count`` is the number of leaves.
+        The hash is derived from them in lock order and ignores file order.
     """
     if not data:
         return {"schema": 0, "entry_count": None, "tree_hash": None, "paths": None}
@@ -464,7 +499,7 @@ def tree_lock_summary(data: dict[str, Any]) -> dict[str, Any]:
             "tree_hash": None,
             "paths": None,
         }
-    paths = sorted({str(item) for item in raw_paths}, key=tree_lock_sort_key)
+    paths = sorted(tree_lock_leaves(str(item) for item in raw_paths), key=tree_lock_sort_key)
     return {
         "schema": data["meta"]["schema"],
         "entry_count": len(paths),
@@ -496,8 +531,10 @@ def tree_lock_is_current(
 
     A schema-2 lock is compared as a set of ``tree_meta["paths"]``; a legacy
     lock is compared by ``tree_meta["tree_hash"]`` and ``entry_count`` (the
-    unfiltered walk). Line order and duplicate lines are not compared; the
-    next ``rrt tree --snapshot`` restores the canonical order.
+    unfiltered walk). Both path lists are reduced to leaves first, so a lock
+    that still lists directory lines passes while its leaves are unchanged.
+    Line order and duplicate lines are not compared; the next
+    ``rrt tree --snapshot`` restores the canonical form.
 
     Returns ``(is_current, list_of_drift_messages)``.
     """
@@ -507,7 +544,8 @@ def tree_lock_is_current(
     locked_paths = tree_lock_summary(current)["paths"]
     if locked_paths is None:
         return (False, ["Tree snapshot not found in lockfile"])
-    drifted = _tree_lock_path_drift(locked_paths, [str(p) for p in tree_meta["paths"]])
+    current_paths = tree_lock_leaves(str(p) for p in tree_meta["paths"])
+    drifted = _tree_lock_path_drift(locked_paths, current_paths)
     return (not drifted, drifted)
 
 

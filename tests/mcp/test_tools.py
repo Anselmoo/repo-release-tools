@@ -385,13 +385,25 @@ def test_rrt_tree_data(tmp_path: Path) -> None:
 def test_rrt_tree_schema2_includes_summary(tmp_path: Path) -> None:
     tools = _lock_tools(tmp_path)
     ctx = _ctx(tmp_path)
-    lock = {"meta": {"schema": 2}, "snapshot": {"paths": ["a/", "a/b.py"]}}
+    lock = {"meta": {"schema": 2}, "snapshot": {"paths": ["a/b.py", "c.py"]}}
     with patch("repo_release_tools.state.read_lock", return_value=lock):
         result = tools["rrt_tree"](ctx)
     assert result["snapshot"] == lock["snapshot"]
     assert result["summary"]["schema"] == 2
     assert result["summary"]["entry_count"] == 2
-    assert sorted(result["summary"]["paths"]) == ["a/", "a/b.py"]
+    assert sorted(result["summary"]["paths"]) == ["a/b.py", "c.py"]
+
+
+def test_rrt_tree_schema2_summary_counts_leaves_of_a_lock_with_directory_lines(
+    tmp_path: Path,
+) -> None:
+    tools = _lock_tools(tmp_path)
+    ctx = _ctx(tmp_path)
+    lock = {"meta": {"schema": 2}, "snapshot": {"paths": ["a/", "a/b.py"]}}
+    with patch("repo_release_tools.state.read_lock", return_value=lock):
+        result = tools["rrt_tree"](ctx)
+    assert result["summary"]["entry_count"] == 1
+    assert result["summary"]["paths"] == ["a/b.py"]
 
 
 def test_rrt_tree_legacy_summary_uses_stored_values(tmp_path: Path) -> None:

@@ -28,7 +28,7 @@ pytestmark = pytest.mark.mcp
 
 SCHEMA2_TREE: dict[str, Any] = {
     "meta": {"schema": 2},
-    "snapshot": {"paths": ["a/", "a/b.py"]},
+    "snapshot": {"paths": ["a/b.py", "c.py"]},
 }
 LEGACY_TREE: dict[str, Any] = {
     "snapshot": {"tree_hash": "deadbeef12345678", "entry_count": 42, "updated_at": "2024-01-01"}

@@ -14,10 +14,12 @@ from repo_release_tools import state
 from repo_release_tools.state import (
     TREE_LOCK_SCHEMA,
     hash_content,
+    merge_tree_lock_paths,
     read_lock,
     render_tree_lock,
     tree_lock_is_current,
     tree_lock_is_legacy,
+    tree_lock_leaves,
     tree_lock_sort_key,
     tree_lock_summary,
     write_tree_lock,
@@ -328,3 +330,62 @@ def test_render_tree_lock_escapes_control_characters_and_round_trips() -> None:
     paths = ["cr\rname", "tab\tname", "ctl\x01name", "del\x7fname", "nl\nname"]
     parsed = tomllib.loads(render_tree_lock(paths))
     assert parsed["snapshot"]["paths"] == sorted(paths, key=tree_lock_sort_key)
+
+
+def test_leaves_drop_every_ancestor_directory() -> None:
+    paths = ["a/", "a/b/", "a/b/c.py", "a/d.py", "e/", "f.py"]
+    assert tree_lock_leaves(paths) == ["a/b/c.py", "a/d.py", "e/", "f.py"]
+
+
+def test_leaves_keep_files_and_childless_directories() -> None:
+    assert tree_lock_leaves(["x/", "y.py", "z/w/"]) == ["x/", "y.py", "z/w/"]
+
+
+def test_leaves_deduplicate_and_sort() -> None:
+    assert tree_lock_leaves(["b", "a", "b"]) == ["a", "b"]
+    assert tree_lock_leaves([]) == []
+
+
+def test_leaves_are_idempotent() -> None:
+    paths = ["a/", "a/b/", "a/b/c.py", "e/"]
+    once = tree_lock_leaves(paths)
+    assert tree_lock_leaves(once) == once
+
+
+def test_leaves_do_not_treat_a_name_prefix_as_an_ancestor() -> None:
+    assert tree_lock_leaves(["ab/", "a/x"]) == ["a/x", "ab/"]
+    assert tree_lock_leaves(["a.py", "a/x"]) == ["a.py", "a/x"]
+
+
+def test_summary_counts_leaves_of_a_lock_that_lists_directories() -> None:
+    data = {"meta": {"schema": 2}, "snapshot": {"paths": ["d/", "d/x", "d/y", "e/"]}}
+    summary = tree_lock_summary(data)
+    leaves = sorted(["d/x", "d/y", "e/"], key=tree_lock_sort_key)
+    assert summary["paths"] == leaves
+    assert summary["entry_count"] == 3
+    assert summary["tree_hash"] == hash_content("\n".join(leaves))
+
+
+def test_is_current_compares_leaf_sets_on_both_sides(tmp_path: Path) -> None:
+    lock = tmp_path / "tree.lock.toml"
+    lock.write_text('[meta]\nschema = 2\n\n[snapshot]\npaths = ["d/", "d/x"]\n', encoding="utf-8")
+    assert tree_lock_is_current(lock, {"paths": ["d/x"]}) == (True, [])
+    assert tree_lock_is_current(lock, {"paths": ["d/", "d/x"]}) == (True, [])
+
+
+def test_merge_when_each_side_deletes_a_different_child() -> None:
+    base = {"d/x", "d/y"}
+    assert merge_tree_lock_paths(base, {"d/y"}, {"d/x"}) == []
+
+
+def test_merge_when_one_side_removes_the_directory_and_the_other_adds_a_child() -> None:
+    assert merge_tree_lock_paths({"d/x"}, set(), {"d/x", "d/y"}) == ["d/y"]
+
+
+def test_merge_reduces_old_format_locks_that_list_directories() -> None:
+    base = {"d/", "d/x", "d/y"}
+    assert merge_tree_lock_paths(base, {"d/", "d/y"}, {"d/", "d/x"}) == []
+
+
+def test_merge_drops_a_directory_that_gained_a_child_on_the_other_side() -> None:
+    assert merge_tree_lock_paths(set(), {"a/"}, {"a/c/"}) == ["a/c/"]
