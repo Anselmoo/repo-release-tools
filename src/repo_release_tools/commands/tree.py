@@ -584,6 +584,30 @@ def _lock_paths(
     return tree_lock_leaves(_encodable_paths(flat, warnings))
 
 
+def _collect_lock_paths(
+    entries: list[TreeEntry], root: Path, repo_root: Path | None, warnings: list[str]
+) -> list[str]:
+    """Read the git index and return the lock paths for a snapshot or a check.
+
+    The index is read here and only here, so plain rendering and ``--inject``
+    never pay for it.
+
+    Args:
+        entries: The walked tree model.
+        root: The traversal root.
+        repo_root: Git work-tree root, or ``None`` outside git.
+        warnings: Receives a message when ``git ls-files`` failed and, through
+            :func:`_lock_paths`, one for skipped non-UTF-8 names.
+
+    Returns:
+        The leaf paths stored in the tree lock.
+    """
+    tracked = git.tracked_paths(repo_root) if repo_root is not None else None
+    if repo_root is not None and tracked is None:
+        warnings.append(_GIT_LS_FILES_FAILED)
+    return _lock_paths(entries, root=root, repo_root=repo_root, tracked=tracked, warnings=warnings)
+
+
 def _entry_count(entries: list[TreeEntry]) -> int:
     """Count all rendered entries recursively."""
     total = 0
@@ -1270,13 +1294,12 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
         p.warn(render_warning)
 
     entry_count = _entry_count(entries)
-    tracked = git.tracked_paths(repo_root) if repo_root is not None else None
+    do_snapshot: bool = opts.snapshot
+    do_check: bool = opts.check
     lock_warnings: list[str] = []
-    if repo_root is not None and tracked is None:
-        lock_warnings.append(_GIT_LS_FILES_FAILED)
-    lock_paths = _lock_paths(
-        entries, root=root, repo_root=repo_root, tracked=tracked, warnings=lock_warnings
-    )
+    lock_paths: list[str] = []
+    if do_snapshot or do_check:
+        lock_paths = _collect_lock_paths(entries, root, repo_root, lock_warnings)
     tree_meta = {
         "entry_count": entry_count,
         "tree_hash": hash_content(_canonical_entry_repr(entries)),
@@ -1302,8 +1325,6 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
         )
         return 1
 
-    do_snapshot: bool = opts.snapshot
-    do_check: bool = opts.check
     strict: bool = opts.strict
     do_manifest: bool = opts.manifest
     do_compressed: bool = opts.compressed

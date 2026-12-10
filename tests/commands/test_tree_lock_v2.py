@@ -781,3 +781,53 @@ def test_batch_ignored_matches_byte_and_non_ascii_names_in_a_real_repo(tmp_path:
     ignored = tree._batch_ignored_by_git(names, repo_root=tmp_path)
 
     assert ignored == {byte_name, "café.txt", "plain.txt", "has space.txt"}
+
+
+def _spy_tracked_paths(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    calls: list[Path] = []
+    real = git.tracked_paths
+
+    def spy(repo_root: Path) -> set[str] | None:
+        calls.append(repo_root)
+        return real(repo_root)
+
+    monkeypatch.setattr(git, "tracked_paths", spy)
+    return calls
+
+
+@pytest.mark.parametrize("mode", ["render", "json", "output", "inject"])
+def test_plain_rendering_and_inject_never_read_the_git_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    _repo(tmp_path, ["a.py", "sub/b.py"])
+    (tmp_path / "doc.md").write_text(
+        "<!-- rrt:auto:start:tree -->\n<!-- rrt:auto:end:tree -->\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    calls = _spy_tracked_paths(monkeypatch)
+    variants: dict[str, dict[str, object]] = {
+        "render": {},
+        "json": {"format": "json"},
+        "output": {"output": str(tmp_path / "out.txt")},
+        "inject": {"inject": "doc.md", "anchor": "tree"},
+    }
+    overrides = variants[mode]
+
+    assert tree.cmd_tree(_args(**overrides)) == 0
+
+    assert calls == []
+
+
+@pytest.mark.parametrize("flag", ["snapshot", "check"])
+def test_snapshot_and_check_read_the_git_index_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    if flag == "check":
+        assert tree.cmd_tree(_args(snapshot=True)) == 0
+    calls = _spy_tracked_paths(monkeypatch)
+
+    assert tree.cmd_tree(_args(**{flag: True})) == 0
+
+    assert len(calls) == 1
