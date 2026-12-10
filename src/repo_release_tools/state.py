@@ -381,7 +381,9 @@ def write_tree_lock(lock_path: Path, paths: Iterable[str]) -> bool:
     """Write the schema-2 tree lock for *paths* only when its content changed.
 
     The existing file is compared after normalising CRLF line endings to LF,
-    so a checkout with converted line endings is not rewritten. The file is
+    so a checkout with converted line endings is not rewritten. Undecodable
+    bytes read as U+FFFD, so a damaged lock compares as different and is
+    rewritten instead of aborting the snapshot. The file is
     always written with LF line endings. A write goes to a temporary file in
     the same directory and replaces the lock with :func:`os.replace`, so a
     crash or full disk never leaves a truncated lock behind. An existing
@@ -401,7 +403,7 @@ def write_tree_lock(lock_path: Path, paths: Iterable[str]) -> bool:
     """
     content = render_tree_lock(paths)
     if lock_path.exists():
-        existing = lock_path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+        existing = lock_path.read_bytes().decode("utf-8", errors="replace").replace("\r\n", "\n")
         if existing == content:
             return False
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -519,7 +521,6 @@ def _tree_lock_path_drift(locked: list[str], current: list[str]) -> list[str]:
     hidden = len(listing) - _TREE_LOCK_LISTING_LIMIT
     if hidden > 0:
         lines.append(f"  … and {hidden} more")
-    lines.append("  - suggestion: run 'rrt tree --snapshot' to refresh")
     return ["\n".join(lines)]
 
 
@@ -575,18 +576,6 @@ def _legacy_tree_lock_is_current(
         locked_count = locked_snapshot.get("entry_count", "?")
         new_count = tree_meta.get("entry_count", "?")
 
-        # Compare raw counts when available (integers). Fall back to
-        # conservative equality if types differ. This is diagnostic-message
-        # formatting, not the drift decision itself (already made above) —
-        # a malformed lock value (e.g. an object with a broken __eq__) must
-        # not prevent the drift from being reported, so the broad guard here
-        # is intentional; see test_state_exceptions.py for the pinned cases.
-        counts_equal = False
-        try:
-            counts_equal = locked_snapshot.get("entry_count") == tree_meta.get("entry_count")
-        except Exception:
-            counts_equal = False
-
         header = "Tree structure changed since snapshot:"
         # Compute numeric delta when both counts are integers; otherwise show '?'.
         delta: str
@@ -639,10 +628,6 @@ def _legacy_tree_lock_is_current(
             f"  - snapshot hash: {locked_short} ({locked_hash})",
             f"  - current hash: {current_short} ({current_hash})",
         ]
-        if counts_equal:
-            # When counts are equal but hashes differ, offer a remediation hint.
-            message_lines.append("  - suggestion: run 'rrt tree --snapshot' to refresh")
-
         drifted.append("\n".join(message_lines))
 
     return (not drifted, drifted)

@@ -408,7 +408,7 @@ class TestTreeLockIsCurrent:
         assert any("changed" in m for m in msgs)
 
     def test_hash_changed_counts_equal_reports_bullets(self, tmp_path: Path) -> None:
-        """When counts are equal but hashes differ, report bulleted hashes and suggestion."""
+        """When counts are equal but hashes differ, report bulleted hashes without a suggestion."""
         lock_path = tmp_path / "tree.lock.toml"
         write_lock(lock_path, {"snapshot": {"entry_count": 10, "tree_hash": "sha256:oldhash"}})
         ok, msgs = tree_lock_is_current(
@@ -422,7 +422,7 @@ class TestTreeLockIsCurrent:
         assert "(Δ 0" in msg
         assert "  - snapshot hash: oldhash (sha256:oldhash)" in msg
         assert "  - current hash: newhash (sha256:newhash)" in msg
-        assert "run 'rrt tree --snapshot' to refresh" in msg
+        assert "suggestion" not in msg
 
     def test_hash_changed_counts_differ_reports_bullets(self, tmp_path: Path) -> None:
         """When counts differ, report was/now bullet and both hashes."""

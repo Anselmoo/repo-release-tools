@@ -183,6 +183,8 @@ _LEGACY_LOCK_HINT = (
     "Lock uses the legacy format; run 'rrt tree --snapshot' to migrate to the mergeable format."
 )
 
+_GIT_LS_FILES_FAILED = "git ls-files failed; lock uses the filesystem walk"
+
 _TREE_FALLBACK_IGNORE_DIR_NAMES: frozenset[str] = frozenset(
     {
         ".git",
@@ -261,21 +263,6 @@ def _canonical_entry_repr(entries: list[TreeEntry]) -> str:
         return result
 
     return json.dumps(_to_list(entries), sort_keys=True, separators=(",", ":"))
-
-
-def _resolve_git_root(cwd: Path) -> Path | None:
-    """Return repository root when *cwd* is inside a git work tree."""
-    result = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        return None
-    raw = result.stdout.strip()
-    return Path(raw) if raw else None
 
 
 def _is_ignored_by_git(path_from_repo_root: str, *, repo_root: Path) -> bool:
@@ -1235,7 +1222,7 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
         )
 
     p.verbose_line(f"tree: {root}", level=1)
-    repo_root = _resolve_git_root(root)
+    repo_root = git.repository_root(root)
     ignore_cache: dict[str, bool] = {}
     warnings: list[str] = []
 
@@ -1287,6 +1274,8 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
     entry_count = _entry_count(entries)
     tracked = git.tracked_paths(repo_root) if repo_root is not None else None
     lock_warnings: list[str] = []
+    if repo_root is not None and tracked is None:
+        lock_warnings.append(_GIT_LS_FILES_FAILED)
     lock_paths = _lock_paths(
         entries, root=root, repo_root=repo_root, tracked=tracked, warnings=lock_warnings
     )
@@ -1368,6 +1357,7 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
 
         if legacy:
             _append_manifest_diff_summary(drifted, root, entries, warnings)
+            p.line(_LEGACY_LOCK_HINT)
 
         return _report_tree_check_result(
             p,

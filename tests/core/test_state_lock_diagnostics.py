@@ -27,16 +27,16 @@ def test_tree_lock_missing_snapshot_reports(tmp_path: Path) -> None:
     assert any("Tree snapshot not found" in m for m in drifted)
 
 
-def test_tree_lock_counts_equal_suggestion_and_numeric_delta(tmp_path: Path) -> None:
+def test_tree_lock_counts_equal_has_no_suggestion_and_numeric_delta(tmp_path: Path) -> None:
     root = tmp_path
     lock = tree_lock_path(root)
     # locked snapshot with entry_count=1 but different hash
     write_lock(lock, {"snapshot": {"entry_count": 1, "tree_hash": "sha256:old"}})
 
-    # same counts but different hash -> suggestion branch
+    # same counts but different hash
     current, drifted = tree_lock_is_current(lock, {"entry_count": 1, "tree_hash": "sha256:new"})
     assert not current
-    assert any("suggestion: run 'rrt tree --snapshot'" in m for m in drifted)
+    assert not any("suggestion" in m for m in drifted)
 
     # numeric delta and glyph handling
     write_lock(lock, {"snapshot": {"entry_count": 1, "tree_hash": "sha256:old2"}})

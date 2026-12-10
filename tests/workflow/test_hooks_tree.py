@@ -330,6 +330,27 @@ def test_tree_update_then_tree_check_passes(
     assert hooks.main(["tree-check"]) == 0
 
 
+def test_tree_check_reports_a_lock_with_conflict_markers_without_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _tracked_repo(tmp_path / "repo")
+    monkeypatch.chdir(repo)
+    lock = tree_lock_path(repo)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text(
+        "[meta]\nschema = 2\n\n[snapshot]\npaths = [\n<<<<<<< HEAD\n"
+        '    "a.py",\n=======\n    "b.py",\n>>>>>>> feature\n]\n',
+        encoding="utf-8",
+    )
+
+    assert hooks.main(["tree-check"]) == 1
+
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert "Lock file .rrt/tree.lock.toml is unreadable (merge conflict markers?)" in err
+    assert "Fix: rrt tree --snapshot (rewrites: .rrt/tree.lock.toml)" in err
+
+
 # ---------------------------------------------------------------------------
 # Wiring files
 # ---------------------------------------------------------------------------

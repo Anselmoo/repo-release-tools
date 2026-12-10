@@ -202,6 +202,16 @@ def test_write_tree_lock_new_file_honours_umask(tmp_path: Path) -> None:
     assert stat.S_IMODE(lock.stat().st_mode) == 0o644
 
 
+def test_write_tree_lock_repairs_a_lock_that_is_not_utf8(tmp_path: Path) -> None:
+    lock = tmp_path / "tree.lock.toml"
+    lock.write_bytes(b'[meta]\nschema = 2\n\n[snapshot]\npaths = ["caf\xe9"]\n')
+
+    assert write_tree_lock(lock, ["a"]) is True
+
+    assert lock.read_bytes() == render_tree_lock(["a"]).encode("utf-8")
+    assert write_tree_lock(lock, ["a"]) is False
+
+
 def test_write_tree_lock_rewrites_legacy_lock(tmp_path: Path) -> None:
     lock = tmp_path / "tree.lock.toml"
     _write_legacy(lock)
@@ -275,7 +285,6 @@ def test_is_current_schema2_reports_added_and_removed(tmp_path: Path) -> None:
         "Tree structure changed since snapshot:",
         "  + new.py",
         "  - gone.py",
-        "  - suggestion: run 'rrt tree --snapshot' to refresh",
     ]
 
 
@@ -289,8 +298,7 @@ def test_is_current_schema2_caps_listing(tmp_path: Path) -> None:
     assert lines[0] == "Tree structure changed since snapshot:"
     assert lines[1:21] == [f"  + {p}" for p in added[:20]]
     assert lines[21] == "  … and 10 more"
-    assert lines[22] == "  - suggestion: run 'rrt tree --snapshot' to refresh"
-    assert len(lines) == 23
+    assert len(lines) == 22
 
 
 def test_is_current_schema2_cap_spans_added_then_removed(tmp_path: Path) -> None:

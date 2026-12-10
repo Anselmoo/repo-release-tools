@@ -25,12 +25,12 @@ def test_tree_lock_missing_snapshot(tmp_path: Path) -> None:
     assert any("Tree snapshot not found in lockfile" in d for d in drift)
 
 
-def test_tree_lock_counts_equal_suggestion(tmp_path: Path) -> None:
+def test_tree_lock_counts_equal_adds_no_suggestion_line(tmp_path: Path) -> None:
     lock_path = tmp_path / "lock.toml"
     write_lock(lock_path, {"snapshot": {"entry_count": 3, "tree_hash": "sha256:abc"}})
     ok, drift = tree_lock_is_current(lock_path, {"entry_count": 3, "tree_hash": "sha256:def"})
     assert not ok
-    assert any("suggestion: run 'rrt tree --snapshot' to refresh" in d for d in drift)
+    assert not any("suggestion" in d for d in drift)
 
 
 def test_tree_lock_signed_delta_and_hashes_present(tmp_path: Path) -> None:

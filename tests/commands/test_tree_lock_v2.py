@@ -228,7 +228,7 @@ def test_check_legacy_lock_passes_with_migration_hint(
     entries = tree._build_entries(
         tmp_path,
         root=tmp_path,
-        repo_root=tree._resolve_git_root(tmp_path),
+        repo_root=git.repository_root(tmp_path),
         depth=1,
         max_depth=None,
         dirs_only=False,
@@ -275,6 +275,70 @@ def test_check_legacy_lock_drift_appends_manifest_summary(
 
     assert tree.cmd_tree(_args(check=True, strict=True)) == 1
     assert called == [True]
+
+
+def test_check_legacy_lock_with_drift_also_prints_the_migration_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    lock = tree_lock_path(tmp_path)
+    lock.parent.mkdir()
+    lock.write_text(
+        '[meta]\ngenerated_at = "x"\n\n[snapshot]\nentry_count = 9\ntree_hash = "sha256:old"\n',
+        encoding="utf-8",
+    )
+
+    assert tree.cmd_tree(_args(check=True, strict=True)) == 1
+
+    captured = capsys.readouterr()
+    assert "Tree structure drift detected" in captured.err
+    assert "Lock uses the legacy format; run 'rrt tree --snapshot' to migrate" in captured.out
+
+
+def test_check_schema2_drift_does_not_print_the_migration_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    tree.cmd_tree(_args(snapshot=True))
+    _write(tmp_path, "b.py")
+    _git(tmp_path, "add", "b.py")
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=True)) == 1
+
+    captured = capsys.readouterr()
+    assert "legacy format" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("mode", ["snapshot", "check"])
+def test_warns_when_git_ls_files_fails_inside_a_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(git, "tracked_paths", lambda repo_root: None)
+
+    tree.cmd_tree(_args(**{mode: True}))
+
+    captured = capsys.readouterr()
+    assert "git ls-files failed; lock uses the filesystem walk" in captured.out + captured.err
+
+
+def test_no_ls_files_warning_outside_a_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(tmp_path, "a.py")
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(snapshot=True)) == 0
+
+    captured = capsys.readouterr()
+    assert "git ls-files failed" not in captured.out + captured.err
 
 
 def test_check_schema2_drift_skips_manifest_summary(
