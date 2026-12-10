@@ -15,6 +15,8 @@ This module owns the pure-functional core of the generator:
   changed.
 - `generate` also strips the anchored block from orphan purpose files, those
   outside every target directory, and reports them as `cleaned`.
+- `generate` skips a purpose file whose start marker has no end marker and
+  reports it as `malformed`. Restore the marker by hand.
 
 CLI wiring lives in `commands/docs_cmd.py`. Drift detection against the files on
 disk lives in `commands/docs_map_lock.py`.
@@ -66,7 +68,7 @@ class MapResult:
 
     directory: Path
     file_path: Path
-    status: str  # "created" | "updated" | "uptodate" | "skipped" | "cleaned"
+    status: str  # "created" | "updated" | "uptodate" | "skipped" | "cleaned" | "malformed"
     desired_block: str
 
 
@@ -459,7 +461,9 @@ def apply_to_file(
 ) -> MapResult:
     """Apply *desired_block* to *file_path* per *on_conflict* mode.
 
-    Returns a `MapResult` describing the outcome. Raises `ValueError` when
+    Returns a `MapResult` describing the outcome. A file whose start marker has no
+    end marker is left untouched and reported as ``malformed``, because guessing
+    which text belongs to the block could destroy prose. Raises `ValueError` when
     ``on_conflict == 'error'`` and the file exists without the outer anchor.
     """
     directory = file_path.parent
@@ -502,7 +506,10 @@ def apply_to_file(
             existing, MAP_ANCHOR_ID, position="append", before_blank_lines=1, after_blank_lines=0
         )
     )
-    replaced = replace_anchored_block(seeded, anchor_id=MAP_ANCHOR_ID, content=desired_block)
+    try:
+        replaced = replace_anchored_block(seeded, anchor_id=MAP_ANCHOR_ID, content=desired_block)
+    except ValueError:
+        return MapResult(directory, file_path, "malformed", desired_block)
     desired_full = replaced if replaced is not None else seeded
 
     if desired_full == existing:

@@ -475,3 +475,84 @@ def test_cmd_map_config_error_still_propagates_without_json(tmp_path: Path) -> N
 
     with pytest.raises((FileNotFoundError, ValueError)):
         _cmd_map(_check_args(repo))
+
+
+_UNTERMINATED = "intro\n<!-- rrt:auto:start:rrt-docs-map -->\nhand written\n"
+
+
+def _repo_with_unterminated_readme(tmp_path: Path) -> tuple[Path, Path]:
+    repo = _make_repo_with_map(tmp_path)
+    readme = repo / "src" / "a" / "README.md"
+    readme.write_text(_UNTERMINATED, encoding="utf-8")
+    return repo, readme
+
+
+def test_cmd_map_check_json_for_a_missing_end_marker_is_a_manual_repair(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, _readme = _repo_with_unterminated_readme(tmp_path)
+
+    assert _cmd_map(_check_args(repo, json=True)) == 1
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["fix"] is None
+    assert payload["problems"] == [
+        "malformed-anchor: src/a (restore the end marker in src/a/README.md)"
+    ]
+    assert "Fix:" not in captured.err
+    assert "rrt docs map" not in captured.err
+
+
+def test_cmd_map_check_text_for_a_missing_end_marker_prints_no_fix_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, _readme = _repo_with_unterminated_readme(tmp_path)
+
+    assert _cmd_map(_check_args(repo)) == 1
+
+    err = capsys.readouterr().err
+    assert "restore the end marker in src/a/README.md" in err
+    assert "Fix:" not in err
+
+
+def test_cmd_map_check_keeps_the_fix_for_the_other_drift_when_one_file_is_malformed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, _readme = _repo_with_unterminated_readme(tmp_path)
+    (repo / "src" / "b").mkdir()
+    (repo / "src" / "b" / "m.py").write_text("x = 1\n", encoding="utf-8")
+
+    assert _cmd_map(_check_args(repo, json=True)) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["fix"] == {
+        "command": f"rrt docs map --root {repo}",
+        "touches": ["src/b/README.md"],
+    }
+    assert len(payload["problems"]) == 2
+
+
+def test_cmd_map_generate_does_not_crash_on_a_missing_end_marker(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, readme = _repo_with_unterminated_readme(tmp_path)
+
+    assert _cmd_map(_check_args(repo, check=False)) == 0
+
+    captured = capsys.readouterr()
+    assert "malformed-anchor: src/a/README.md has no end marker" in captured.err
+    assert "1 malformed" in captured.out
+    assert readme.read_text(encoding="utf-8") == _UNTERMINATED
+
+
+def test_cmd_map_dry_run_reports_a_missing_end_marker_instead_of_a_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, _readme = _repo_with_unterminated_readme(tmp_path)
+
+    assert _cmd_map(_check_args(repo, check=False, dry_run=True)) == 0
+
+    captured = capsys.readouterr()
+    assert "has no end marker" in captured.err
+    assert "would write" not in captured.out.lower()

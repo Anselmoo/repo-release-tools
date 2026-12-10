@@ -1146,8 +1146,12 @@ def _warn_legacy_map_lock(p: DryRunPrinter, lock: Path | None, cwd: Path) -> Non
     p.warn(f"{shown} is no longer used by rrt docs map; delete it.", stream=sys.stderr)
 
 
-def _map_check_fix(opts: MapOptions, drift: list[DriftItem], file_name: str) -> CheckFix:
+def _map_check_fix(opts: MapOptions, drift: list[DriftItem], file_name: str) -> CheckFix | None:
     """Build the repair for a failing ``rrt docs map --check``.
+
+    A ``malformed-anchor`` item is not a repair target: ``rrt docs map`` skips
+    that file, so only a person can fix it. When nothing else drifted there is
+    no command to offer.
 
     Args:
         opts: Parsed options; a non-default ``--root`` is repeated in the command.
@@ -1155,13 +1159,29 @@ def _map_check_fix(opts: MapOptions, drift: list[DriftItem], file_name: str) -> 
         file_name: Purpose file name from the map configuration.
 
     Returns:
-        ``rrt docs map`` and the purpose files it rewrites, relative to the root.
+        ``rrt docs map`` and the purpose files it rewrites, relative to the root,
+        or ``None`` when every item needs a manual repair.
     """
+    from repo_release_tools.commands.docs_map_lock import MALFORMED_ANCHOR  # noqa: PLC0415
+
+    repairable = [item for item in drift if item.kind != MALFORMED_ANCHOR]
+    if not repairable:
+        return None
     command = "rrt docs map"
     if opts.root != ".":
         command += f" --root {shlex.quote(opts.root)}"
-    touches = sorted({f"{item.directory}/{file_name}" for item in drift})
+    touches = sorted({f"{item.directory}/{file_name}" for item in repairable})
     return CheckFix(command=command, touches=tuple(touches))
+
+
+def _drift_problem(item: DriftItem, file_name: str) -> str:
+    """Describe one drift item; a malformed anchor also names the manual repair."""
+    from repo_release_tools.commands.docs_map_lock import MALFORMED_ANCHOR  # noqa: PLC0415
+
+    problem = f"{item.kind}: {item.directory}"
+    if item.kind == MALFORMED_ANCHOR:
+        problem += f" (restore the end marker in {item.directory}/{file_name})"
+    return problem
 
 
 def _check_map(
@@ -1180,7 +1200,7 @@ def _check_map(
         ok=False,
         stream=sys.stderr,
     )
-    problems = [f"{item.kind}: {item.directory}" for item in drift]
+    problems = [_drift_problem(item, map_cfg.file_name) for item in drift]
     for problem in problems:
         p.line(problem, ok=None, stream=sys.stderr)
     emit_check_failure(
@@ -1250,7 +1270,12 @@ def _run_map(args: argparse.Namespace, json_out: IO[str]) -> int:
     for r in results:
         counts[r.status] = counts.get(r.status, 0) + 1
         rel = r.file_path.relative_to(cwd).as_posix()
-        if p.dry_run:
+        if r.status == "malformed":
+            p.warn(
+                f"malformed-anchor: {rel} has no end marker; restore it by hand.",
+                stream=sys.stderr,
+            )
+        elif p.dry_run:
             p.would_write(rel, detail=r.status)
         else:
             p.action(f"{r.status}: {rel}")

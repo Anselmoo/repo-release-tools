@@ -223,12 +223,12 @@ def test_detect_drift_unterminated_anchor_under_skip_is_not_drift(tmp_path: Path
     assert detect_drift(cfg, repo) == []
 
 
-def test_detect_drift_flags_unterminated_anchor_as_stale(tmp_path: Path) -> None:
-    """A start marker without its end marker cannot be a valid block."""
+def test_detect_drift_flags_unterminated_anchor_as_malformed(tmp_path: Path) -> None:
+    """A start marker without its end marker is its own kind, not ordinary stale content."""
     repo, cfg = _generated_repo(tmp_path)
     (repo / "src" / "a" / "README.md").write_text(f"{_START}\nbody\n", encoding="utf-8")
     drift = detect_drift(cfg, repo)
-    assert [(d.kind, d.directory) for d in drift] == [("stale", "src/a")]
+    assert [(d.kind, d.directory) for d in drift] == [("malformed-anchor", "src/a")]
     assert drift[0].actual_hash is None
 
 
@@ -307,13 +307,15 @@ def test_orphan_block_fallback_skips_ignored_and_hidden_directories(tmp_path: Pa
     assert detect_drift(cfg, repo) == []
 
 
-def test_orphan_block_reports_unterminated_anchor_without_hash(tmp_path: Path) -> None:
-    """A dangling start marker in a non-target directory is still an orphan."""
+def test_orphan_block_reports_unterminated_anchor_as_malformed(tmp_path: Path) -> None:
+    """A dangling start marker in a non-target directory cannot be cleaned by the tool."""
     repo, cfg = _generated_repo(tmp_path)
     (repo / "src" / "gone").mkdir()
     (repo / "src" / "gone" / "README.md").write_text(f"{_START}\nold\n", encoding="utf-8")
     drift = detect_drift(cfg, repo)
-    assert [(d.kind, d.actual_hash) for d in drift] == [("orphan-block", None)]
+    assert [(d.kind, d.directory, d.actual_hash) for d in drift] == [
+        ("malformed-anchor", "src/gone", None)
+    ]
 
 
 def test_orphan_block_in_git_repo_uses_tracked_files_only(tmp_path: Path) -> None:

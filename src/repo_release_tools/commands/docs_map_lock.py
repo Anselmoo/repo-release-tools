@@ -14,10 +14,11 @@ directory. A clean result means `rrt docs map` would change nothing.
 
 | Kind | Meaning |
 |---|---|
-| `stale` | The anchored block differs from the generated block, or its end marker is missing. |
+| `stale` | The anchored block differs from the generated block. |
 | `missing-file` | The target directory has no purpose file. |
 | `missing-anchor` | The purpose file exists but has no anchor pair. |
 | `orphan-block` | A purpose file outside every target directory still carries the anchor. `rrt docs map` strips the block and keeps the prose around it. |
+| `malformed-anchor` | A purpose file has a start marker but no end marker. `rrt docs map` skips it, so restore the end marker by hand. |
 
 ## Examples
 
@@ -41,8 +42,11 @@ so such drift could not be fixed. Only `missing-file` can still appear.
 
 Orphans are found among git-tracked files when git is available. Otherwise
 every purpose file under the map root is inspected, skipping hidden and
-tool-owned directories. An orphan whose end marker is missing is reported but
-`rrt docs map` leaves it alone, so repair it by hand.
+tool-owned directories.
+
+A file whose end marker is missing is reported as `malformed-anchor`, whether it
+sits in a target directory or outside one. `rrt docs map` reports and skips it,
+because guessing which text belongs to the block could destroy prose.
 
 Trees in the generated blocks list git-tracked paths. A new purpose file counts
 as present before it is staged, so generating and then staging does not drift.
@@ -60,7 +64,6 @@ leftover lock file so the command can ask the user to delete it.
 from __future__ import annotations
 
 import hashlib
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -79,6 +82,9 @@ from repo_release_tools.workflow.git import tracked_paths
 
 if TYPE_CHECKING:
     from repo_release_tools.config import MapConfig
+
+MALFORMED_ANCHOR = "malformed-anchor"
+"""Drift kind for a start marker without its end marker, which only a person can repair."""
 
 
 def compute_block_hash(content: str) -> str:
@@ -99,8 +105,8 @@ class DriftItem:
     """One difference between the generated blocks and the target files.
 
     Attributes:
-        kind: ``"stale"``, ``"missing-file"``, ``"missing-anchor"`` or
-            ``"orphan-block"``.
+        kind: ``"stale"``, ``"missing-file"``, ``"missing-anchor"``,
+            ``"orphan-block"`` or ``"malformed-anchor"``.
         directory: Repo-relative POSIX path of the directory concerned.
         expected_hash: Digest of the generated block; ``None`` for an orphan.
         actual_hash: Digest of the anchored block found on disk; ``None`` when
@@ -139,7 +145,7 @@ def _check_target(
     try:
         actual = anchored_body(read_purpose_text(path))
     except ValueError:
-        return DriftItem("stale", rel, expected_hash, None)
+        return DriftItem(MALFORMED_ANCHOR, rel, expected_hash, None)
     if actual is None:
         return DriftItem("missing-anchor", rel, expected_hash, None)
     if actual == expected:
@@ -153,15 +159,15 @@ def _orphan_items(
     """Return an item for each purpose file outside the targets that carries the block."""
     items: list[DriftItem] = []
     for path in orphan_purpose_files(config, repo_root, directories, tracked):
-        actual: str | None = None
-        with suppress(ValueError):
+        rel = path.parent.relative_to(repo_root).as_posix()
+        try:
             actual = anchored_body(read_purpose_text(path))
+        except ValueError:
+            items.append(DriftItem(MALFORMED_ANCHOR, rel, None, None))
+            continue
         items.append(
             DriftItem(
-                "orphan-block",
-                path.parent.relative_to(repo_root).as_posix(),
-                None,
-                None if actual is None else compute_block_hash(actual),
+                "orphan-block", rel, None, None if actual is None else compute_block_hash(actual)
             )
         )
     return items
@@ -176,7 +182,8 @@ def detect_drift(config: MapConfig, repo_root: Path) -> list[DriftItem]:
 
     Returns:
         Drift items sorted by ``(kind, directory)``; empty when ``rrt docs map``
-        would leave every file unchanged. When ``config.on_conflict`` is ``"skip"``
+        would leave every file unchanged. A ``malformed-anchor`` item is the
+        exception: ``rrt docs map`` skips that file, so it is not a repair target. When ``config.on_conflict`` is ``"skip"``
         existing files are not compared, so only ``missing-file`` items can
         appear.
     """

@@ -701,3 +701,20 @@ def test_filesystem_fallback_shows_a_symlink_to_a_directory_as_a_file(tmp_path: 
     assert "link" in names
     assert "link/" not in names
     assert names.count("x.py") == 1
+
+
+def test_generate_skips_a_file_whose_end_marker_is_missing_and_finishes_the_rest(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path, {"src/a/m.py": "", "src/b/m.py": ""})
+    broken = repo / "src" / "a" / "README.md"
+    broken.write_text(f"intro\n{_START}\nhand written\n", encoding="utf-8")
+    cfg = MapConfig(root="src")
+
+    results = generate(cfg, repo)
+
+    assert [(r.directory.name, r.status) for r in results] == [("a", "malformed"), ("b", "created")]
+    assert broken.read_text(encoding="utf-8") == f"intro\n{_START}\nhand written\n"
+    assert [(d.kind, d.directory) for d in detect_drift(cfg, repo)] == [
+        ("malformed-anchor", "src/a")
+    ]
