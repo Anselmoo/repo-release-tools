@@ -996,8 +996,12 @@ _NEVER_MATCHES = "(?!)"
 _POSIX_CLASSES: dict[str, str] = {
     "alnum": "a-zA-Z0-9",
     "alpha": "a-zA-Z",
+    "blank": " \\t",
+    "cntrl": "\\x00-\\x1f\\x7f",
     "digit": "0-9",
+    "graph": "!-~",
     "lower": "a-z",
+    "print": " -~",
     "punct": "!-/:-@\\[-`{-~",
     "space": " \\t\\n\\r\\f\\v",
     "upper": "A-Z",
@@ -1009,9 +1013,9 @@ def _bracket_regex(pattern: str, start: int) -> tuple[str, int]:
     """Translate the ``[...]`` class opening at ``pattern[start]`` into a regex.
 
     Supports ``!`` and ``^`` negation, ranges, a leading literal ``]``,
-    backslash escapes and the POSIX names in ``_POSIX_CLASSES``. A class never
-    matches ``/``. An unterminated class or an unknown POSIX name can never
-    match, as in git.
+    backslash escapes and all twelve POSIX names (``alnum`` through ``xdigit``),
+    which cover ASCII bytes only. A class never matches ``/``. An unterminated
+    class or an unknown POSIX name can never match, as in git.
 
     Returns:
         The regex fragment and the index just past the class.
@@ -1120,6 +1124,11 @@ def glob_match(path: str, pattern: str) -> bool:
     ``docs/`` match ``docs/a.md``), but a pattern with wildcards does not
     reach below the segments it spells out (``src/*`` skips ``src/a/b.py``).
     ``?`` and ``[...]`` match one byte, as in git.
+
+    Known gaps, which fail closed (the match is narrower than git's): ``**``
+    glued to a literal (``a**``, ``docs**/*``) acts as a single ``*`` and does
+    not cross ``/``, and a doubled slash in the pattern matches only a doubled
+    slash in the path.
 
     Args:
         path: Repository-relative POSIX path.

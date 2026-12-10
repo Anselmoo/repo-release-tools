@@ -1715,7 +1715,6 @@ __all__ = [
     "GateSpec",
     "GeneratedAsset",
     "GitConfig",
-    "TreeConfig",
     "MapConfig",
     "MissingRrtConfigError",
     "PinTarget",
