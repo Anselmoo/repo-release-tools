@@ -20,6 +20,13 @@ overrides it. Any other path is allowed by a declaration or by a gate glob from
 rrt config or without `[tool.rrt.architecture]` loads an empty policy.
 Declarations come from `.rrt/gates.toml` and apply even without rrt config.
 
+The board turns a list of diff entries into rows, grouped as arrivals,
+departures, gate changes and regenerated paths. Building is pure: it reads no
+file and runs no git command. A departure is never a violation. Each failing
+row carries the command that cures it, and a second one where two cures exist.
+A `"."` key in `[tool.rrt.docs.map].purpose` is ignored, because only
+directories below the map root carry a purpose.
+
 rrt:docs-exempt — published through the `rrt tree` topic doc in commands/tree.py.
 """
 
@@ -27,16 +34,21 @@ from __future__ import annotations
 
 import json
 import posixpath
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from fnmatch import fnmatch
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from repo_release_tools.architecture.core import arch_root_prefix, classify_arch_entry
+from repo_release_tools.commands._check_fix import CheckFix
+from repo_release_tools.commands.docs_map import _SOURCE_EXTENSIONS
 from repo_release_tools.commands.git_inspect import collect_generated_paths
 from repo_release_tools.config import (
     ArchitectureConfig,
     MapConfig,
+    ignore_dir_names,
     is_missing_tool_rrt_error,
     load_config,
 )
@@ -47,6 +59,7 @@ from repo_release_tools.state import (
     read_gates,
 )
 from repo_release_tools.workflow import git
+from repo_release_tools.workflow.git import ChangeKind, DiffEntry
 
 BaseSource = Literal["flag", "gitlab-mr", "github-pr", "merge-base"]
 
@@ -422,3 +435,282 @@ def classify_path(path: str, policy: GatePolicy) -> GateVerdict:
         if git.glob_match(path, pattern):
             return GateVerdict(pattern, True, "gate-glob", purpose, None)
     return GateVerdict(_GATE_NONE, False, "outside-gates", purpose, None)
+
+
+BoardGroup = Literal["arrivals", "departures", "gate-change", "regenerated"]
+Status = Literal["ok", "undeclared", "forbidden-gate", "base-unreachable", "error"]
+
+#: Display and sort order of the row groups.
+GROUP_ORDER: tuple[BoardGroup, ...] = ("arrivals", "departures", "gate-change", "regenerated")
+
+_NON_UTF8_HINT = "name is not valid UTF-8"
+
+
+def display_path(path: str) -> str:
+    r"""Return *path* with undecodable bytes shown as ``\xNN`` escapes.
+
+    Git names are decoded with surrogate escapes. Printing or UTF-8 encoding
+    such a name raises, so every displayed or serialized path goes through here.
+    """
+    return path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+
+
+@dataclass(frozen=True)
+class BoardRow:
+    """One line of the board.
+
+    Attributes:
+        group: The group the row is listed under.
+        path: Repo-relative path after the change. A new directory row ends in ``/``.
+            May hold surrogate escapes; use ``display_path`` to show it.
+        change: What git reported for the path.
+        from_path: The old path of a rename or copy, else ``None``.
+        gate: Label of the gate the row is grouped under.
+        purpose: Declared or docs-map purpose, or ``None``.
+        allowed: Whether the row needs no action.
+        reason: Why the row got its verdict.
+        fix: The primary repair of a failing row, else ``None``.
+        alt_fix: The second repair, such as ``git rm`` next to a declaration.
+        hint: Guidance without a command, such as an architecture rule.
+    """
+
+    group: BoardGroup
+    path: str
+    change: ChangeKind
+    from_path: str | None
+    gate: str
+    purpose: str | None
+    allowed: bool
+    reason: RowReason
+    fix: CheckFix | None
+    alt_fix: CheckFix | None
+    hint: str | None
+
+
+@dataclass(frozen=True)
+class Board:
+    """What a branch brings in, ready to render.
+
+    Attributes:
+        base: How the base was resolved.
+        head: Full sha of ``HEAD``, or ``None`` when it is unknown.
+        rows: Rows ordered by group, then gate, then path.
+        untracked: Untracked, non-ignored paths. They warn and are not rows.
+        strict: Whether violations fail the command.
+        error: Message of a failure that stopped the board, else ``None``.
+    """
+
+    base: BaseResolution
+    head: str | None
+    rows: tuple[BoardRow, ...]
+    untracked: tuple[str, ...]
+    strict: bool
+    error: str | None = None
+
+    @property
+    def failing(self) -> tuple[BoardRow, ...]:
+        """Return the rows that are not allowed."""
+        return tuple(row for row in self.rows if not row.allowed)
+
+    @property
+    def status(self) -> Status:
+        """Return the cause of the outcome, most severe first.
+
+        The order is ``error``, ``base-unreachable``, ``forbidden-gate``,
+        ``undeclared`` and ``ok``.
+        """
+        if self.error is not None:
+            return "error"
+        if not self.base.reachable:
+            return "base-unreachable"
+        if any(row.reason in FORBIDDEN_REASONS for row in self.failing):
+            return "forbidden-gate"
+        return "undeclared" if self.failing else "ok"
+
+    @property
+    def exit_code(self) -> int:
+        """Return 1 for an error, an unreachable base or a strict violation, else 0."""
+        if self.status in ("error", "base-unreachable"):
+            return 1
+        return 1 if self.strict and self.status != "ok" else 0
+
+    @property
+    def counts(self) -> dict[str, int]:
+        """Return the row counts keyed as in the JSON ``counts`` object."""
+        failing = self.failing
+        return {
+            "arrivals": sum(row.group == "arrivals" for row in self.rows),
+            "departures": sum(row.group == "departures" for row in self.rows),
+            "gate_changes": sum(row.group == "gate-change" for row in self.rows),
+            "regenerated": sum(row.group == "regenerated" for row in self.rows),
+            "undeclared": sum(row.reason in UNDECLARED_REASONS for row in failing),
+            "forbidden": sum(row.reason in FORBIDDEN_REASONS for row in failing),
+        }
+
+
+def _is_utf8(path: str) -> bool:
+    """Return whether *path* can be stored as UTF-8 without surrogate escapes."""
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _fixes_for(
+    path: str, verdict: GateVerdict
+) -> tuple[CheckFix | None, CheckFix | None, str | None]:
+    """Return ``(fix, alt_fix, hint)`` for a classified *path*.
+
+    An allowed path needs none. An architecture violation, or a name that
+    cannot be declared, gets only ``git rm``. Anything else may be declared
+    or removed. Commands quote the displayed path, so they never raise.
+    """
+    if verdict.allowed:
+        return None, None, verdict.hint
+    shown = display_path(path)
+    remove = CheckFix(f"git rm -- {shlex.quote(shown)}", (shown,))
+    if verdict.reason in FORBIDDEN_REASONS:
+        return remove, None, verdict.hint
+    if not _is_utf8(path):
+        return remove, None, _NON_UTF8_HINT
+    declare = CheckFix(
+        f'rrt tree declare {shlex.quote(shown)} "<purpose>"',
+        (".rrt/gates.toml",),
+    )
+    return declare, remove, verdict.hint
+
+
+def _row_for_entry(entry: DiffEntry, policy: GatePolicy) -> BoardRow | None:
+    """Return the board row for one diff entry, or ``None`` when it has none.
+
+    Generated paths always list as regenerated. Otherwise an added or copied
+    path is an arrival, a renamed path a gate change classified at its new
+    path, and a deleted path an allowed departure without a fix.
+    """
+    verdict = classify_path(entry.path, policy)
+    group: BoardGroup
+    if verdict.reason == "generated":
+        group = "regenerated"
+    elif entry.change in ("added", "copied"):
+        group = "arrivals"
+    elif entry.change == "renamed":
+        group = "gate-change"
+    elif entry.change == "deleted":
+        group = "departures"
+        verdict = GateVerdict(verdict.gate, True, "departure", None, None)
+    else:
+        return None
+    fix, alt_fix, hint = _fixes_for(entry.path, verdict)
+    return BoardRow(
+        group,
+        entry.path,
+        entry.change,
+        entry.from_path,
+        verdict.gate,
+        verdict.purpose,
+        verdict.allowed,
+        verdict.reason,
+        fix,
+        alt_fix,
+        hint,
+    )
+
+
+def _is_map_target(directory: str, config: MapConfig) -> bool:
+    """Return whether *directory* is selected by the docs-map root, include and exclude rules.
+
+    Mirrors the directory filter of ``rrt docs map`` without touching the disk.
+    """
+    root = config.root.strip("/")
+    if root not in ("", "."):
+        if not directory.startswith(f"{root}/"):
+            return False
+        relative = directory[len(root) + 1 :]
+    else:
+        relative = directory
+    ignored = ignore_dir_names()
+    if any(part in ignored or part.startswith(".") for part in relative.split("/")):
+        return False
+    if any(fnmatch(directory, pattern) for pattern in config.exclude):
+        return False
+    return not config.include or any(fnmatch(directory, pattern) for pattern in config.include)
+
+
+def _new_dir_rows(
+    new_dirs: frozenset[str], entries: Sequence[DiffEntry], policy: GatePolicy
+) -> list[BoardRow]:
+    """Return one failing ``purpose-missing`` row per new docs-map target without a purpose.
+
+    A directory is a target only when a new source file sits directly in it,
+    as ``rrt docs map`` skips directories without source files. A purpose
+    exists when ``[tool.rrt.docs.map].purpose`` or the exceptions file names
+    the directory exactly. An ancestor's purpose does not count.
+    """
+    config = policy.map_config
+    if config is None:
+        return []
+    arrived: dict[str, str] = {}
+    for entry in entries:
+        if entry.change in ("added", "copied", "renamed"):
+            if PurePosixPath(entry.path).suffix in _SOURCE_EXTENSIONS:
+                arrived.setdefault(posixpath.dirname(entry.path), entry.path)
+    rows: list[BoardRow] = []
+    for directory in sorted(new_dirs):
+        if directory not in arrived or not _is_map_target(directory, config):
+            continue
+        if config.purpose.get(directory, "").strip() or f"{directory}/" in policy.exceptions:
+            continue
+        shown = display_path(directory)
+        fix = CheckFix("rrt docs map", (f"{shown}/{config.file_name}",))
+        hint = f'add [tool.rrt.docs.map.purpose] "{shown}"'
+        gate = classify_path(arrived[directory], policy).gate
+        rows.append(
+            BoardRow(
+                "arrivals",
+                f"{directory}/",
+                "added",
+                None,
+                gate,
+                None,
+                False,
+                "purpose-missing",
+                fix,
+                None,
+                hint,
+            )
+        )
+    return rows
+
+
+def build_board(
+    entries: Sequence[DiffEntry],
+    policy: GatePolicy,
+    *,
+    base: BaseResolution,
+    head: str | None,
+    new_dirs: frozenset[str],
+    untracked: Sequence[str],
+    strict: bool,
+) -> Board:
+    """Build the board for a diff. This function is pure.
+
+    Args:
+        entries: The diff between the base and ``HEAD``.
+        policy: The loaded gate policy.
+        base: How the base was resolved.
+        head: Full sha of ``HEAD``, or ``None`` when unknown.
+        new_dirs: Directories that exist at ``HEAD`` but not at the base.
+        untracked: Untracked, non-ignored paths, which only warn.
+        strict: Whether violations fail the command.
+
+    Returns:
+        The board. A modified or type-changed path gives no row unless it is
+        generated. A departure is allowed and has no fix, even when its path
+        would fail classification. Each new directory that is a docs-map
+        target without a purpose adds a ``purpose-missing`` arrival.
+    """
+    rows = [row for entry in entries if (row := _row_for_entry(entry, policy)) is not None]
+    rows.extend(_new_dir_rows(new_dirs, entries, policy))
+    rows.sort(key=lambda row: (GROUP_ORDER.index(row.group), row.gate, row.path))
+    return Board(base, head, tuple(rows), tuple(untracked), strict)
