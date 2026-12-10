@@ -1,10 +1,18 @@
-"""The `rrt tree` verbs: `declare` writes the exceptions file, `board` is reserved.
+"""The `rrt tree` verbs: `declare` writes the exceptions file, `board` shows the arrivals.
 
 `rrt tree declare <path> "<purpose>"` records one root file or folder in
 `.rrt/gates.toml`. The file is hash-ordered and written atomically, only when
 its content changes, so two branches that declare different paths merge
 cleanly. A path inside the architecture root is refused, because the
 architecture model decides there.
+
+`rrt tree board` compares the working tree with a base commit and lists what
+the branch brings in. It is advisory by default and fails on violations with
+`--strict` or `[tool.rrt.tree].board_strict`. The exit code is 0 or 1. The
+cause is the `status` of the `--json` object. Untracked files only warn. In
+`--json` and `--markdown` mode stdout holds one document on every exit path,
+and the human lines go to stderr. `run_board` builds the board without
+printing, so a hook or a tool server can reuse it.
 
 `rrt tree` already takes an optional positional PATH, so the verbs are not a
 plain subparser. When the first token is a verb, its own parser runs.
@@ -17,18 +25,38 @@ rrt:docs-exempt — published through the `rrt tree` topic doc in commands/tree.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import json
+import os
 import posixpath
 import sys
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path, PurePath
 
 from repo_release_tools.architecture.core import arch_root_prefix
+from repo_release_tools.commands._check_fix import add_json_flag, json_stdout_guard
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
+from repo_release_tools.commands._tree_board import (
+    BaseResolution,
+    Board,
+    GatePolicy,
+    build_board,
+    load_gate_policy,
+    resolve_base,
+)
+from repo_release_tools.commands._tree_board_render import (
+    _oneline,
+    board_to_json,
+    render_board_markdown,
+    render_board_text,
+)
 from repo_release_tools.config import ArchitectureConfig, is_missing_tool_rrt_error, load_config
 from repo_release_tools.state import GATES_DEFAULT, gates_path, read_gates, write_gates
 from repo_release_tools.ui import DryRunPrinter
 from repo_release_tools.workflow import git
+from repo_release_tools.workflow.git import DiffEntry
 
 TREE_VERBS: tuple[str, ...] = ("board", "declare")
 
@@ -197,9 +225,243 @@ def cmd_tree_declare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _error_board(message: str, *, strict: bool) -> Board:
+    """Return the board of a failure that stopped the run before any row existed."""
+    return Board(BaseResolution(None, None, None, False, None), None, (), (), strict, message)
+
+
+def _new_directories(
+    repo_root: Path, base_sha: str, entries: Sequence[DiffEntry]
+) -> frozenset[str]:
+    """Return the parent directories of arrivals that do not exist at *base_sha*.
+
+    Args:
+        repo_root: Repository root.
+        base_sha: The commit the board diffs against.
+        entries: The diff entries; added, copied and renamed paths count as arrivals.
+
+    Raises:
+        RuntimeError: When git cannot list the directories of *base_sha*.
+    """
+    parents = {
+        posixpath.dirname(entry.path)
+        for entry in entries
+        if entry.change in ("added", "copied", "renamed")
+    }
+    parents.discard("")
+    return frozenset(parents - git.existing_directories(repo_root, base_sha, parents))
+
+
+def _diff_entries(repo_root: Path, base_sha: str, *, staged: bool) -> list[DiffEntry]:
+    """Return the diff from *base_sha* to ``HEAD``, or to the index when *staged*.
+
+    Raises:
+        RuntimeError: When git fails. For the index the message names an
+            unmerged index, which git reports as status ``U`` and the board
+            cannot read.
+    """
+    try:
+        return git.diff_name_status(repo_root, base_sha, index=staged)
+    except RuntimeError as exc:
+        if not staged:
+            raise
+        raise RuntimeError(
+            f"cannot read the staged changes: {exc}; an unmerged index (merge conflict) "
+            "cannot be diffed, so resolve it first or run without --staged"
+        ) from exc
+
+
+def _board_for(
+    repo_root: Path,
+    policy: GatePolicy,
+    *,
+    base_flag: str | None,
+    env: Mapping[str, str],
+    staged: bool,
+    strict: bool,
+) -> Board:
+    """Resolve the base, diff against it and build the board; git failures propagate.
+
+    An unreachable base is never replaced by another one: the board then has
+    no rows.
+    """
+    base = resolve_base(repo_root, flag=base_flag, env=env)
+    head = git.resolve_commit(repo_root, "HEAD")
+    untracked = sorted(entry.path for entry in git.dirty_entries(repo_root) if entry.untracked)
+    entries: list[DiffEntry] = []
+    new_dirs: frozenset[str] = frozenset()
+    if base.sha is not None:
+        entries = _diff_entries(repo_root, base.sha, staged=staged)
+        new_dirs = _new_directories(repo_root, base.sha, entries)
+    return build_board(
+        entries, policy, base=base, head=head, new_dirs=new_dirs, untracked=untracked, strict=strict
+    )
+
+
+def run_board(
+    repo_root: Path,
+    *,
+    base_flag: str | None,
+    env: Mapping[str, str],
+    staged: bool,
+    strict: bool | None,
+) -> Board:
+    """Build the arrivals board of *repo_root*. It never prints and never writes.
+
+    This is the shared core of the command, the hook and the tool server.
+
+    Args:
+        repo_root: Repository root.
+        base_flag: Value of ``--base``, or ``None``.
+        env: Environment to read the CI base variables from.
+        staged: Diff the index instead of ``HEAD``.
+        strict: ``True`` or ``False`` to force strictness, or ``None`` to read
+            ``[tool.rrt.tree].board_strict``.
+
+    Returns:
+        The board. An invalid config, an unreadable exceptions file, a failing
+        git call or an unmerged index gives a board whose ``error`` says why, so
+        the caller never sees a traceback. An unreachable base gives a board
+        without rows.
+    """
+    try:
+        policy = load_gate_policy(repo_root)
+    except (OSError, ValueError) as exc:
+        return _error_board(str(exc), strict=bool(strict))
+    effective = policy.board_strict if strict is None else strict
+    try:
+        return _board_for(
+            repo_root, policy, base_flag=base_flag, env=env, staged=staged, strict=effective
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _error_board(str(exc), strict=effective)
+
+
+def board_exit_code(board: Board, *, allow_unreachable_base: bool = False) -> int:
+    """Return the process exit code of *board*: 0 or 1.
+
+    An error is 1. An unreachable base is 1, unless *allow_unreachable_base* is
+    set. A strict board with undeclared or forbidden rows is 1. Anything else is 0.
+    """
+    if allow_unreachable_base and board.status == "base-unreachable":
+        return 0
+    return board.exit_code
+
+
+def _untracked_warning(count: int) -> str:
+    """Return the exact warning for *count* untracked files."""
+    noun = "file" if count == 1 else "files"
+    return f"{count} untracked {noun}: declare, ignore or delete"
+
+
+def _print_board_text(board: Board, printer: DryRunPrinter, *, to_stderr: bool) -> None:
+    """Print the text board, then the untracked warning with the paths beneath it.
+
+    The renderer gets a board without untracked paths, so the warning is printed once.
+    With *to_stderr* the board is a failure report and goes to stderr.
+    """
+    with contextlib.redirect_stdout(sys.stderr) if to_stderr else contextlib.nullcontext():
+        render_board_text(replace(board, untracked=()), printer)
+        if board.untracked:
+            printer.warn(_untracked_warning(len(board.untracked)))
+            for path in board.untracked:
+                printer.list_item(_oneline(path), indent=2)
+
+
+def _failure_text(board: Board) -> str | None:
+    """Return the message of an error or an unreachable base, else ``None``."""
+    return board.error or (board.base.error if not board.base.reachable else None)
+
+
+def _print_diagnostics(board: Board, printer: DryRunPrinter, *, failure: str | None) -> None:
+    """Print the human lines of a machine-mode run; stdout is stderr while the guard is on."""
+    if failure and board.exit_code == 1:
+        printer.line(failure, ok=False, stream=sys.stderr)
+    if board.untracked:
+        printer.warn(_untracked_warning(len(board.untracked)))
+
+
 def cmd_tree_board(args: argparse.Namespace) -> int:
-    """Reserve `rrt tree board`; it reports that the board is not available yet."""
-    return _fail(DryRunPrinter(False), "rrt tree board is not available yet")
+    """Run `rrt tree board`; print the board and return its exit code, 0 or 1.
+
+    The repository is found from the working directory. With ``--json`` or
+    ``--markdown`` stdout carries one document on every path, errors included,
+    and every human line goes to stderr. A failure the board cannot recover
+    from, such as a missing repository, is reported as ``status: "error"``.
+    With ``--allow-unreachable-base`` an unreachable base warns and exits 0, and
+    the JSON ``exit_code`` says 0 as well.
+    """
+    machine = bool(args.json or args.markdown)
+    printer = DryRunPrinter(False)
+    with json_stdout_guard(machine) as real_stdout:
+        repo_root = git.repository_root(Path.cwd())
+        if repo_root is None:
+            board = _error_board("not inside a git repository", strict=bool(args.strict))
+        else:
+            board = run_board(
+                repo_root,
+                base_flag=args.base,
+                env=os.environ,
+                staged=args.staged,
+                strict=args.strict,
+            )
+        code = board_exit_code(board, allow_unreachable_base=args.allow_unreachable_base)
+        failure = _failure_text(board)
+        if args.json:
+            payload = board_to_json(board)
+            payload["exit_code"] = code
+            real_stdout.write(json.dumps(payload) + "\n")
+        elif args.markdown:
+            real_stdout.write(render_board_markdown(board, compact=not args.full))
+        else:
+            _print_board_text(board, printer, to_stderr=code == 1 and failure is not None)
+        if machine:
+            _print_diagnostics(board, printer, failure=failure)
+        if code == 0 and board.status == "base-unreachable":
+            printer.warn("base unreachable, continuing because --allow-unreachable-base is set")
+    return code
+
+
+def _add_tree_board_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the `board` arguments and set its handler.
+
+    ``--json`` and ``--markdown`` exclude each other. ``--strict`` and
+    ``--no-strict`` default to ``None``, which reads the config value.
+    """
+    parser.add_argument("--base", metavar="SHA", help="Diff against this commit.")
+    parser.add_argument(
+        "--strict",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Exit 1 on violations (default: [tool.rrt.tree].board_strict, else advisory).",
+    )
+    output = parser.add_mutually_exclusive_group()
+    add_json_flag(output)
+    output.add_argument(
+        "--markdown",
+        action="store_true",
+        default=False,
+        help="Emit a Markdown note with a stable first line.",
+    )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        default=False,
+        help="With --markdown, show the full board inline instead of inside <details>.",
+    )
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        default=False,
+        help="Diff the index instead of HEAD, so staged changes appear.",
+    )
+    parser.add_argument(
+        "--allow-unreachable-base",
+        action="store_true",
+        default=False,
+        help="Exit 0 with a warning when the base cannot be resolved (for advisory hooks).",
+    )
+    parser.set_defaults(handler=cmd_tree_board)
 
 
 def _add_declare_arguments(parser: argparse.ArgumentParser) -> None:
@@ -228,8 +490,8 @@ def install_tree_verbs(
     verbs = tree_parser.add_subparsers(
         dest="tree_action", metavar="[VERB]", required=False, title="Verbs", prog=tree_parser.prog
     )
-    verbs.add_parser("board", help="Compare the working tree against a base.").set_defaults(
-        handler=cmd_tree_board
+    _add_tree_board_arguments(
+        verbs.add_parser("board", help="Compare the working tree against a base.")
     )
     declare_parser = verbs.add_parser(
         "declare", help=f"Declare a root file or folder in {GATES_DEFAULT}."

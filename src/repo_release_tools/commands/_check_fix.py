@@ -83,11 +83,12 @@ def repo_relative(path: Path, base: Path) -> str:
         return path.as_posix()
 
 
-def add_json_flag(parser: argparse.ArgumentParser) -> None:
+def add_json_flag(parser: argparse.ArgumentParser | argparse._ArgumentGroup) -> None:
     """Register the shared ``--json`` flag on ``parser``.
 
     Args:
-        parser: Parser or subparser that owns a ``--check`` mode.
+        parser: Parser, subparser or argument group (a mutually exclusive group
+            keeps ``--json`` apart from another output flag) that owns the flag.
     """
     parser.add_argument("--json", action="store_true", default=False, help=JSON_FLAG_HELP)
 

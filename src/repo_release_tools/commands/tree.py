@@ -58,6 +58,10 @@ rrt tree --format markdown --inject README.md --anchor project-tree --dry-run
 rrt tree --check --strict --json
 rrt tree declare NOTES.md "Maintainer notes"
 rrt tree declare scripts/ "Developer helper scripts" --dry-run
+rrt tree board
+rrt tree board --base "$(git merge-base HEAD origin/main)" --strict
+rrt tree board --json
+rrt tree board --markdown --full
 ```
 
 ## Embedding a tree into a Markdown file
@@ -132,6 +136,20 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     branches that declare different paths merge cleanly.
 - `declare` refuses a path inside the architecture root. Declare units in
     `[tool.rrt.architecture]` instead.
+- `rrt tree board` lists what the branch brings in against a base commit. The
+    base comes from `--base`, then the GitLab and GitHub pull-request variables,
+    then the merge-base with the remote default branch.
+- If the first base source cannot be resolved, the board reports
+    `base-unreachable` and exits 1. It never falls back to another base.
+    Fetch more history, or pass `--allow-unreachable-base` in an advisory hook.
+- `rrt tree board` is advisory and exits 0 by default. `--strict` or
+    `[tool.rrt.tree].board_strict` makes violations exit 1, and `--no-strict`
+    overrides the config. Exit codes are only 0 and 1.
+- With `--json` the `status` field names the cause: `ok`, `undeclared`,
+    `forbidden-gate`, `base-unreachable` or `error`. With `--markdown`, stdout holds
+    only the note. Human lines go to stderr in both modes.
+- Untracked files only warn. They are never board rows and never change the
+    exit code. `--staged` compares the index instead of `HEAD`.
 - A first argument named `board` or `declare` is read as a verb. Write
     `rrt tree ./board` to render a directory with that name.
 
@@ -170,7 +188,6 @@ from repo_release_tools.commands._check_fix import (
 )
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
-from repo_release_tools.commands.tree_board import install_tree_verbs
 from repo_release_tools.state import (
     hash_content,
     hash_file,
@@ -1632,4 +1649,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         epilog=TREE_EPILOG,
     )
     _add_tree_arguments(parser)
+    # Imported here: tree_board reaches workflow.hooks, which imports this module.
+    from repo_release_tools.commands.tree_board import install_tree_verbs
+
     install_tree_verbs(parser, _add_tree_arguments)

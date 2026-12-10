@@ -107,6 +107,7 @@ paths = [
     "tests/test_banner.py",
     "tests/commands/test_docs_map.py",
     "scripts/regen_badges.py",
+    "tests/commands/test_tree_board_cmd.py",
     "docs/assets/js/theme-toggle.js",
     "docs/src/content/docs/agent-instructions.mdx",
     "src/repo_release_tools/docs/api_index.py",

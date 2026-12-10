@@ -386,11 +386,6 @@ def test_load_gate_policy_reports_an_unreadable_exceptions_file(repo: Path) -> N
         load_gate_policy(repo)
 
 
-def test_cmd_tree_board_is_a_placeholder(capsys: pytest.CaptureFixture[str]) -> None:
-    assert cmd_tree_board(argparse.Namespace()) == 1
-    assert "not available yet" in capsys.readouterr().err
-
-
 # ---------------------------------------------------------------------------
 # Real git merges
 # ---------------------------------------------------------------------------
@@ -485,7 +480,7 @@ def test_tree_declare_accepts_dry_run() -> None:
     assert _parse("tree", "declare", "--dry-run", "NOTES.md", "Notes").dry_run is True
 
 
-def test_tree_board_parses_to_the_placeholder() -> None:
+def test_tree_board_parses_to_the_board_command() -> None:
     args = _parse("tree", "board")
     assert (args.tree_action, args.handler) == ("board", cmd_tree_board)
 
