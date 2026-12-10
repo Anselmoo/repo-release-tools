@@ -364,6 +364,7 @@ def _manifest_block(hook_id: str) -> str:
 def test_pre_commit_manifest_publishes_tree_update() -> None:
     block = _manifest_block("rrt-tree-update")
     assert "entry: rrt-hooks tree-update" in block
+    assert "stages: [pre-commit]" in block
     assert "pass_filenames: false" in block
     assert "always_run: true" in block
 
@@ -409,3 +410,17 @@ def test_hook_docstring_table_lists_new_hooks_and_current_snapshot_flag() -> Non
     assert "`rrt-hooks lock-merge`" in doc
     assert "rrt tree --lock" not in doc
     assert "rrt tree --snapshot" in doc
+
+
+def test_hook_docs_promise_rare_conflicts_and_name_the_repair() -> None:
+    doc = hooks.PRE_COMMIT_DOC
+    assert "never conflict" not in doc
+    assert "never conflicts" not in doc
+    assert "rarely conflict" in doc
+    assert "leave git's normal conflict" in doc
+    assert "rrt tree --snapshot" in doc
+
+
+def test_hook_docs_give_the_uvx_driver_for_pre_commit_users() -> None:
+    doc = hooks.PRE_COMMIT_DOC
+    assert "uvx --from repo-release-tools rrt-hooks lock-merge %O %A %B %P" in doc

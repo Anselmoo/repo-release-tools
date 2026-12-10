@@ -211,6 +211,7 @@
     tracked structure changed, so unchanged trees never produce a diff.
   entry: rrt-hooks tree-update
   language: python
+  stages: [pre-commit]
   pass_filenames: false
   always_run: true
   minimum_pre_commit_version: "3.2.0"

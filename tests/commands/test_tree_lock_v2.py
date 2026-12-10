@@ -764,3 +764,9 @@ def test_snapshot_repairs_conflicted_lock(
     assert _lock_paths(tmp_path) == ["a.py"]
     capsys.readouterr()
     assert tree.cmd_tree(_args(check=True, strict=True)) == 0
+
+
+def test_tree_docs_tell_users_to_migrate_on_the_default_branch_first() -> None:
+    doc = tree.__doc__ or ""
+    assert "Migrate on the default branch first, then merge it into open branches." in doc
+    assert "uvx --from repo-release-tools rrt-hooks lock-merge %O %A %B %P" in doc
