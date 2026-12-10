@@ -78,6 +78,14 @@ def test_detect_drift_round_trips_for_every_file_name(tmp_path: Path, file_name:
     assert detect_drift(cfg, repo) == []
 
 
+def test_detect_drift_clean_after_generate_with_nested_targets(tmp_path: Path) -> None:
+    """Child READMEs created in the same run are already in the parent's tree."""
+    repo = _make_repo(tmp_path, {"src/a/m.py": "", "src/a/sub/m.py": "", "src/a/sub/x/m.py": ""})
+    cfg = MapConfig(root="src")
+    generate(cfg, repo)
+    assert detect_drift(cfg, repo) == []
+
+
 def test_detect_drift_clean_when_prose_surrounds_the_block(tmp_path: Path) -> None:
     """Hand-written prose outside the anchors never counts as drift."""
     repo, cfg = _generated_repo(tmp_path)

@@ -280,3 +280,17 @@ def test_docs_map_hooks_with_default_relative_root(
     assert hooks.main(["docs-map-update"]) == 0
     assert (repo / "src" / "a" / "README.md").exists()
     assert hooks.main(["docs-map-check"]) == 0
+
+
+def test_docs_map_hooks_converge_on_nested_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One ``docs-map-update`` leaves nested targets that ``docs-map-check`` accepts."""
+    from repo_release_tools.workflow import hooks
+
+    repo = _make_repo_with_map(tmp_path)
+    (repo / "src" / "a" / "sub").mkdir()
+    (repo / "src" / "a" / "sub" / "m.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+    assert hooks.main(["docs-map-update"]) == 0
+    assert hooks.main(["docs-map-check"]) == 0

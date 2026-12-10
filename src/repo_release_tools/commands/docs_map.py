@@ -263,29 +263,37 @@ def apply_to_file(
 def generate(config: MapConfig, repo_root: Path, *, dry_run: bool = False) -> list[MapResult]:
     """Generate (or preview) a purpose doc for every target directory.
 
-    A newly created file shows up in its own directory tree. Such a file is
-    therefore rendered a second time right after creation, so a later run
-    (and `rrt docs map --check`) finds it up to date. The result still reports
-    ``created``.
+    A newly created file appears in the tree of its own directory and of every
+    ancestor target within ``tree_max_depth``. When a real run creates any file,
+    every target is therefore rendered once more, so a later run (and
+    `rrt docs map --check`) finds all files up to date. Files created in the
+    first pass report ``created``; an ``uptodate`` file the second pass had to
+    rewrite reports ``updated``.
     """
     results: list[MapResult] = []
     for directory in iter_target_directories(config, repo_root):
         block = build_full_block(directory, config, repo_root)
         file_path = directory / config.file_name
-        result = apply_to_file(file_path, block, on_conflict=config.on_conflict, dry_run=dry_run)
-        if result.status == "created" and not dry_run:
-            result = _settle_created_file(result, config, repo_root)
-        results.append(result)
-    return results
+        results.append(
+            apply_to_file(file_path, block, on_conflict=config.on_conflict, dry_run=dry_run)
+        )
+    if dry_run or not any(r.status == "created" for r in results):
+        return results
+    return [_settle(first, config, repo_root) for first in results]
 
 
-def _settle_created_file(result: MapResult, config: MapConfig, repo_root: Path) -> MapResult:
-    """Re-render a just-created file so its own entry appears in the tree block."""
-    block = build_full_block(result.directory, config, repo_root)
-    apply_to_file(result.file_path, block, on_conflict="merge")
+def _settle(first: MapResult, config: MapConfig, repo_root: Path) -> MapResult:
+    """Re-render *first*'s file now that every new sibling and child file exists.
+
+    Files created in the first pass are written with ``merge`` since they now
+    exist; every other file keeps ``config.on_conflict``.
+    """
+    block = build_full_block(first.directory, config, repo_root)
+    mode = "merge" if first.status == "created" else config.on_conflict
+    second = apply_to_file(first.file_path, block, on_conflict=mode)
     return MapResult(
-        directory=result.directory,
-        file_path=result.file_path,
-        status="created",
+        directory=first.directory,
+        file_path=first.file_path,
+        status=second.status if first.status == "uptodate" else first.status,
         desired_block=block,
     )

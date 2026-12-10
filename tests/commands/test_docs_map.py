@@ -350,3 +350,35 @@ def test_generate_is_idempotent_after_creating_files(tmp_path: Path) -> None:
     assert "README.md" in (repo / "src" / "a" / "README.md").read_text(encoding="utf-8")
     assert first[0].desired_block == build_full_block(first[0].directory, cfg, repo)
     assert [r.status for r in generate(cfg, repo)] == ["uptodate"]
+
+
+def test_generate_is_idempotent_for_nested_targets(tmp_path: Path) -> None:
+    """A README created in a child directory also appears in the parent's tree."""
+    repo = _make_repo(tmp_path, {"src/a/m.py": "", "src/a/sub/m.py": ""})
+    cfg = MapConfig(root="src")
+    first = generate(cfg, repo)
+    assert [r.status for r in first] == ["created", "created"]
+    assert [r.status for r in generate(cfg, repo)] == ["uptodate", "uptodate"]
+
+
+def test_generate_is_idempotent_when_only_the_child_is_new(tmp_path: Path) -> None:
+    """A parent file that is already settled is refreshed when a child file appears."""
+    repo = _make_repo(tmp_path, {"src/a/m.py": ""})
+    cfg = MapConfig(root="src")
+    generate(cfg, repo)
+    (repo / "src" / "a" / "sub").mkdir()
+    (repo / "src" / "a" / "sub" / "m.py").write_text("", encoding="utf-8")
+    first = {r.directory.name: r.status for r in generate(cfg, repo)}
+    assert first == {"a": "updated", "sub": "created"}
+    assert {r.status for r in generate(cfg, repo)} == {"uptodate"}
+
+
+def test_generate_second_pass_keeps_skip_mode_for_existing_files(tmp_path: Path) -> None:
+    """Under skip, existing files are never rewritten, even by the settling pass."""
+    repo = _make_repo(tmp_path, {"src/a/m.py": "", "src/b/m.py": ""})
+    (repo / "src" / "a" / "README.md").write_text("hand written\n", encoding="utf-8")
+    cfg = MapConfig(root="src", on_conflict="skip")
+    statuses = {r.directory.name: r.status for r in generate(cfg, repo)}
+    assert statuses == {"a": "skipped", "b": "created"}
+    assert (repo / "src" / "a" / "README.md").read_text(encoding="utf-8") == "hand written\n"
+    assert {r.status for r in generate(cfg, repo)} == {"skipped"}
