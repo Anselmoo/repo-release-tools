@@ -531,7 +531,8 @@ def merge_gates(
     edited or deleted it), that side wins. When both sides made the same
     change, it is kept. When both changed it differently, the key is a
     conflict: the merged mapping keeps the value of *ours* (or omits the key
-    when *ours* deleted it) and the key is listed for the caller to report.
+    when *ours* deleted it) and the key is listed. A caller must refuse the
+    merge and report the keys when the list is not empty.
 
     Args:
         base: Exceptions in the common ancestor.

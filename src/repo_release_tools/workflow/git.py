@@ -1125,10 +1125,9 @@ def glob_match(path: str, pattern: str) -> bool:
     reach below the segments it spells out (``src/*`` skips ``src/a/b.py``).
     ``?`` and ``[...]`` match one byte, as in git.
 
-    Known gaps, which fail closed (the match is narrower than git's): ``**``
+    Known gap, which fails closed (the match is narrower than git's): ``**``
     glued to a literal (``a**``, ``docs**/*``) acts as a single ``*`` and does
-    not cross ``/``, and a doubled slash in the pattern matches only a doubled
-    slash in the path.
+    not cross ``/``.
 
     Args:
         path: Repository-relative POSIX path.

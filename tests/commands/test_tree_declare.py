@@ -15,7 +15,7 @@ from repo_fixtures import init_git_repo
 
 from repo_release_tools import cli
 from repo_release_tools.commands import tree, tree_board
-from repo_release_tools.commands._tree_board import load_gate_policy
+from repo_release_tools.commands._tree_board import classify_path, load_gate_policy
 from repo_release_tools.commands.tree_board import (
     TREE_VERBS,
     cmd_tree_board,
@@ -36,6 +36,15 @@ from repo_release_tools.state import (
 )
 
 SURROGATE = "bad\udce9name.md"
+
+_CONFIG = (
+    '[project]\nname = "example"\nversion = "0.1.0"\n\n[tool.rrt]\n\n'
+    '[[tool.rrt.version_targets]]\npath = "pyproject.toml"\nkind = "pep621"\n\n'
+)
+_ARCH = (
+    '[tool.rrt.architecture]\nroot = "src/acme"\n'
+    'top_level_files = ["__init__.py"]\n\n[[tool.rrt.architecture.units]]\nname = "core"\n'
+)
 
 
 @pytest.fixture(autouse=True)
@@ -167,6 +176,62 @@ def test_declare_folder_entry(repo: Path) -> None:
     assert load_gate_policy(repo).exceptions == {"scripts/": "Developer helper scripts"}
 
 
+def test_declare_an_existing_directory_is_a_folder_key(repo: Path) -> None:
+    (repo / "scripts").mkdir()
+    assert cmd_tree_declare(_args("scripts", "Helpers")) == 0
+    assert read_gates(gates_path(repo)) == {"scripts/": "Helpers"}
+
+
+@pytest.mark.parametrize("raw", ["scripts/.", "./scripts/./", "scripts/", "scripts"])
+def test_normalize_keeps_a_folder_a_folder(repo: Path, raw: str) -> None:
+    (repo / "scripts").mkdir()
+    assert normalize_declared_path(raw, repo_root=repo, cwd=repo) == "scripts/"
+
+
+def test_normalize_keeps_a_file_and_a_missing_name_a_file(repo: Path) -> None:
+    (repo / "NOTES.md").write_text("x", encoding="utf-8")
+    assert normalize_declared_path("NOTES.md", repo_root=repo, cwd=repo) == "NOTES.md"
+    assert normalize_declared_path("missing", repo_root=repo, cwd=repo) == "missing"
+
+
+def test_normalize_keeps_a_symlink_to_a_directory_a_file(repo: Path) -> None:
+    (repo / "real").mkdir()
+    (repo / "link").symlink_to(repo / "real", target_is_directory=True)
+    assert normalize_declared_path("link", repo_root=repo, cwd=repo) == "link"
+
+
+def test_declare_a_folder_covers_its_children(repo: Path) -> None:
+    (repo / "scripts").mkdir()
+    cmd_tree_declare(_args("scripts", "Helpers"))
+    assert load_gate_policy(repo).exceptions == {"scripts/": "Helpers"}
+    assert classify_path("scripts/run.sh", load_gate_policy(repo)).allowed is True
+
+
+def test_declare_survives_a_corrupt_architecture_baseline(repo: Path) -> None:
+    baseline = repo / ".rrt" / "architecture.baseline.toml"
+    baseline.parent.mkdir(parents=True)
+    baseline.write_text("<<<<<<< ours\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(_CONFIG + _ARCH, encoding="utf-8")
+    assert cmd_tree_declare(_args("NOTES.md", "Notes")) == 0
+    assert read_gates(gates_path(repo)) == {"NOTES.md": "Notes"}
+    with pytest.raises(ValueError, match="architecture baseline"):
+        load_gate_policy(repo)
+
+
+def test_cmd_declare_without_a_tool_rrt_table_still_declares(repo: Path) -> None:
+    (repo / "pyproject.toml").write_text('[project]\nname = "example"\n', encoding="utf-8")
+    assert cmd_tree_declare(_args("NOTES.md", "Notes")) == 0
+    assert read_gates(gates_path(repo)) == {"NOTES.md": "Notes"}
+
+
+def test_cmd_declare_reports_an_invalid_rrt_config(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (repo / "pyproject.toml").write_text("[tool.rrt]\nbogus = [", encoding="utf-8")
+    assert cmd_tree_declare(_args("NOTES.md", "Notes")) == 1
+    assert "Failed to load rrt configuration" in capsys.readouterr().err
+
+
 def test_declare_dry_run_writes_nothing(repo: Path) -> None:
     assert declare(repo, "NOTES.md", "Notes", arch=None, dry_run=True) is True
     assert not gates_path(repo).exists()
@@ -270,13 +335,7 @@ def test_cmd_declare_reports_errors_on_stderr(
 def test_cmd_declare_rejects_an_architecture_path(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    (repo / "pyproject.toml").write_text(
-        '[project]\nname = "example"\nversion = "0.1.0"\n\n[tool.rrt]\n\n'
-        '[[tool.rrt.version_targets]]\npath = "pyproject.toml"\nkind = "pep621"\n\n'
-        '[tool.rrt.architecture]\nroot = "src/acme"\n'
-        'top_level_files = ["__init__.py"]\n\n[[tool.rrt.architecture.units]]\nname = "core"\n',
-        encoding="utf-8",
-    )
+    (repo / "pyproject.toml").write_text(_CONFIG + _ARCH, encoding="utf-8")
     assert cmd_tree_declare(_args("src/acme/stray.py", "P")) == 1
     assert "[tool.rrt.architecture]" in capsys.readouterr().err
 
@@ -497,12 +556,42 @@ def test_install_tree_verbs_builds_a_fresh_twin_per_call() -> None:
     assert (namespace.path, namespace.tree_action, namespace.handler) == ("src", None, "h")
 
 
-def test_completion_includes_tree_verbs() -> None:
-    script = cli._generate_completion("bash", cli.build_parser())
-    tree_case = script.split("tree)")[1].split(";;")[0]
+def _script(shell: str) -> str:
+    return cli._generate_completion(shell, cli.build_parser())
+
+
+def test_completion_includes_tree_verbs_in_bash() -> None:
+    tree_case = _script("bash").split("tree)")[1].split(";;")[0]
     assert "declare" in tree_case and "board" in tree_case
     assert "--format" in tree_case
     assert "--dry-run" in tree_case
+
+
+def test_completion_offers_verbs_to_fish_as_arguments_not_flags() -> None:
+    lines = _script("fish").splitlines()
+    guard = "-n '__fish_seen_subcommand_from tree'"
+    assert f"complete -c rrt {guard} -a declare -d 'verb'" in lines
+    assert f"complete -c rrt {guard} -a board -d 'verb'" in lines
+    assert not [line for line in lines if " -l declare" in line or " -l board" in line]
+    assert not [line for line in lines if " -l new " in line or " -l rescue " in line]
+
+
+def test_completion_offers_verbs_to_zsh_as_a_positional_spec() -> None:
+    tree_case = _script("zsh").split("(tree)")[1].split(";;")[0]
+    assert "'1:verb:(board declare)'" in tree_case
+    assert "'--format'" in tree_case
+    assert "'declare'" not in tree_case.replace("(board declare)", "")
+
+
+def test_completion_gives_verbs_to_every_command_with_subparsers() -> None:
+    zsh_branch = _script("zsh").split("(branch)")[1].split(";;")[0]
+    assert "'1:verb:(" in zsh_branch and "new" in zsh_branch
+    bash_branch = _script("bash").split("branch)")[1].split(";;")[0]
+    assert "new" in bash_branch
+
+
+def test_completion_without_verbs_has_no_verb_spec() -> None:
+    assert "'1:verb:" not in _script("zsh").split("(bump)")[1].split(";;")[0]
 
 
 def test_gates_file_round_trips_through_tomllib(repo: Path) -> None:

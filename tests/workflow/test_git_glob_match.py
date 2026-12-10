@@ -43,6 +43,8 @@ _FILES = (
     "cafe.txt",
     "notex.md",
     "back\\slash.txt",
+    "tab\there.txt",
+    "ctl\x01name.txt",
 )
 
 _PATTERNS = (
@@ -62,6 +64,8 @@ _PATTERNS = (
     "[[:graph:]]*.md",
     "[[:cntrl:]]*",
     "caf[[:print:]]*.txt",
+    "tab[[:blank:]]here.txt",
+    "ctl[[:cntrl:]]name.txt",
     "note[1",
     "note[z-a].md",
     "scripts",
@@ -102,7 +106,10 @@ def tracked(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
     for rel in _FILES:
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("x", encoding="utf-8")
+        try:
+            target.write_text("x", encoding="utf-8")
+        except OSError:
+            continue
     subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True)
     listed = subprocess.run(
         ["git", "ls-files", "-z"], cwd=root, check=True, capture_output=True

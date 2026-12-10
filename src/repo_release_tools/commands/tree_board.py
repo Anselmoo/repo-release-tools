@@ -25,7 +25,7 @@ from pathlib import Path, PurePath
 
 from repo_release_tools.architecture.core import arch_root_prefix
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
-from repo_release_tools.config import ArchitectureConfig
+from repo_release_tools.config import ArchitectureConfig, is_missing_tool_rrt_error, load_config
 from repo_release_tools.state import GATES_DEFAULT, gates_path, read_gates, write_gates
 from repo_release_tools.ui import DryRunPrinter
 from repo_release_tools.workflow import git
@@ -44,8 +44,10 @@ def normalize_declared_path(raw: str, *, repo_root: Path, cwd: Path) -> str:
     """Turn a path typed in *cwd* into the repo-relative POSIX key of the exceptions file.
 
     The path is resolved lexically against *cwd*: `./` and `..` segments are
-    folded and the filesystem is never consulted. A trailing `/` is kept, so
-    `scripts/` stays a folder entry.
+    folded. The filesystem is read only to tell a directory from a file. A trailing `/` is kept, so
+    `scripts/` stays a folder entry. So does `scripts/.` and the bare name of
+    an existing directory, so a declaration covers the folder's children. A
+    symlink to a directory stays a file entry.
 
     Args:
         raw: The path as typed.
@@ -75,7 +77,13 @@ def normalize_declared_path(raw: str, *, repo_root: Path, cwd: Path) -> str:
         raise ValueError("path must name a file or folder, not the repository root")
     if joined == ".." or joined.startswith("../"):
         raise ValueError(f"path escapes the repository: {raw}")
-    return f"{joined}/" if raw.endswith("/") else joined
+    is_folder = raw.endswith(("/", "/.")) or _is_real_directory(repo_root / joined)
+    return f"{joined}/" if is_folder else joined
+
+
+def _is_real_directory(path: Path) -> bool:
+    """Return whether *path* is a directory that is not a symlink; git tracks a symlink as a file."""
+    return path.is_dir() and not path.is_symlink()
 
 
 def _check_purpose(purpose: str) -> None:
@@ -131,7 +139,10 @@ def declare(
             f"{path} is inside the architecture root; declare it in [tool.rrt.architecture] instead"
         )
     target = gates_path(repo_root)
-    exceptions = read_gates(target)
+    try:
+        exceptions = read_gates(target)
+    except ValueError as exc:
+        raise ValueError(f"Failed to read the exceptions file {target}: {exc}") from exc
     if exceptions.get(path) == purpose:
         return False
     if not dry_run:
@@ -145,14 +156,27 @@ def _fail(printer: DryRunPrinter, message: str) -> int:
     return 1
 
 
-def cmd_tree_declare(args: argparse.Namespace) -> int:
-    """Run `rrt tree declare`; print what changed and return 0, or print the error and return 1.
+def _load_arch(repo_root: Path) -> ArchitectureConfig | None:
+    """Return the ``[tool.rrt.architecture]`` declaration, or ``None`` without rrt config.
 
-    The gate policy module is imported here, not at module level: it reaches
-    the git hooks, which import `rrt tree` and so this module.
+    Only the config is read, so an unreadable architecture baseline or a
+    failing git call never blocks a declaration.
+
+    Raises:
+        ValueError: The rrt config is invalid.
     """
-    from repo_release_tools.commands._tree_board import load_gate_policy
+    try:
+        return load_config(repo_root).architecture
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        if is_missing_tool_rrt_error(exc):
+            return None
+        raise ValueError(f"Failed to load rrt configuration: {exc}") from exc
 
+
+def cmd_tree_declare(args: argparse.Namespace) -> int:
+    """Run `rrt tree declare`; print what changed and return 0, or print the error and return 1."""
     printer = DryRunPrinter(args.dry_run)
     cwd = Path.cwd()
     repo_root = git.repository_root(cwd)
@@ -160,7 +184,7 @@ def cmd_tree_declare(args: argparse.Namespace) -> int:
         return _fail(printer, "not inside a git repository")
     try:
         path = normalize_declared_path(args.path, repo_root=repo_root, cwd=cwd)
-        arch = load_gate_policy(repo_root).arch
+        arch = _load_arch(repo_root)
         written = declare(repo_root, path, args.purpose, arch=arch, dry_run=args.dry_run)
     except (OSError, ValueError) as exc:
         return _fail(printer, str(exc))
@@ -202,7 +226,7 @@ def install_tree_verbs(
             parser. It builds the verb-free twin.
     """
     verbs = tree_parser.add_subparsers(
-        dest="tree_action", metavar="VERB", required=False, title="Verbs", prog=tree_parser.prog
+        dest="tree_action", metavar="[VERB]", required=False, title="Verbs", prog=tree_parser.prog
     )
     verbs.add_parser("board", help="Compare the working tree against a base.").set_defaults(
         handler=cmd_tree_board
