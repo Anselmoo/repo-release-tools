@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -700,6 +701,24 @@ def collect_generated_paths(root: Path) -> tuple[tuple[str, ...], list[tuple[str
     return patterns, sorted(owners.items())
 
 
+def _write_paths(paths: list[str]) -> None:
+    """Write one path per line to stdout, even when a name is not valid UTF-8.
+
+    Names read from git carry ``surrogateescape`` code points, which a text
+    stream cannot encode. The bytes go straight to ``sys.stdout.buffer`` when
+    it exists; a stream without one gets the same bytes decoded with
+    ``replace`` so the write cannot raise.
+    """
+    sys.stdout.flush()
+    data = b"".join(os.fsencode(path) + b"\n" for path in paths)
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write(data)
+        buffer.flush()
+        return
+    sys.stdout.write(data.decode(sys.stdout.encoding or "utf-8", errors="replace"))
+
+
 def cmd_generated(args: argparse.Namespace) -> int:
     """List the paths rrt owns: generated files, ``.rrt`` state and docs-map targets.
 
@@ -709,11 +728,13 @@ def cmd_generated(args: argparse.Namespace) -> int:
     configuration or git error.
     """
     opts = GeneratedOptions.from_args(args)
-    root = Path.cwd().resolve()
+    cwd = Path.cwd()
     p = VerbosePrinter(verbose=opts.verbose)
-    if not git.is_git_repository(root):
-        p.line(f"{root} is not inside a Git work tree.", ok=False, stream=sys.stderr)
+    found = git.repository_root(cwd)
+    if found is None:
+        p.line(f"{cwd} is not inside a Git work tree.", ok=False, stream=sys.stderr)
         return 1
+    root = found.resolve()
     try:
         patterns, entries = collect_generated_paths(root)
     except (RuntimeError, ValueError) as exc:
@@ -726,7 +747,7 @@ def cmd_generated(args: argparse.Namespace) -> int:
         }
         sys.stdout.write(json.dumps(payload) + "\n")
     else:
-        sys.stdout.write("".join(f"{path}\n" for path, _ in entries))
+        _write_paths([path for path, _ in entries])
     return 0
 
 

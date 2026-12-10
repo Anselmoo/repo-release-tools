@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -309,3 +312,86 @@ def test_config_file_without_rrt_section_is_treated_as_unconfigured(
     assert _run(as_json=True) == 0
 
     assert _json(capsys) == {"patterns": [], "paths": []}
+
+
+def test_subdirectory_run_matches_the_repository_root_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _repo(
+        tmp_path,
+        extra=(
+            '\n[tool.rrt.git]\ngenerated = ["HANDOFF.md"]\n\n[tool.rrt.docs.map]\nroot = "src"\n'
+        ),
+    )
+    (root / ".rrt").mkdir()
+    (root / ".rrt" / "tree.lock.toml").write_text("a = 1\n")
+    (root / "src" / "alpha").mkdir(parents=True)
+    (root / "src" / "alpha" / "m.py").write_text("x = 1\n")
+    (root / "src" / "alpha" / "README.md").write_text("purpose\n")
+    monkeypatch.chdir(root)
+    assert _run(as_json=True) == 0
+    from_root = _json(capsys)
+
+    monkeypatch.chdir(root / "src" / "alpha")
+    assert _run(as_json=True) == 0
+    from_subdirectory = _json(capsys)
+
+    assert from_root["paths"] == [
+        {"path": ".rrt/tree.lock.toml", "source": "rrt-lock"},
+        {"path": "HANDOFF.md", "source": "git.generated"},
+        {"path": "src/alpha/README.md", "source": "docs-map"},
+    ]
+    assert from_subdirectory == from_root
+
+
+def test_repository_root_returns_none_outside_a_work_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+
+    assert git.repository_root(tmp_path) is None
+
+
+def test_repository_root_returns_none_when_git_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing(*_args: object, **_kwargs: object) -> object:
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(subprocess, "run", missing)
+
+    assert git.repository_root(tmp_path) is None
+
+
+def test_tracked_paths_returns_none_when_git_fails(tmp_path: Path) -> None:
+    assert git.tracked_paths(tmp_path) is None
+
+
+def test_text_mode_writes_non_utf8_names_as_raw_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    name = os.fsdecode(b"odd-\xff.md")
+    monkeypatch.setattr(git, "tracked_paths_matching", lambda *_a, **_k: [name])
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="utf-8"))
+
+    assert _run() == 0
+
+    assert raw.getvalue() == b"odd-\xff.md\n"
+
+
+def test_text_mode_without_a_byte_buffer_never_raises_on_non_utf8_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    name = os.fsdecode(b"odd-\xff.md")
+    monkeypatch.setattr(git, "tracked_paths_matching", lambda *_a, **_k: [name])
+    stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stream)
+
+    assert _run() == 0
+
+    assert stream.getvalue() == "odd-�.md\n"

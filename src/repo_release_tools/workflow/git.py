@@ -119,7 +119,7 @@ import os
 import posixpath
 import re
 import subprocess
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -232,6 +232,29 @@ def capture_checked(cmd: list[str], cwd: Path) -> str:
     return result.stdout.strip()
 
 
+def _ls_files_z(repo_root: Path, pathspecs: Sequence[str] = ()) -> list[str]:
+    """Run ``git ls-files -z --cached`` in *repo_root* and return the names it prints.
+
+    Names are decoded with the filesystem encoding and ``surrogateescape``, so
+    they compare equal to the names a directory walk yields, even when a name
+    is not valid UTF-8. *pathspecs*, when given, limit the listing.
+
+    Raises:
+        RuntimeError: When git is unavailable or ``git ls-files`` fails.
+    """
+    cmd = ["git", "ls-files", "-z", "--cached"]
+    if pathspecs:
+        cmd += ["--", *pathspecs]
+    try:
+        result = subprocess.run(cmd, cwd=repo_root, capture_output=True, check=False)
+    except OSError as exc:
+        raise RuntimeError(f"git ls-files could not run: {exc}") from exc
+    if result.returncode != 0:
+        detail = os.fsdecode(result.stderr).strip()
+        raise RuntimeError(f"git ls-files failed: {detail}")
+    return [os.fsdecode(item) for item in result.stdout.split(b"\0") if item]
+
+
 def tracked_paths(repo_root: Path) -> set[str] | None:
     """Return every path in the git index, relative to *repo_root* with ``/`` separators.
 
@@ -249,17 +272,9 @@ def tracked_paths(repo_root: Path) -> set[str] | None:
         command fails (for example outside a work tree).
     """
     try:
-        result = subprocess.run(
-            ["git", "ls-files", "-z", "--cached"],
-            cwd=repo_root,
-            capture_output=True,
-            check=False,
-        )
-    except OSError:
+        return set(_ls_files_z(repo_root))
+    except RuntimeError:
         return None
-    if result.returncode != 0:
-        return None
-    return {os.fsdecode(item) for item in result.stdout.split(b"\0") if item}
 
 
 def tracked_paths_matching(repo_root: Path, patterns: Iterable[str]) -> list[str]:
@@ -284,19 +299,29 @@ def tracked_paths_matching(repo_root: Path, patterns: Iterable[str]) -> list[str
     specs = generated_pathspecs(patterns)
     if not specs:
         return []
+    return sorted(set(_ls_files_z(repo_root, specs)))
+
+
+def repository_root(cwd: Path) -> Path | None:
+    """Return the work-tree root that contains *cwd*, or ``None`` outside a work tree.
+
+    Uses ``git rev-parse --show-toplevel`` so commands run from a subdirectory
+    still read the repository's own config and state. Also ``None`` when git
+    cannot run.
+    """
     try:
         result = subprocess.run(
-            ["git", "ls-files", "-z", "--cached", "--", *specs],
-            cwd=repo_root,
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=cwd,
             capture_output=True,
             check=False,
         )
-    except OSError as exc:
-        raise RuntimeError(f"git ls-files could not run: {exc}") from exc
-    if result.returncode != 0:
-        detail = os.fsdecode(result.stderr).strip()
-        raise RuntimeError(f"git ls-files failed: {detail}")
-    return sorted({os.fsdecode(item) for item in result.stdout.split(b"\0") if item})
+    except OSError:
+        return None
+    raw = os.fsdecode(result.stdout).strip()
+    if result.returncode != 0 or not raw:
+        return None
+    return Path(raw)
 
 
 def list_tags(cwd: Path) -> list[str]:
