@@ -10,8 +10,11 @@ import pytest
 from repo_release_tools.architecture.core import (
     FINDING_KINDS,
     Finding,
+    classify_arch_entry,
     collect_findings,
+    declared_entry_names,
     root_module_name,
+    unit_is_placed,
 )
 from repo_release_tools.config.arch_config import _load_architecture_config
 from repo_release_tools.config.model import ArchitectureConfig
@@ -814,3 +817,67 @@ def test_relative_cwd_root_yields_same_ids_as_absolute_root(
     assert ids(relative) == ids(absolute)
     assert "layer-import:src/acme/core/bad.py -> src/acme/api/tool.py" in ids(absolute)
     assert "undeclared:src/acme/stray.py" in ids(absolute)
+
+
+# ---------------------------------------------------------------------------
+# Shared predicates (used by the tree board)
+# ---------------------------------------------------------------------------
+
+
+def test_arch_predicates() -> None:
+    """Declared names, placement and first-level classification follow the config."""
+    arch = make_config(
+        ["core", "util"], layers=["core"], top_level_files=["__init__.py", "sub/x.py"]
+    )
+    assert declared_entry_names(arch) == ("core", "util", "__init__.py", "sub/x.py")
+    core, util = arch.units
+    assert unit_is_placed(arch, core) and not unit_is_placed(arch, util)
+    assert unit_is_placed(make_config(["core"]), core)
+    assert classify_arch_entry(arch, "core") == ("unit", core)
+    assert classify_arch_entry(arch, "util") == ("unplaced", util)
+    assert classify_arch_entry(arch, "__init__.py") == ("top-level-file", None)
+    assert classify_arch_entry(arch, "sub") == ("top-level-file", None)
+    assert classify_arch_entry(arch, ".hidden") == ("ignored", None)
+    assert classify_arch_entry(arch, "stray.py") == ("undeclared", None)
+
+
+def test_declared_name_beats_the_hidden_name_filter() -> None:
+    """A unit called ``build`` or a ``.keep`` top-level file is declared, not ignored."""
+    arch = make_config(["build"], top_level_files=[".keep"])
+    assert classify_arch_entry(arch, "build")[0] == "unit"
+    assert classify_arch_entry(arch, ".keep") == ("top-level-file", None)
+
+
+def test_arch_predicates_parity_with_collect_findings(tmp_path: Path) -> None:
+    """First-level entries flagged undeclared or unplaced equal the findings' subjects."""
+    arch = make_config(["core", "util", "gone"], layers=["core"])
+    build(
+        tmp_path,
+        pkg_files(
+            "core",
+            "util",
+            "other",
+            extra={
+                f"{PKG}/stray.py": "",
+                f"{PKG}/.cache/x": "",
+                f"{PKG}/__pycache__/x.pyc": "",
+                f"{PKG}/build/x.py": "",
+            },
+        ),
+    )
+    findings = collect_findings(arch, tmp_path, is_ignored=None)
+    flagged = {
+        f"{placement}:{PKG}/{entry.name}"
+        for entry in (tmp_path / PKG).iterdir()
+        if (placement := classify_arch_entry(arch, entry.name)[0]) in ("undeclared", "unplaced")
+    }
+    expected = {f.id for f in findings if f.kind in ("undeclared", "unplaced")}
+    assert (
+        flagged
+        == expected
+        == {
+            f"undeclared:{PKG}/stray.py",
+            f"undeclared:{PKG}/other",
+            f"unplaced:{PKG}/util",
+        }
+    )

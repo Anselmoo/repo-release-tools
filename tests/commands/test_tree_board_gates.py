@@ -9,12 +9,6 @@ from typing import Any
 import pytest
 from repo_fixtures import init_git_repo
 
-from repo_release_tools.architecture.core import (
-    classify_arch_entry,
-    collect_findings,
-    declared_entry_names,
-    unit_is_placed,
-)
 from repo_release_tools.commands import _tree_board as tb
 from repo_release_tools.commands._tree_board import (
     FORBIDDEN_REASONS,
@@ -259,72 +253,6 @@ def test_purpose_from_nearest_docs_map_dir() -> None:
         "docs/a.md", make_policy(map_config=map_config, gate_globs=("docs/**",))
     )
     assert verdict.purpose == "Docs."
-
-
-# ---------------------------------------------------------------------------
-# Arch predicates
-# ---------------------------------------------------------------------------
-
-
-def test_arch_predicates() -> None:
-    arch = make_arch("core", "util", layers=["core"], top_level_files=["__init__.py", "sub/x.py"])
-    assert declared_entry_names(arch) == ("core", "util", "__init__.py", "sub/x.py")
-    core, util = arch.units
-    assert unit_is_placed(arch, core) and not unit_is_placed(arch, util)
-    assert unit_is_placed(make_arch("core"), core)
-    assert classify_arch_entry(arch, "core") == ("unit", core)
-    assert classify_arch_entry(arch, "util") == ("unplaced", util)
-    assert classify_arch_entry(arch, "__init__.py") == ("top-level-file", None)
-    assert classify_arch_entry(arch, "sub") == ("top-level-file", None)
-    assert classify_arch_entry(arch, ".hidden") == ("ignored", None)
-    assert classify_arch_entry(arch, "stray.py") == ("undeclared", None)
-
-
-def test_declared_name_beats_the_hidden_name_filter() -> None:
-    arch = make_arch("build", top_level_files=[".keep"])
-    assert classify_arch_entry(arch, "build")[0] == "unit"
-    assert classify_arch_entry(arch, ".keep") == ("top-level-file", None)
-
-
-def test_arch_predicates_parity_with_collect_findings(tmp_path: Path) -> None:
-    arch = make_arch(
-        "core",
-        "util",
-        "gone",
-        layers=["core"],
-        top_level_files=["__init__.py"],
-    )
-    files = [
-        "src/acme/__init__.py",
-        "src/acme/core/__init__.py",
-        "src/acme/util/__init__.py",
-        "src/acme/stray.py",
-        "src/acme/other/__init__.py",
-        "src/acme/.cache/x",
-        "src/acme/__pycache__/x.pyc",
-        "src/acme/build/x.py",
-    ]
-    for rel in files:
-        target = tmp_path / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("", encoding="utf-8")
-    findings = collect_findings(arch, tmp_path, is_ignored=None)
-    first_level = {path.name for path in (tmp_path / "src/acme").iterdir()}
-    flagged = {
-        f"{placement}:src/acme/{name}"
-        for name in first_level
-        if (placement := classify_arch_entry(arch, name)[0]) in ("undeclared", "unplaced")
-    }
-    expected = {f.id for f in findings if f.kind in ("undeclared", "unplaced")}
-    assert (
-        flagged
-        == expected
-        == {
-            "undeclared:src/acme/stray.py",
-            "undeclared:src/acme/other",
-            "unplaced:src/acme/util",
-        }
-    )
 
 
 # ---------------------------------------------------------------------------
