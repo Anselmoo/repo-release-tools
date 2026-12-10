@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Changed
+- **tree**: migrate by running `rrt tree --snapshot` on the default branch and merging it into open branches, then `git rm .rrt/docs_map.lock.toml` and optionally register the `rrt-tree-lock` merge driver
+
+### Fixed
+- **tree**: keep tracked names that are not valid UTF-8 from breaking the tree lock
+- **cli**: report a lock file with merge conflict markers as a failed check with a fix instead of a traceback
+- **docs**: settle nested docs map files in one run and stop reporting drift that `on_conflict = "skip"` cannot fix
+
+### Added
+- **tree**: store only git-tracked leaf paths in `.rrt/tree.lock.toml`, one per line in path-hash order with no timestamps, rewritten only when the paths change
+- **hooks**: add the `rrt-tree-update` hook and an optional `rrt-hooks lock-merge` git merge driver for the tree lock, plus `check-tree` and `check-docs-map` Action inputs
+- **docs**: `rrt docs map --check` compares each generated block with its target file, so `.rrt/docs_map.lock.toml` is no longer read or written
+- **docs**: `rrt docs map` draws README trees from git-tracked paths and strips the block from purpose files outside every target directory
+- **cli**: failing `--check` runs of `rrt tree`, `rrt artifacts`, `rrt drift`, `rrt doctor` and `rrt docs map` print one `Fix:` line and accept `--json`
+- **git**: add `rrt git generated` to list the paths rrt owns
+- **mcp**: show tree lock entry counts and hashes from the schema-aware lock summary
+
 ## [1.20.0] - 2026-11-10
 ### Added
 - **config**: typed `[[tool.rrt.commit_types]]` and `[[tool.rrt.branch_types]]` definitions (description, changelog section, changelog_required, bump impact, allowed commit types per branch type, slug policy); built-in types can be overridden field by field and `extra_*` lists stay as shorthand
