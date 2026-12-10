@@ -295,6 +295,7 @@ paths = [
     "docs/src/content/docs/",
     "src/repo_release_tools/integrations/",
     "src/repo_release_tools/commands/git_land.py",
+    "tests/commands/test_tree_lock_merge.py",
     "analysis/the/call-graph.mmd",
     "src/repo_release_tools/commands/skill.py",
     "src/repo_release_tools/_data/",
