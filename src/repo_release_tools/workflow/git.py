@@ -792,7 +792,8 @@ def parse_name_status_z(data: bytes) -> list[DiffEntry]:
     Tokens are separated by NUL. A status token is followed by one path, or by
     two paths (old, then new) for a rename ``R<nnn>`` or a copy ``C<nnn>``. Names
     are decoded with ``os.fsdecode``, so a name that is not valid UTF-8 survives
-    as surrogate escapes and round-trips through ``os.fsencode``.
+    as surrogate escapes and round-trips through ``os.fsencode``. Only ``R`` and
+    ``C`` may carry a score, and it must be ASCII digits.
 
     Raises:
         RuntimeError: On an unknown status letter, a malformed similarity
@@ -809,9 +810,10 @@ def parse_name_status_z(data: bytes) -> list[DiffEntry]:
         kind = _STATUS_KINDS.get(letter)
         if kind is None:
             raise RuntimeError(f"unknown git name-status letter {letter!r} in {status!r}")
-        if rest and not rest.isdigit():
+        scored = kind in ("renamed", "copied")
+        if rest and not (scored and rest.isascii() and rest.isdigit()):
             raise RuntimeError(f"malformed git name-status score in {status!r}")
-        width = 2 if kind in ("renamed", "copied") else 1
+        width = 2 if scored else 1
         paths = tokens[index + 1 : index + 1 + width]
         if len(paths) < width:
             raise RuntimeError(f"truncated git name-status entry {status!r}")

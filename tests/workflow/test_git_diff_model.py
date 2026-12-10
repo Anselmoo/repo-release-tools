@@ -89,6 +89,20 @@ def test_parse_malformed_score_raises() -> None:
         parse_name_status_z(b"Rxx\0a\0b\0")
 
 
+@pytest.mark.parametrize("status", [b"R\xc2\xb2", b"C\xd9\xa3", b"A5", b"M5", b"D5", b"T5"])
+def test_parse_rejects_non_ascii_digits_and_scores_on_non_copy_letters(status: bytes) -> None:
+    """Only R and C carry a score, and only ASCII digits count as one."""
+    paths = b"\0a\0b\0" if status[:1] in (b"R", b"C") else b"\0a\0"
+    with pytest.raises(RuntimeError, match="malformed"):
+        parse_name_status_z(status + paths)
+
+
+def test_parse_copy_with_score() -> None:
+    assert parse_name_status_z(b"C075\0a\0b\0") == [
+        DiffEntry("copied", "b", from_path="a", score=75)
+    ]
+
+
 def test_parse_name_status_z_odd_names() -> None:
     data = b"A\0a b.txt\0A\0new\nline.md\0A\0pipe|tick`.md\0A\0caf\xe9.txt\0"
 
