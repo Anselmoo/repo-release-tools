@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import pytest
@@ -294,3 +295,153 @@ def test_docs_map_hooks_converge_on_nested_targets(
     monkeypatch.chdir(repo)
     assert hooks.main(["docs-map-update"]) == 0
     assert hooks.main(["docs-map-check"]) == 0
+
+
+def _check_args(repo: Path, **overrides: object) -> argparse.Namespace:
+    values: dict[str, object] = {
+        "root": str(repo),
+        "check": True,
+        "dry_run": False,
+        "verbose": 0,
+        "json": False,
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+def test_cmd_map_check_prints_one_fix_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo_with_map(tmp_path)
+
+    assert _cmd_map(_check_args(repo)) == 1
+
+    err = capsys.readouterr().err
+    assert err.count("Fix: ") == 1
+    assert f"Fix: rrt docs map --root {repo} (rewrites: src/a/README.md)" in err
+    assert "docs-map-update" not in err
+
+
+def test_cmd_map_check_fix_line_omits_the_default_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo_with_map(tmp_path)
+    monkeypatch.chdir(repo)
+
+    assert _cmd_map(_check_args(repo, root=".")) == 1
+
+    assert "Fix: rrt docs map (rewrites: src/a/README.md)" in capsys.readouterr().err
+
+
+def test_cmd_map_check_json_failure_is_one_object_on_stdout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo_with_map(tmp_path)
+
+    assert _cmd_map(_check_args(repo, json=True)) == 1
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "check": "docs-map",
+        "ok": False,
+        "problems": ["missing-file: src/a"],
+        "fix": {"command": f"rrt docs map --root {repo}", "touches": ["src/a/README.md"]},
+    }
+    assert "Fix:" not in captured.err
+    assert "drift item" in captured.err
+
+
+def test_cmd_map_check_json_pass_is_one_ok_object(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo_with_map(tmp_path)
+    assert _cmd_map(_check_args(repo, check=False)) == 0
+    capsys.readouterr()
+
+    assert _cmd_map(_check_args(repo, json=True)) == 0
+
+    assert json.loads(capsys.readouterr().out) == {
+        "check": "docs-map",
+        "ok": True,
+        "problems": [],
+        "fix": None,
+    }
+
+
+def test_cmd_map_check_json_when_map_is_not_configured(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo_with_map(tmp_path, with_map=False)
+
+    assert _cmd_map(_check_args(repo, json=True)) == 1
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "check": "docs-map",
+        "ok": False,
+        "problems": ["[tool.rrt.docs.map] is not configured."],
+        "fix": None,
+    }
+    assert "is not configured" in captured.err
+
+
+def test_cmd_map_json_without_check_prints_no_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo_with_map(tmp_path)
+
+    assert _cmd_map(_check_args(repo, check=False, json=True)) == 0
+
+    out = capsys.readouterr().out
+    assert "created" in out
+    assert not out.lstrip().startswith("{")
+
+
+def test_cmd_map_check_fix_line_names_every_drifted_file_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo_with_map(tmp_path)
+    (repo / "src" / "b").mkdir()
+    (repo / "src" / "b" / "m.py").write_text("x = 1\n", encoding="utf-8")
+
+    assert _cmd_map(_check_args(repo, json=True)) == 1
+
+    touches = json.loads(capsys.readouterr().out)["fix"]["touches"]
+    assert touches == ["src/a/README.md", "src/b/README.md"]
+
+
+def test_cmd_map_reports_cleaned_orphans(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo_with_map(tmp_path)
+    orphan = repo / "src" / "gone" / "README.md"
+    orphan.parent.mkdir()
+    orphan.write_text(
+        "keep\n<!-- rrt:auto:start:rrt-docs-map -->\nold\n<!-- rrt:auto:end:rrt-docs-map -->\n",
+        encoding="utf-8",
+    )
+    assert _cmd_map(_check_args(repo, check=True, json=True)) == 1
+    assert "orphan-block: src/gone" in capsys.readouterr().err
+
+    assert _cmd_map(_check_args(repo, check=False)) == 0
+
+    out = capsys.readouterr().out
+    assert "cleaned: src/gone/README.md" in out
+    assert "1 cleaned" in out
+    assert orphan.read_text(encoding="utf-8") == "keep\n"
+    assert _cmd_map(_check_args(repo)) == 0
+
+
+def test_docs_map_check_hook_accepts_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from repo_release_tools.workflow import hooks
+
+    repo = _make_repo_with_map(tmp_path)
+    monkeypatch.chdir(repo)
+
+    assert hooks.main(["docs-map-check", "--json"]) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "docs-map"
+    assert payload["fix"]["command"] == "rrt docs map"

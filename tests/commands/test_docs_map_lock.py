@@ -36,6 +36,12 @@ def _git_add(repo: Path, *paths: str) -> None:
     subprocess.run(["git", "add", *paths], cwd=repo, check=True, capture_output=True)
 
 
+def _init_tracked(repo: Path) -> None:
+    """Turn the generated repo into a git repo whose source files are tracked."""
+    init_git_repo(repo)
+    _git_add(repo, "src/a/m.py", "src/b/m.py")
+
+
 # ---------------------------------------------------------------------------
 # compute_block_hash
 # ---------------------------------------------------------------------------
@@ -313,7 +319,7 @@ def test_orphan_block_reports_unterminated_anchor_without_hash(tmp_path: Path) -
 def test_orphan_block_in_git_repo_uses_tracked_files_only(tmp_path: Path) -> None:
     """Tracked orphans are reported; untracked ones are left alone."""
     repo, cfg = _generated_repo(tmp_path)
-    init_git_repo(repo)
+    _init_tracked(repo)
     for name in ("tracked", "untracked"):
         (repo / "src" / name).mkdir()
         (repo / "src" / name / "README.md").write_text(f"{_START}\nx\n{_END}\n", encoding="utf-8")
@@ -325,7 +331,7 @@ def test_orphan_block_in_git_repo_uses_tracked_files_only(tmp_path: Path) -> Non
 def test_orphan_block_in_git_repo_skips_tracked_files_deleted_from_disk(tmp_path: Path) -> None:
     """A tracked path that no longer exists on disk cannot hold a block."""
     repo, cfg = _generated_repo(tmp_path)
-    init_git_repo(repo)
+    _init_tracked(repo)
     (repo / "src" / "gone").mkdir()
     gone = repo / "src" / "gone" / "README.md"
     gone.write_text(f"{_START}\nx\n{_END}\n", encoding="utf-8")
@@ -337,7 +343,7 @@ def test_orphan_block_in_git_repo_skips_tracked_files_deleted_from_disk(tmp_path
 def test_orphan_block_in_git_repo_ignores_files_outside_root(tmp_path: Path) -> None:
     """Tracked files beside the map root, even with a shared prefix, are not orphans."""
     repo, cfg = _generated_repo(tmp_path)
-    init_git_repo(repo)
+    _init_tracked(repo)
     for rel in ("src2/x/README.md", "other/README.md"):
         target = repo / rel
         target.parent.mkdir(parents=True)
@@ -349,7 +355,7 @@ def test_orphan_block_in_git_repo_ignores_files_outside_root(tmp_path: Path) -> 
 def test_orphan_block_in_git_repo_ignores_target_directories(tmp_path: Path) -> None:
     """Tracked purpose files in real targets are compared, never orphaned."""
     repo, cfg = _generated_repo(tmp_path)
-    init_git_repo(repo)
+    _init_tracked(repo)
     _git_add(repo, "src/a/README.md", "src/b/README.md")
     assert detect_drift(cfg, repo) == []
 
@@ -363,10 +369,13 @@ def test_map_root_itself_is_never_a_target_so_its_block_is_an_orphan(tmp_path: P
 
 def test_orphan_block_with_dot_root_in_git_repo(tmp_path: Path) -> None:
     """A map root of '.' treats every tracked purpose file as in scope."""
-    repo = _make_repo(tmp_path, {"pkg/m.py": "", "docs/README.md": f"{_START}\nx\n{_END}\n"})
+    repo = _make_repo(tmp_path, {"pkg/m.py": ""})
     cfg = MapConfig(root=".")
     generate(cfg, repo)
+    (repo / "docs").mkdir()
+    (repo / "docs" / "README.md").write_text(f"{_START}\nx\n{_END}\n", encoding="utf-8")
     init_git_repo(repo)
+    _git_add(repo, "pkg/m.py")
     _git_add(repo, "docs/README.md", "pkg/README.md")
     assert [(d.kind, d.directory) for d in detect_drift(cfg, repo)] == [("orphan-block", "docs")]
 

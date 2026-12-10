@@ -283,6 +283,34 @@ def replace_anchored_block(
     return "".join(updated_lines)
 
 
+def remove_anchored_block(existing: str, *, anchor_id: str, fmt: str = "md") -> str | None:
+    """Remove an anchored block, both marker lines included, from *existing*.
+
+    Text outside the markers is kept verbatim.
+
+    Args:
+        existing: Full text of the target file.
+        anchor_id: The anchor identifier, e.g. ``"project-tree"``.  Must match
+            ``[A-Za-z0-9][A-Za-z0-9._-]*``.
+        fmt: ``'md'`` for Markdown HTML-comment anchors (default), ``'rst'`` for
+            reStructuredText comment anchors, ``'mdx'`` for MDX JSX-comment anchors.
+
+    Returns:
+        The text without the block, or ``None`` when the start marker for
+        *anchor_id* is not found in *existing*.
+
+    Raises:
+        ValueError: When *anchor_id* is invalid, or when the start marker is
+            present but the end marker is absent.
+    """
+    lines = existing.splitlines(keepends=True)
+    bounds = _find_anchor_bounds(lines, anchor_id=anchor_id, fmt=fmt)
+    if bounds is None:
+        return None
+    start_idx, end_idx = bounds
+    return "".join(lines[:start_idx] + lines[end_idx + 1 :])
+
+
 def apply_generated_docs(
     content: str,
     *,

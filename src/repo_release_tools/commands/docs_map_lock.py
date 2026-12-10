@@ -17,7 +17,7 @@ directory. A clean result means `rrt docs map` would change nothing.
 | `stale` | The anchored block differs from the generated block, or its end marker is missing. |
 | `missing-file` | The target directory has no purpose file. |
 | `missing-anchor` | The purpose file exists but has no anchor pair. |
-| `orphan-block` | A purpose file outside every target directory still carries the anchor. |
+| `orphan-block` | A purpose file outside every target directory still carries the anchor. `rrt docs map` strips the block and keeps the prose around it. |
 
 ## Examples
 
@@ -35,13 +35,17 @@ to rewrite the block and clear the drift.
 Text outside the anchors is never compared, so prose around the block is free
 to change. Line endings are normalised, so a CRLF checkout does not drift.
 
-With `on_conflict = "skip"` an existing file is never reported as `stale` or
-`missing-anchor`. That mode never rewrites an existing file, so such drift
-could not be fixed. `missing-file` and `orphan-block` can still appear.
+With `on_conflict = "skip"` an existing file is never reported as `stale`,
+`missing-anchor` or `orphan-block`. That mode never rewrites an existing file,
+so such drift could not be fixed. Only `missing-file` can still appear.
 
 Orphans are found among git-tracked files when git is available. Otherwise
 every purpose file under the map root is inspected, skipping hidden and
-tool-owned directories.
+tool-owned directories. An orphan whose end marker is missing is reported but
+`rrt docs map` leaves it alone, so repair it by hand.
+
+Trees in the generated blocks list git-tracked paths. A new purpose file counts
+as present before it is staged, so generating and then staging does not drift.
 
 `MapConfig.lock_file` is still parsed but ignored. `legacy_lockfile` reports a
 leftover lock file so the command can ask the user to delete it.
@@ -58,24 +62,23 @@ from __future__ import annotations
 import hashlib
 from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from repo_release_tools.commands.docs_map import (
-    MAP_ANCHOR_ID,
+    TrackedListing,
+    anchored_body,
     build_full_block,
     iter_target_directories,
+    listing_from_index,
+    orphan_purpose_files,
+    read_purpose_text,
 )
-from repo_release_tools.config import ignore_dir_names
 from repo_release_tools.state import docs_map_lock_path
-from repo_release_tools.tools.inject import extract_anchored_block
 from repo_release_tools.workflow.git import tracked_paths
 
 if TYPE_CHECKING:
     from repo_release_tools.config import MapConfig
-
-_ANCHOR_START = f"<!-- rrt:auto:start:{MAP_ANCHOR_ID} -->"
-_ANCHOR_FORMAT = "md"
 
 
 def compute_block_hash(content: str) -> str:
@@ -110,38 +113,23 @@ class DriftItem:
     actual_hash: str | None
 
 
-def _read_text(path: Path) -> str:
-    """Return *path* decoded as UTF-8 with CRLF folded to LF.
-
-    Undecodable bytes become U+FFFD so a damaged file reads as different
-    content instead of aborting the whole check.
-    """
-    return path.read_bytes().decode("utf-8", errors="replace").replace("\r\n", "\n")
-
-
-def _anchored_body(text: str) -> str | None:
-    """Return the map block in *text*, or ``None`` when no start marker exists.
-
-    Raises:
-        ValueError: When the start marker has no matching end marker.
-    """
-    return extract_anchored_block(text, anchor_id=MAP_ANCHOR_ID, fmt=_ANCHOR_FORMAT)
-
-
-def _check_target(directory: Path, config: MapConfig, repo_root: Path) -> DriftItem | None:
+def _check_target(
+    directory: Path, config: MapConfig, repo_root: Path, listing: TrackedListing | None
+) -> DriftItem | None:
     """Compare one target directory with its purpose file.
 
     Args:
         directory: Absolute target directory.
         config: Map configuration.
         repo_root: Repository root used to name the directory.
+        listing: Git-tracked paths the tree is drawn from, or ``None`` outside git.
 
     Returns:
         The drift found, or ``None`` when the file already holds the generated block
         or ``on_conflict`` is ``"skip"`` and the file exists.
     """
     rel = directory.relative_to(repo_root).as_posix()
-    expected = build_full_block(directory, config, repo_root)
+    expected = build_full_block(directory, config, repo_root, listing)
     expected_hash = compute_block_hash(expected)
     path = directory / config.file_name
     if not path.is_file():
@@ -149,7 +137,7 @@ def _check_target(directory: Path, config: MapConfig, repo_root: Path) -> DriftI
     if config.on_conflict == "skip":
         return None
     try:
-        actual = _anchored_body(_read_text(path))
+        actual = anchored_body(read_purpose_text(path))
     except ValueError:
         return DriftItem("stale", rel, expected_hash, None)
     if actual is None:
@@ -159,52 +147,19 @@ def _check_target(directory: Path, config: MapConfig, repo_root: Path) -> DriftI
     return DriftItem("stale", rel, expected_hash, compute_block_hash(actual))
 
 
-def _candidate_files(config: MapConfig, repo_root: Path) -> list[Path]:
-    """Return existing purpose files under the map root that may hold an orphan block.
-
-    Uses the git index when available. Without git, walks the map root and
-    skips hidden and tool-owned directories, as target discovery does.
-    """
-    root = (repo_root / config.root).resolve()
-    tracked = tracked_paths(repo_root)
-    if tracked is None:
-        ignored = ignore_dir_names()
-        return sorted(
-            path
-            for path in root.rglob(config.file_name)
-            if path.is_file()
-            and not any(
-                part in ignored or part.startswith(".")
-                for part in path.relative_to(root).parent.parts
-            )
-        )
-    root_parts = root.relative_to(repo_root.resolve()).parts
-    return sorted(
-        repo_root / rel
-        for rel in tracked
-        if PurePosixPath(rel).name == config.file_name
-        and PurePosixPath(rel).parts[: len(root_parts)] == root_parts
-        and (repo_root / rel).is_file()
-    )
-
-
-def _orphan_blocks(config: MapConfig, repo_root: Path, targets: set[str]) -> list[DriftItem]:
-    """Return an item for each purpose file outside *targets* that carries the anchor."""
+def _orphan_items(
+    config: MapConfig, repo_root: Path, directories: list[Path], tracked: set[str] | None
+) -> list[DriftItem]:
+    """Return an item for each purpose file outside the targets that carries the block."""
     items: list[DriftItem] = []
-    for path in _candidate_files(config, repo_root):
-        rel = path.parent.relative_to(repo_root).as_posix()
-        if rel in targets:
-            continue
-        text = _read_text(path)
-        if _ANCHOR_START not in text:
-            continue
+    for path in orphan_purpose_files(config, repo_root, directories, tracked):
         actual: str | None = None
         with suppress(ValueError):
-            actual = _anchored_body(text)
+            actual = anchored_body(read_purpose_text(path))
         items.append(
             DriftItem(
                 "orphan-block",
-                rel,
+                path.parent.relative_to(repo_root).as_posix(),
                 None,
                 None if actual is None else compute_block_hash(actual),
             )
@@ -222,17 +177,18 @@ def detect_drift(config: MapConfig, repo_root: Path) -> list[DriftItem]:
     Returns:
         Drift items sorted by ``(kind, directory)``; empty when ``rrt docs map``
         would leave every file unchanged. When ``config.on_conflict`` is ``"skip"``
-        existing files are not compared, so only ``missing-file`` and
-        ``orphan-block`` items can appear.
+        existing files are not compared, so only ``missing-file`` items can
+        appear.
     """
     directories = iter_target_directories(config, repo_root)
+    tracked = tracked_paths(repo_root)
+    listing = listing_from_index(config, repo_root, directories, tracked)
     drift = [
         item
         for directory in directories
-        if (item := _check_target(directory, config, repo_root)) is not None
+        if (item := _check_target(directory, config, repo_root, listing)) is not None
     ]
-    targets = {directory.relative_to(repo_root).as_posix() for directory in directories}
-    drift.extend(_orphan_blocks(config, repo_root, targets))
+    drift.extend(_orphan_items(config, repo_root, directories, tracked))
     drift.sort(key=lambda d: (d.kind, d.directory))
     return drift
 
