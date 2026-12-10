@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import os
 import re
+import secrets
+import stat
 import tomllib
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -347,7 +351,10 @@ def write_tree_lock(lock_path: Path, paths: Iterable[str]) -> bool:
 
     The existing file is compared after normalising CRLF line endings to LF,
     so a checkout with converted line endings is not rewritten. The file is
-    always written with LF line endings.
+    always written with LF line endings. A write goes to a temporary file in
+    the same directory and replaces the lock with :func:`os.replace`, so a
+    crash or full disk never leaves a truncated lock behind. An existing
+    file keeps its permission bits.
 
     Args:
         lock_path: Destination of the lock; parent directories are created.
@@ -356,6 +363,10 @@ def write_tree_lock(lock_path: Path, paths: Iterable[str]) -> bool:
     Returns:
         ``True`` when the file was written, ``False`` when it was already
         up to date.
+
+    Raises:
+        OSError: The temporary file could not be written or moved into
+            place. The previous lock is left untouched.
     """
     content = render_tree_lock(paths)
     if lock_path.exists():
@@ -363,8 +374,34 @@ def write_tree_lock(lock_path: Path, paths: Iterable[str]) -> bool:
         if existing == content:
             return False
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path.write_bytes(content.encode("utf-8"))
+    _replace_atomically(lock_path, content.encode("utf-8"))
     return True
+
+
+def _replace_atomically(target: Path, data: bytes) -> None:
+    """Replace *target* with *data* via a same-directory temp file and :func:`os.replace`.
+
+    Args:
+        target: File to create or replace.
+        data: New file content.
+
+    Raises:
+        OSError: Writing or renaming failed; the temp file is removed and
+            *target* is left as it was.
+    """
+    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+    temp = target.with_name(f".{target.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        if mode is not None:
+            temp.chmod(mode)
+        os.replace(temp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temp.unlink()
+        raise
 
 
 def merge_tree_lock_paths(base: set[str], ours: set[str], theirs: set[str]) -> list[str]:

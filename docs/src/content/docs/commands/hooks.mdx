@@ -181,14 +181,22 @@ the tracked structure changed. Stage it in `pre-commit` so the lock follows
 every commit. Lock lines are ordered by path hash, so neighbouring names rarely collide.
 
 When two branches still touch the lock, register `rrt-hooks lock-merge` as a
-git merge driver. It merges the three path sets and never conflicts:
+git merge driver. It merges the three path sets and never conflicts.
+Add the `.gitattributes` line once and commit it:
+
+```text
+.rrt/tree.lock.toml merge=rrt-tree-lock
+```
+
+The driver itself lives in `.git/config`, which git does not share. Every
+clone must run these commands once:
 
 ```bash
 git config merge.rrt-tree-lock.name "rrt tree lock"
 git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"
-echo ".rrt/tree.lock.toml merge=rrt-tree-lock" >> .gitattributes
 ```
 
+Without them git falls back to its normal text merge. Nothing breaks, but the lock may conflict.
 A legacy or unparsable lock makes the driver exit 1, so git reports the usual conflict.
 
 ### Architecture check

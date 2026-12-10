@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from repo_release_tools import state
 from repo_release_tools.state import (
     merge_tree_lock_paths,
     read_lock,
@@ -143,6 +144,38 @@ def test_lock_merge_missing_theirs_exits_one_and_keeps_ours(tmp_path: Path) -> N
     before = ours.read_bytes()
     assert hooks.main(["lock-merge", str(base), str(ours), str(tmp_path / "absent")]) == 1
     assert ours.read_bytes() == before
+
+
+def test_lock_merge_unwritable_ours_exits_one_and_keeps_ours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _write(tmp_path / "base", {"a"})
+    ours = _write(tmp_path / "ours", {"a", "b"})
+    theirs = _write(tmp_path / "theirs", {"a", "c"})
+    before = ours.read_bytes()
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(state.os, "replace", boom)
+    assert hooks.main(["lock-merge", str(base), str(ours), str(theirs), "x.lock"]) == 1
+    assert ours.read_bytes() == before
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["base", "ours", "theirs"]
+    assert "disk full" in capsys.readouterr().err
+
+
+def test_lock_merge_extra_argument_exits_two_and_keeps_ours(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _write(tmp_path / "base", {"a"})
+    ours = _write(tmp_path / "ours", {"a", "b"})
+    theirs = _write(tmp_path / "theirs", {"a", "c"})
+    before = ours.read_bytes()
+    with pytest.raises(SystemExit) as raised:
+        hooks.main(["lock-merge", str(base), str(ours), str(theirs), "p", "extra"])
+    assert raised.value.code == 2
+    assert ours.read_bytes() == before
+    assert "unrecognized arguments" in capsys.readouterr().err
 
 
 def test_lock_merge_non_utf8_input_exits_one(tmp_path: Path) -> None:
@@ -307,6 +340,14 @@ def test_action_declares_tree_and_docs_map_inputs_and_steps() -> None:
     for name in ("check-tree", "check-docs-map"):
         block = re.split(r"\n  (?=\S)", text.split(f"  {name}:\n", 1)[1], maxsplit=1)[0]
         assert 'default: "false"' in block
+
+
+def test_hook_docs_state_driver_config_is_per_clone() -> None:
+    doc = hooks.PRE_COMMIT_DOC
+    assert ".git/config" in doc
+    assert "Every\nclone must run" in doc
+    assert "falls back to its normal text merge" in doc
+    assert 'echo ".rrt/tree.lock.toml' not in doc
 
 
 def test_hook_docstring_table_lists_new_hooks_and_current_snapshot_flag() -> None:

@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
 import tomllib
 from pathlib import Path
 
+import pytest
+
+from repo_release_tools import state
 from repo_release_tools.state import (
     TREE_LOCK_SCHEMA,
     hash_content,
@@ -137,6 +142,62 @@ def test_write_tree_lock_ignores_line_ending_only_difference(tmp_path: Path) -> 
     lock.write_bytes(crlf)
     assert write_tree_lock(lock, ["a", "b"]) is False
     assert lock.read_bytes() == crlf
+
+
+def test_write_tree_lock_failed_replace_keeps_old_lock_and_removes_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = tmp_path / "tree.lock.toml"
+    write_tree_lock(lock, ["a"])
+    before = lock.read_bytes()
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(state.os, "replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        write_tree_lock(lock, ["a", "b"])
+    assert lock.read_bytes() == before
+    assert [item.name for item in tmp_path.iterdir()] == ["tree.lock.toml"]
+
+
+def test_write_tree_lock_failed_first_write_leaves_no_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = tmp_path / "tree.lock.toml"
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(state.os, "replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        write_tree_lock(lock, ["a"])
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_write_tree_lock_leaves_no_temp_files_after_success(tmp_path: Path) -> None:
+    lock = tmp_path / "tree.lock.toml"
+    write_tree_lock(lock, ["a"])
+    write_tree_lock(lock, ["a", "b"])
+    assert [item.name for item in tmp_path.iterdir()] == ["tree.lock.toml"]
+
+
+def test_write_tree_lock_keeps_permissions_of_existing_lock(tmp_path: Path) -> None:
+    lock = tmp_path / "tree.lock.toml"
+    write_tree_lock(lock, ["a"])
+    lock.chmod(0o640)
+    write_tree_lock(lock, ["a", "b"])
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o640
+
+
+def test_write_tree_lock_new_file_honours_umask(tmp_path: Path) -> None:
+    old = os.umask(0o022)
+    try:
+        lock = tmp_path / "tree.lock.toml"
+        write_tree_lock(lock, ["a"])
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o644
 
 
 def test_write_tree_lock_rewrites_legacy_lock(tmp_path: Path) -> None:

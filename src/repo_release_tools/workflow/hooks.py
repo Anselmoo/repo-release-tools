@@ -837,7 +837,8 @@ def run_lock_merge(base: Path, ours: Path, theirs: Path, *, target: str = "") ->
     Git calls the driver as ``lock-merge %O %A %B %P``. The merged lock is
     the three-way set merge of the three path lists. A missing or empty
     *base* is an empty set. Any other legacy or unparsable input leaves
-    *ours* untouched and returns 1, so git keeps its normal conflict.
+    *ours* untouched and returns 1, so git keeps its normal conflict. The
+    result replaces *ours* atomically, so a failed write keeps it intact too.
 
     Args:
         base: Common ancestor lock (``%O``).
@@ -859,7 +860,16 @@ def run_lock_merge(base: Path, ours: Path, theirs: Path, *, target: str = "") ->
             f"lock-merge failed{f' for {target}' if target else ''}.",
             [str(exc), "Left the file unchanged so git reports the conflict."],
         )
-    write_tree_lock(ours, merged)
+    try:
+        write_tree_lock(ours, merged)
+    except OSError as exc:
+        return emit_failure(
+            f"lock-merge failed{f' for {target}' if target else ''}.",
+            [
+                f"{ours}: cannot be written ({exc})",
+                "Left the file unchanged so git reports the conflict.",
+            ],
+        )
     return 0
 
 
@@ -2054,14 +2064,22 @@ the tracked structure changed. Stage it in `pre-commit` so the lock follows
 every commit. Lock lines are ordered by path hash, so neighbouring names rarely collide.
 
 When two branches still touch the lock, register `rrt-hooks lock-merge` as a
-git merge driver. It merges the three path sets and never conflicts:
+git merge driver. It merges the three path sets and never conflicts.
+Add the `.gitattributes` line once and commit it:
+
+```text
+.rrt/tree.lock.toml merge=rrt-tree-lock
+```
+
+The driver itself lives in `.git/config`, which git does not share. Every
+clone must run these commands once:
 
 ```bash
 git config merge.rrt-tree-lock.name "rrt tree lock"
 git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"
-echo ".rrt/tree.lock.toml merge=rrt-tree-lock" >> .gitattributes
 ```
 
+Without them git falls back to its normal text merge. Nothing breaks, but the lock may conflict.
 A legacy or unparsable lock makes the driver exit 1, so git reports the usual conflict.
 
 ### Architecture check
