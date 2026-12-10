@@ -165,6 +165,15 @@ def test_summary_schema2() -> None:
     }
 
 
+def test_summary_schema2_deduplicates_paths() -> None:
+    ordered = sorted(["a/", "b"], key=tree_lock_sort_key)
+    data = {"meta": {"schema": 2}, "snapshot": {"paths": [*ordered, ordered[0], ordered[1]]}}
+    summary = tree_lock_summary(data)
+    assert summary["paths"] == ordered
+    assert summary["entry_count"] == 2
+    assert summary["tree_hash"] == hash_content("\n".join(ordered))
+
+
 def test_summary_legacy(tmp_path: Path) -> None:
     lock = tmp_path / "tree.lock.toml"
     _write_legacy(lock, {"entry_count": 7, "tree_hash": "sha256:abc"})

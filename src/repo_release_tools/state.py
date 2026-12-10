@@ -385,8 +385,8 @@ def tree_lock_summary(data: dict[str, Any]) -> dict[str, Any]:
         legacy lock, ``0`` for an empty dict), ``entry_count`` (``int`` or
         ``None``), ``tree_hash`` (``str`` or ``None``) and ``paths``
         (``list[str]`` in lock (hash) order for schema 2, otherwise ``None``).
-        For schema 2 the count and hash are derived from the paths in that
-        order, so the hash does not depend on how the file was ordered.
+        For schema 2 the paths are de-duplicated, and the count and hash are
+        derived from them in that order, so the hash ignores file order.
     """
     if not data:
         return {"schema": 0, "entry_count": None, "tree_hash": None, "paths": None}
@@ -407,7 +407,7 @@ def tree_lock_summary(data: dict[str, Any]) -> dict[str, Any]:
             "tree_hash": None,
             "paths": None,
         }
-    paths = sorted((str(item) for item in raw_paths), key=tree_lock_sort_key)
+    paths = sorted({str(item) for item in raw_paths}, key=tree_lock_sort_key)
     return {
         "schema": data["meta"]["schema"],
         "entry_count": len(paths),
@@ -439,7 +439,8 @@ def tree_lock_is_current(
 
     A schema-2 lock is compared as a set of ``tree_meta["paths"]``; a legacy
     lock is compared by ``tree_meta["tree_hash"]`` and ``entry_count`` (the
-    unfiltered walk).
+    unfiltered walk). Line order and duplicate lines are not compared; the
+    next ``rrt tree --snapshot`` restores the canonical order.
 
     Returns ``(is_current, list_of_drift_messages)``.
     """
