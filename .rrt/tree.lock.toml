@@ -1,10 +1,10 @@
 [meta]
-generated_at = "2026-11-10T10:11:22+00:00"
-rrt_version = "1.19.0"
+generated_at = "2026-12-10T10:54:22+00:00"
+rrt_version = "1.20.0"
 
 [snapshot]
-entry_count = 469
-tree_hash = "sha256:51812e108afb35dbeca4d87d0e2bd580ac4d20984a53c741b8a540c79ee173c8"
-updated_at = "2026-11-10T10:11:22+00:00"
-ignored_count = 1
+entry_count = 470
+tree_hash = "sha256:f88c0604c05956d6fa36a502c84774531d4ad8c77a669978ba5a2eeb3dcfd9c5"
+updated_at = "2026-12-10T10:54:22+00:00"
+ignored_count = 37
 phantom_empty_dirs = []

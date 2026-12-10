@@ -14,7 +14,7 @@ from repo_release_tools.commands.tree import (
     cmd_tree,
     register,
 )
-from repo_release_tools.state import build_tree_lock, tree_lock_path, write_lock
+from repo_release_tools.state import tree_lock_path, write_lock
 from repo_release_tools.ui import DryRunPrinter
 
 
@@ -61,7 +61,7 @@ def test_cmd_tree_manifest_diff(tmp_path: Path, capsys: pytest.CaptureFixture[st
     (manifest_dir / "tree.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
     # create a stale tree lock so cmd_tree will detect drift
-    write_lock(tree_lock_path(root), build_tree_lock({"entry_count": 1, "tree_hash": "sha256:old"}))
+    write_lock(tree_lock_path(root), {"snapshot": {"entry_count": 1, "tree_hash": "sha256:old"}})
 
     args = argparse.Namespace(
         root=str(root),

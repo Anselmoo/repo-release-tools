@@ -118,10 +118,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeAlias
 
+from repo_release_tools import __version__
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.state import (
-    build_tree_lock,
     hash_content,
     hash_file,
     now_utc,
@@ -452,6 +452,22 @@ def render_tree_content(
             return _render_flat_tree(entries, root=root, absolute=absolute), None
         case _:
             return GLYPHS.tree.render(entries), None
+
+
+def _legacy_tree_lock(tree_meta: dict[str, Any]) -> dict[str, Any]:
+    """Build the legacy (schema 1) tree lock dict from *tree_meta*.
+
+    Transitional shim for the snapshot path until it writes the schema-2 lock.
+    """
+    ts = now_utc()
+    snapshot: dict[str, Any] = {
+        "entry_count": tree_meta["entry_count"],
+        "tree_hash": tree_meta["tree_hash"],
+        "updated_at": ts,
+        "ignored_count": tree_meta["ignored_count"],
+        "phantom_empty_dirs": tree_meta["phantom_empty_dirs"],
+    }
+    return {"meta": {"generated_at": ts, "rrt_version": __version__}, "snapshot": snapshot}
 
 
 def _entry_count(entries: list[TreeEntry]) -> int:
@@ -1124,7 +1140,7 @@ def cmd_tree(args: argparse.Namespace) -> int:
             return 0
 
     if do_snapshot:
-        lock_data = build_tree_lock(tree_meta)
+        lock_data = _legacy_tree_lock(tree_meta)
         write_lock(tree_lock_path(root), lock_data)
         p.ok(f"Tree snapshot written to .rrt/tree.lock.toml ({entry_count} entries)")
         return 0

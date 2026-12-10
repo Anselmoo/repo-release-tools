@@ -12,7 +12,7 @@ from repo_release_tools.commands.tree import (
     _write_tree_manifest,
     cmd_tree,
 )
-from repo_release_tools.state import build_tree_lock, tree_lock_path, write_lock
+from repo_release_tools.state import tree_lock_path, write_lock
 from repo_release_tools.ui import DryRunPrinter
 
 
@@ -107,7 +107,7 @@ def test_check_reads_compressed_manifest_and_reports(tmp_path: Path) -> None:
     gz_path.write_bytes(gzip.compress(json.dumps(prev).encode("utf-8")))
 
     # previous snapshot that will be considered stale
-    write_lock(tree_lock_path(root), build_tree_lock({"entry_count": 1, "tree_hash": "sha256:old"}))
+    write_lock(tree_lock_path(root), {"snapshot": {"entry_count": 1, "tree_hash": "sha256:old"}})
 
     args = argparse.Namespace(
         root=str(root),

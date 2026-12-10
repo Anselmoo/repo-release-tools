@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import tomllib
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -291,42 +292,158 @@ def health_lock_is_current(
     return (not regressions, regressions)
 
 
-def build_tree_lock(tree_meta: dict[str, Any]) -> dict[str, Any]:
-    """Construct a tree snapshot lock dict from tree metadata.
+TREE_LOCK_SCHEMA: int = 2
+"""Current ``.rrt/tree.lock.toml`` schema: a sorted, volatile-free path list."""
 
-    *tree_meta* must contain ``entry_count`` (int) and ``tree_hash`` (str).
-    An optional ``ignored_count`` (int) is preserved when present.
+_TREE_LOCK_LISTING_LIMIT = 20
+
+
+def render_tree_lock(paths: Iterable[str]) -> str:
+    """Render the schema-2 tree lock for *paths* as deterministic TOML.
+
+    Paths are de-duplicated and sorted in plain string order, then written
+    one per line so that concurrent branches merge line by line. The output
+    deliberately carries no timestamps, version, counts or hashes: it is a
+    pure function of the path set.
+
+    Args:
+        paths: Repository-relative tree entries; directories end in ``/``.
+
+    Returns:
+        The lock text, ending in a single newline. An empty input renders
+        ``paths = []``.
     """
-    ts = now_utc()
-    snapshot: dict[str, Any] = {
-        "entry_count": tree_meta["entry_count"],
-        "tree_hash": tree_meta["tree_hash"],
-        "updated_at": ts,
-    }
-    if "ignored_count" in tree_meta:
-        snapshot["ignored_count"] = tree_meta["ignored_count"]
-    if "phantom_empty_dirs" in tree_meta:
-        snapshot["phantom_empty_dirs"] = tree_meta["phantom_empty_dirs"]
+    entries = sorted(set(paths))
+    lines = ["[meta]", f"schema = {TREE_LOCK_SCHEMA}", "", "[snapshot]"]
+    if entries:
+        lines.append("paths = [")
+        lines.extend(f"    {_toml_value(item)}," for item in entries)
+        lines.append("]")
+    else:
+        lines.append("paths = []")
+    return "\n".join(lines) + "\n"
+
+
+def write_tree_lock(lock_path: Path, paths: Iterable[str]) -> bool:
+    """Write the schema-2 tree lock for *paths* only when its content changed.
+
+    The existing file is compared after normalising CRLF line endings to LF,
+    so a checkout with converted line endings is not rewritten. The file is
+    always written with LF line endings.
+
+    Args:
+        lock_path: Destination of the lock; parent directories are created.
+        paths: Repository-relative tree entries.
+
+    Returns:
+        ``True`` when the file was written, ``False`` when it was already
+        up to date.
+    """
+    content = render_tree_lock(paths)
+    if lock_path.exists():
+        existing = lock_path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+        if existing == content:
+            return False
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_bytes(content.encode("utf-8"))
+    return True
+
+
+def tree_lock_is_legacy(data: dict[str, Any]) -> bool:
+    """Return whether parsed lock *data* predates schema 2 (``meta.schema`` missing or < 2)."""
+    meta = data.get("meta")
+    schema = meta.get("schema") if isinstance(meta, dict) else None
+    return not isinstance(schema, int) or schema < TREE_LOCK_SCHEMA
+
+
+def tree_lock_summary(data: dict[str, Any]) -> dict[str, Any]:
+    """Summarise parsed tree-lock *data* independent of its schema.
+
+    Args:
+        data: Result of :func:`read_lock` for the tree lock.
+
+    Returns:
+        A dict with ``schema`` (``2`` or higher as recorded, ``1`` for a
+        legacy lock, ``0`` for an empty dict), ``entry_count`` (``int`` or
+        ``None``), ``tree_hash`` (``str`` or ``None``) and ``paths``
+        (``list[str]`` for schema 2, otherwise ``None``). For schema 2 the
+        count and hash are derived from the paths.
+    """
+    if not data:
+        return {"schema": 0, "entry_count": None, "tree_hash": None, "paths": None}
+    snapshot = data.get("snapshot")
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    if tree_lock_is_legacy(data):
+        return {
+            "schema": 1,
+            "entry_count": snapshot.get("entry_count"),
+            "tree_hash": snapshot.get("tree_hash"),
+            "paths": None,
+        }
+    raw_paths = snapshot.get("paths")
+    if not isinstance(raw_paths, list):
+        return {
+            "schema": data["meta"]["schema"],
+            "entry_count": None,
+            "tree_hash": None,
+            "paths": None,
+        }
+    paths = [str(item) for item in raw_paths]
     return {
-        "meta": {
-            "generated_at": ts,
-            "rrt_version": __version__,
-        },
-        "snapshot": snapshot,
+        "schema": data["meta"]["schema"],
+        "entry_count": len(paths),
+        "tree_hash": hash_content("\n".join(paths)),
+        "paths": paths,
     }
+
+
+def _tree_lock_path_drift(locked: list[str], current: list[str]) -> list[str]:
+    """Return the schema-2 drift message for two path lists, or ``[]`` when equal."""
+    added = sorted(set(current) - set(locked))
+    removed = sorted(set(locked) - set(current))
+    if not added and not removed:
+        return []
+    listing = [f"  + {item}" for item in added] + [f"  - {item}" for item in removed]
+    lines = ["Tree structure changed since snapshot:", *listing[:_TREE_LOCK_LISTING_LIMIT]]
+    hidden = len(listing) - _TREE_LOCK_LISTING_LIMIT
+    if hidden > 0:
+        lines.append(f"  … and {hidden} more")
+    lines.append("  - suggestion: run 'rrt tree --snapshot' to refresh")
+    return ["\n".join(lines)]
 
 
 def tree_lock_is_current(
     lock_path: Path,
     tree_meta: dict[str, Any],
 ) -> tuple[bool, list[str]]:
-    """Compare current tree metadata against the tree lockfile.
+    """Compare the current tree against the tree lockfile.
+
+    A schema-2 lock is compared as a set of ``tree_meta["paths"]``; a legacy
+    lock is compared by ``tree_meta["tree_hash"]`` and ``entry_count`` (the
+    unfiltered walk).
+
+    Returns ``(is_current, list_of_drift_messages)``.
+    """
+    current = read_lock(lock_path)
+    if tree_lock_is_legacy(current):
+        return _legacy_tree_lock_is_current(current, tree_meta)
+    locked_paths = tree_lock_summary(current)["paths"]
+    if locked_paths is None:
+        return (False, ["Tree snapshot not found in lockfile"])
+    drifted = _tree_lock_path_drift(locked_paths, [str(p) for p in tree_meta["paths"]])
+    return (not drifted, drifted)
+
+
+def _legacy_tree_lock_is_current(
+    current: dict[str, Any],
+    tree_meta: dict[str, Any],
+) -> tuple[bool, list[str]]:
+    """Compare *tree_meta* against a legacy (hash and count) tree lock.
 
     Drifts when the ``tree_hash`` differs from the snapshot.
 
     Returns ``(is_current, list_of_drift_messages)``.
     """
-    current = read_lock(lock_path)
     locked_snapshot: dict[str, Any] = current.get("snapshot", {})
 
     drifted: list[str] = []

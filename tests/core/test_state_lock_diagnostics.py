@@ -3,7 +3,6 @@ from typing import Any
 
 from repo_release_tools.state import (
     _short_hash,
-    build_tree_lock,
     tree_lock_is_current,
     tree_lock_path,
     write_lock,
@@ -32,7 +31,7 @@ def test_tree_lock_counts_equal_suggestion_and_numeric_delta(tmp_path: Path) -> 
     root = tmp_path
     lock = tree_lock_path(root)
     # locked snapshot with entry_count=1 but different hash
-    write_lock(lock, build_tree_lock({"entry_count": 1, "tree_hash": "sha256:old"}))
+    write_lock(lock, {"snapshot": {"entry_count": 1, "tree_hash": "sha256:old"}})
 
     # same counts but different hash -> suggestion branch
     current, drifted = tree_lock_is_current(lock, {"entry_count": 1, "tree_hash": "sha256:new"})
@@ -40,7 +39,7 @@ def test_tree_lock_counts_equal_suggestion_and_numeric_delta(tmp_path: Path) -> 
     assert any("suggestion: run 'rrt tree --snapshot'" in m for m in drifted)
 
     # numeric delta and glyph handling
-    write_lock(lock, build_tree_lock({"entry_count": 1, "tree_hash": "sha256:old2"}))
+    write_lock(lock, {"snapshot": {"entry_count": 1, "tree_hash": "sha256:old2"}})
     current2, drifted2 = tree_lock_is_current(lock, {"entry_count": 3, "tree_hash": "sha256:new2"})
     assert not current2
     # expect a +2 delta in the message

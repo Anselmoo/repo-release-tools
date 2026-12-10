@@ -83,9 +83,7 @@ def test_tree_lock_glyph_exception(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_tree_lock_counts_equal_suggestion_appended(tmp_path: Path) -> None:
     # Write a snapshot where entry_count equals the current tree_meta but hashes differ
     lock_path = rstate.tree_lock_path(tmp_path)
-    rstate.write_lock(
-        lock_path, rstate.build_tree_lock({"entry_count": 5, "tree_hash": "sha256:old"})
-    )
+    rstate.write_lock(lock_path, {"snapshot": {"entry_count": 5, "tree_hash": "sha256:old"}})
 
     current, drifted = rstate.tree_lock_is_current(
         lock_path, {"entry_count": 5, "tree_hash": "sha256:new"}
@@ -97,9 +95,7 @@ def test_tree_lock_counts_equal_suggestion_appended(tmp_path: Path) -> None:
 def test_tree_lock_negative_delta_uses_down_glyph(tmp_path: Path) -> None:
     # Create a snapshot with a larger entry_count than the current tree
     lock_path = rstate.tree_lock_path(tmp_path)
-    rstate.write_lock(
-        lock_path, rstate.build_tree_lock({"entry_count": 5, "tree_hash": "sha256:old"})
-    )
+    rstate.write_lock(lock_path, {"snapshot": {"entry_count": 5, "tree_hash": "sha256:old"}})
 
     current, drifted = rstate.tree_lock_is_current(
         lock_path, {"entry_count": 3, "tree_hash": "sha256:new"}

@@ -1221,7 +1221,7 @@ def test_cmd_tree_snapshot_persists_phantom_empty_dirs_count(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """build_tree_lock writes phantom_empty_dirs into [snapshot] for CI diagnosis."""
+    """The tree snapshot writes phantom_empty_dirs into [snapshot] for CI diagnosis."""
     import tomllib as _tomllib
 
     (tmp_path / "src" / "icons").mkdir(parents=True)
