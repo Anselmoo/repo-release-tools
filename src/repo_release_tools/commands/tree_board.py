@@ -208,7 +208,7 @@ def install_tree_verbs(
         handler=cmd_tree_board
     )
     declare_parser = verbs.add_parser(
-        "declare", help="Declare a root file or folder in .rrt/gates.toml."
+        "declare", help=f"Declare a root file or folder in {GATES_DEFAULT}."
     )
     _add_declare_arguments(declare_parser)
     twin: list[argparse.ArgumentParser] = []

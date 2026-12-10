@@ -128,7 +128,7 @@ def test_normalize_rejects_a_working_directory_outside_the_repository(tmp_path: 
         normalize_declared_path("x.md", repo_root=root, cwd=tmp_path)
 
 
-def test_declare_rejects_non_utf8_name_without_echoing_it(repo: Path) -> None:
+def test_declare_rejects_non_utf8_name(repo: Path) -> None:
     with pytest.raises(ValueError, match="not valid UTF-8") as caught:
         declare(repo, SURROGATE, "Purpose", arch=None, dry_run=False)
     assert "bad" not in str(caught.value)
