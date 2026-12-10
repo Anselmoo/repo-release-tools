@@ -197,6 +197,7 @@ paths = [
     "tests/mcp/test_prompts.py",
     "docs/src/styles/tokens/spacing.css",
     "docs/commands/version-release.md",
+    "tests/workflow/test_git_diff_model.py",
     "docs/src/content/docs/mcp-server.mdx",
     "src/repo_release_tools/commands/gate_cmd.py",
     "tests/commands/test_fields_cmd.py",

@@ -122,6 +122,7 @@ import subprocess
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from repo_release_tools.ui import DryRunPrinter, VerbosePrinter
 from repo_release_tools.version import CalVersion, Version
@@ -754,6 +755,165 @@ def is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
     detail_text = _failure_detail(result.stdout, result.stderr)
     detail = f": {detail_text}" if detail_text else ""
     raise RuntimeError(f"{' '.join(cmd)} failed (exit {result.returncode}){detail}")
+
+
+ChangeKind = Literal["added", "deleted", "modified", "renamed", "copied", "type-changed"]
+
+_STATUS_KINDS: dict[str, ChangeKind] = {
+    "A": "added",
+    "D": "deleted",
+    "M": "modified",
+    "T": "type-changed",
+    "R": "renamed",
+    "C": "copied",
+}
+
+
+@dataclass(frozen=True)
+class DiffEntry:
+    """One path-level change between two revisions.
+
+    Attributes:
+        change: What happened to the path.
+        path: The path after the change. For a rename or copy this is the new path.
+        from_path: The old path for a rename or copy, else ``None``.
+        score: Git's similarity percentage for a rename or copy, else ``None``.
+    """
+
+    change: ChangeKind
+    path: str
+    from_path: str | None = None
+    score: int | None = None
+
+
+def parse_name_status_z(data: bytes) -> list[DiffEntry]:
+    """Parse the bytes of ``git diff --name-status -z`` into entries.
+
+    Tokens are separated by NUL. A status token is followed by one path, or by
+    two paths (old, then new) for a rename ``R<nnn>`` or a copy ``C<nnn>``. Names
+    are decoded with ``os.fsdecode``, so a name that is not valid UTF-8 survives
+    as surrogate escapes and round-trips through ``os.fsencode``.
+
+    Raises:
+        RuntimeError: On an unknown status letter, a malformed similarity
+            score, or input that ends in the middle of an entry.
+    """
+    tokens = [os.fsdecode(token) for token in data.split(b"\0")]
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    entries: list[DiffEntry] = []
+    index = 0
+    while index < len(tokens):
+        status = tokens[index]
+        letter, rest = status[:1], status[1:]
+        kind = _STATUS_KINDS.get(letter)
+        if kind is None:
+            raise RuntimeError(f"unknown git name-status letter {letter!r} in {status!r}")
+        if rest and not rest.isdigit():
+            raise RuntimeError(f"malformed git name-status score in {status!r}")
+        width = 2 if kind in ("renamed", "copied") else 1
+        paths = tokens[index + 1 : index + 1 + width]
+        if len(paths) < width:
+            raise RuntimeError(f"truncated git name-status entry {status!r}")
+        if width == 2:
+            entries.append(
+                DiffEntry(kind, paths[1], from_path=paths[0], score=int(rest) if rest else None)
+            )
+        else:
+            entries.append(DiffEntry(kind, paths[0]))
+        index += 1 + width
+    return entries
+
+
+def _run_bytes(cmd: list[str], cwd: Path, label: str) -> bytes:
+    """Run *cmd* and return its raw stdout bytes.
+
+    Args:
+        cmd: Full git command line.
+        cwd: Directory to run in.
+        label: Git subcommand name used in error messages.
+
+    Raises:
+        RuntimeError: When git cannot run or exits non-zero.
+    """
+    try:
+        result = subprocess.run(cmd, cwd=cwd, capture_output=True, check=False)
+    except OSError as exc:
+        raise RuntimeError(f"git {label} could not run: {exc}") from exc
+    if result.returncode != 0:
+        raise RuntimeError(f"git {label} failed: {os.fsdecode(result.stderr).strip()}")
+    return result.stdout
+
+
+def diff_name_status(cwd: Path, base: str, *, index: bool = False) -> list[DiffEntry]:
+    """Return the rename-aware changes from *base* to ``HEAD``, or to the index.
+
+    Rename detection is forced on with ``-c diff.renames=true`` and
+    ``--find-renames``, so a repository-local ``diff.renames=false`` cannot turn
+    a move-with-edit into a delete plus an add. ``core.quotepath=off`` and ``-z``
+    keep names unquoted, and ``--no-ext-diff``, ``--no-textconv`` and
+    ``--no-relative`` keep user config out of the output.
+
+    Args:
+        cwd: Repository working directory.
+        base: Revision to diff from.
+        index: Compare *base* with the index (``--cached``) instead of ``HEAD``,
+            so staged but uncommitted changes appear.
+
+    Raises:
+        ValueError: When *base* starts with ``-``.
+        RuntimeError: When git cannot run or fails, for example on an unknown *base*.
+    """
+    _reject_option_like(base)
+    targets = ["--cached", base] if index else [base, "HEAD"]
+    cmd = [
+        "git",
+        "-c",
+        "diff.renames=true",
+        "-c",
+        "core.quotepath=off",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--name-status",
+        "--find-renames",
+        "-z",
+        *targets,
+        "--",
+    ]
+    return parse_name_status_z(_run_bytes(cmd, cwd, "diff"))
+
+
+def existing_directories(cwd: Path, rev: str, dirs: Iterable[str]) -> set[str]:
+    """Return the subset of *dirs* that exist as directories at *rev*.
+
+    Runs ``git ls-tree -d -z --name-only`` with literal, root-anchored
+    pathspecs, so glob characters and spaces in a name match only themselves.
+    A trailing ``/`` on an input is ignored for matching; the input string is
+    returned unchanged. Empty input returns an empty set without running git.
+
+    Raises:
+        ValueError: When *rev* starts with ``-``.
+        RuntimeError: When git cannot run or fails, for example on an unknown *rev*.
+    """
+    _reject_option_like(rev)
+    wanted = {name: name.rstrip("/") for name in dirs}
+    if not wanted:
+        return set()
+    cmd = [
+        "git",
+        "ls-tree",
+        "-d",
+        "-z",
+        "--name-only",
+        "--full-name",
+        rev,
+        "--",
+        *literal_pathspecs(sorted(set(wanted.values()))),
+    ]
+    found = {os.fsdecode(item) for item in _run_bytes(cmd, cwd, "ls-tree").split(b"\0") if item}
+    return {name for name, bare in wanted.items() if bare in found}
 
 
 @dataclass(frozen=True)
