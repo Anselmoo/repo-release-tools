@@ -47,8 +47,8 @@ from repo_release_tools.commands._tree_board import (
     resolve_base,
 )
 from repo_release_tools.commands._tree_board_render import (
-    _oneline,
     board_to_json,
+    oneline,
     render_board_markdown,
     render_board_text,
 )
@@ -280,19 +280,23 @@ def _board_for(
     staged: bool,
     strict: bool,
 ) -> Board:
-    """Resolve the base, diff against it and build the board; git failures propagate.
+    """Resolve the base, diff against it and build the board.
 
-    An unreachable base is never replaced by another one: the board then has
-    no rows.
+    The base comes from the policy's primary remote. An unreachable base is
+    never replaced by another one: the board then has no rows. A git failure
+    after the base is resolved gives an error board that keeps the base and head.
     """
-    base = resolve_base(repo_root, flag=base_flag, env=env)
+    base = resolve_base(repo_root, flag=base_flag, env=env, remote=policy.primary_remote)
     head = git.resolve_commit(repo_root, "HEAD")
-    untracked = sorted(entry.path for entry in git.dirty_entries(repo_root) if entry.untracked)
     entries: list[DiffEntry] = []
     new_dirs: frozenset[str] = frozenset()
-    if base.sha is not None:
-        entries = _diff_entries(repo_root, base.sha, staged=staged)
-        new_dirs = _new_directories(repo_root, base.sha, entries)
+    try:
+        untracked = sorted(entry.path for entry in git.dirty_entries(repo_root) if entry.untracked)
+        if base.sha is not None:
+            entries = _diff_entries(repo_root, base.sha, staged=staged)
+            new_dirs = _new_directories(repo_root, base.sha, entries)
+    except RuntimeError as exc:
+        return Board(base, head, (), (), strict, str(exc))
     return build_board(
         entries, policy, base=base, head=head, new_dirs=new_dirs, untracked=untracked, strict=strict
     )
@@ -333,7 +337,7 @@ def run_board(
         return _board_for(
             repo_root, policy, base_flag=base_flag, env=env, staged=staged, strict=effective
         )
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return _error_board(str(exc), strict=effective)
 
 
@@ -354,18 +358,21 @@ def _untracked_warning(count: int) -> str:
     return f"{count} untracked {noun}: declare, ignore or delete"
 
 
-def _print_board_text(board: Board, printer: DryRunPrinter, *, to_stderr: bool) -> None:
+def _print_board_text(
+    board: Board, printer: DryRunPrinter, *, to_stderr: bool, advisory: bool
+) -> None:
     """Print the text board, then the untracked warning with the paths beneath it.
 
     The renderer gets a board without untracked paths, so the warning is printed once.
-    With *to_stderr* the board is a failure report and goes to stderr.
+    With *to_stderr* the board is a failure report and goes to stderr. With
+    *advisory* its failure is a warning, because the exit code is 0.
     """
     with contextlib.redirect_stdout(sys.stderr) if to_stderr else contextlib.nullcontext():
-        render_board_text(replace(board, untracked=()), printer)
+        render_board_text(replace(board, untracked=()), printer, advisory=advisory)
         if board.untracked:
             printer.warn(_untracked_warning(len(board.untracked)))
             for path in board.untracked:
-                printer.list_item(_oneline(path), indent=2)
+                printer.list_item(oneline(path), indent=2)
 
 
 def _failure_text(board: Board) -> str | None:
@@ -373,10 +380,17 @@ def _failure_text(board: Board) -> str | None:
     return board.error or (board.base.error if not board.base.reachable else None)
 
 
-def _print_diagnostics(board: Board, printer: DryRunPrinter, *, failure: str | None) -> None:
-    """Print the human lines of a machine-mode run; stdout is stderr while the guard is on."""
-    if failure and board.exit_code == 1:
+def _print_diagnostics(
+    board: Board, printer: DryRunPrinter, *, failure: str | None, code: int
+) -> None:
+    """Print the human lines of a machine-mode run; stdout is stderr while the guard is on.
+
+    The failure is an error line when the exit code is 1, and a warning when it is 0.
+    """
+    if failure and code == 1:
         printer.line(failure, ok=False, stream=sys.stderr)
+    elif failure:
+        printer.warn(failure)
     if board.untracked:
         printer.warn(_untracked_warning(len(board.untracked)))
 
@@ -388,8 +402,8 @@ def cmd_tree_board(args: argparse.Namespace) -> int:
     ``--markdown`` stdout carries one document on every path, errors included,
     and every human line goes to stderr. A failure the board cannot recover
     from, such as a missing repository, is reported as ``status: "error"``.
-    With ``--allow-unreachable-base`` an unreachable base warns and exits 0, and
-    the JSON ``exit_code`` says 0 as well.
+    With ``--allow-unreachable-base`` an unreachable base is a warning and the
+    exit code and the JSON ``exit_code`` are 0.
     """
     machine = bool(args.json or args.markdown)
     printer = DryRunPrinter(False)
@@ -414,11 +428,16 @@ def cmd_tree_board(args: argparse.Namespace) -> int:
         elif args.markdown:
             real_stdout.write(render_board_markdown(board, compact=not args.full))
         else:
-            _print_board_text(board, printer, to_stderr=code == 1 and failure is not None)
+            _print_board_text(
+                board,
+                printer,
+                to_stderr=code == 1 and failure is not None,
+                advisory=code == 0,
+            )
         if machine:
-            _print_diagnostics(board, printer, failure=failure)
+            _print_diagnostics(board, printer, failure=failure, code=code)
         if code == 0 and board.status == "base-unreachable":
-            printer.warn("base unreachable, continuing because --allow-unreachable-base is set")
+            printer.warn("continuing because --allow-unreachable-base is set")
     return code
 
 

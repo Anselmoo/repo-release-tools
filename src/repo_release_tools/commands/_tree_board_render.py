@@ -34,6 +34,7 @@ __all__ = [
     "board_to_json",
     "display_path",
     "markdown_first_line",
+    "oneline",
     "render_board_markdown",
     "render_board_text",
 ]
@@ -51,7 +52,7 @@ def _sha12(sha: str | None) -> str:
     return sha[:12] if sha else "unknown"
 
 
-def _oneline(text: str) -> str:
+def oneline(text: str) -> str:
     """Return *text* safe to print: undecodable bytes and control characters are escaped."""
     shown = display_path(text)
     return "".join(
@@ -103,7 +104,8 @@ def board_to_json(board: Board) -> dict[str, Any]:
 
     Returns:
         The object with ``check``, ``status``, ``ok``, ``strict``, ``exit_code``,
-        ``head``, ``base``, ``counts``, ``rows``, ``untracked`` and ``problems``.
+        ``head``, ``base``, ``counts``, ``rows``, ``untracked``, ``problems`` and
+        ``hint``. The hint is advice, not a problem, so it never enters ``problems``.
         Paths and commands are display-safe, so serializing never raises.
     """
     base = board.base
@@ -124,6 +126,7 @@ def board_to_json(board: Board) -> dict[str, Any]:
         "rows": [_row_json(row) for row in board.rows],
         "untracked": [display_path(path) for path in board.untracked],
         "problems": _problems(board),
+        "hint": board.hint,
     }
 
 
@@ -142,7 +145,7 @@ def markdown_first_line(board: Board) -> str:
 
 def _md_text(text: str) -> str:
     """Return *text* escaped for a Markdown table cell outside a code span."""
-    escaped = _oneline(text)
+    escaped = oneline(text)
     for char, replacement in (("|", "\\|"), ("`", "\\`"), ("<", "&lt;"), (">", "&gt;")):
         escaped = escaped.replace(char, replacement)
     return escaped
@@ -150,7 +153,7 @@ def _md_text(text: str) -> str:
 
 def _md_code(text: str) -> str:
     """Return *text* as a code span that stays valid when it contains backticks or pipes."""
-    body = _oneline(text).replace("|", "\\|")
+    body = oneline(text).replace("|", "\\|")
     runs = [len(run) for run in _backtick_runs(body)]
     fence = "`" * (max(runs, default=0) + 1)
     pad = " " if body.startswith("`") or body.endswith("`") else ""
@@ -214,7 +217,9 @@ def _full_table(board: Board) -> list[str]:
 def _status_line(board: Board) -> str:
     """Return the Markdown line naming the status and the base."""
     base = board.base
-    if base.sha is None:
+    if board.error is not None:
+        where = _md_text(board.error)
+    elif base.sha is None:
         where = "base unreachable"
     else:
         origin = f"{base.source}, {base.default_ref}" if base.default_ref else f"{base.source}"
@@ -233,12 +238,14 @@ def render_board_markdown(board: Board, *, compact: bool = True) -> str:
 
     Returns:
         Markdown text ending in a newline. The first line is
-        ``markdown_first_line``, followed by the status and base line.
+        ``markdown_first_line``, followed by the status line, which carries the
+        message of an error, and the board's hint when it has one.
     """
     lines = [markdown_first_line(board), "", _status_line(board)]
-    error = board.error or (board.base.error if not board.base.reachable else None)
-    if error:
-        lines += ["", f"Error: {_md_text(error)}"]
+    if board.hint:
+        lines += ["", f"Hint: {_md_text(board.hint)}"]
+    if board.error is None and board.base.error is not None and not board.base.reachable:
+        lines += ["", f"Error: {_md_text(board.base.error)}"]
     if compact and board.failing:
         lines += ["", *_failing_table(board)]
     if board.rows:
@@ -255,49 +262,57 @@ def render_board_markdown(board: Board, *, compact: bool = True) -> str:
 
 def _text_row(row: BoardRow, printer: DryRunPrinter) -> None:
     """Print one board row, then the fix and hint lines of a failing row."""
-    detail = _oneline(row.path)
+    detail = oneline(row.path)
     if row.from_path is not None:
-        detail = f"{_oneline(row.from_path)} {GLYPHS.arrow.right} {detail}"
+        detail = f"{oneline(row.from_path)} {GLYPHS.arrow.right} {detail}"
     if not row.allowed:
         detail += f"  {row.reason}"
     if row.purpose:
-        detail += f"  {_oneline(row.purpose)}"
+        detail += f"  {oneline(row.purpose)}"
     printer.line(detail, ok=row.allowed, indent=2)
-    fixes = [_oneline(fix.command) for fix in (row.fix, row.alt_fix) if fix is not None]
+    fixes = [oneline(fix.command) for fix in (row.fix, row.alt_fix) if fix is not None]
     if fixes:
         printer.action("  or  ".join(fixes), indent=4)
     if row.hint:
-        printer.meta("hint", _oneline(row.hint), indent=4)
+        printer.meta("hint", oneline(row.hint), indent=4)
 
 
 def _text_group(group: BoardGroup, rows: list[BoardRow], printer: DryRunPrinter) -> None:
     """Print one group: regenerated paths on one line, other rows under their gate."""
     printer.section(_GROUP_TITLES[group])
     if group == "regenerated":
-        printer.action(", ".join(_oneline(row.path) for row in rows))
+        printer.action(", ".join(oneline(row.path) for row in rows))
         return
     for gate, gate_rows in groupby(rows, key=lambda row: row.gate):
-        printer.meta("gate", _oneline(gate))
+        printer.meta("gate", oneline(gate))
         for row in gate_rows:
             _text_row(row, printer)
 
 
-def render_board_text(board: Board, printer: DryRunPrinter) -> None:
+def render_board_text(board: Board, printer: DryRunPrinter, *, advisory: bool = False) -> None:
     """Print the board as text through the shared ui printer.
 
     Args:
         board: The board to print.
         printer: The printer every line goes through, so colour, glyphs and
             width follow the terminal.
+        advisory: Print the failure of the board, an error or an unreachable
+            base, as a warning instead of an error. The caller sets it when
+            the failure does not fail the command.
 
-    The first line names the base. Empty groups are skipped. Failing rows end
-    with their fix commands and hint. The untracked warning comes last.
+    The first line names the base, the next one the board's hint. Empty groups
+    are skipped. Failing rows end with their fix commands and hint. The
+    untracked warning comes last.
     """
     moved = " (default branch moved since)" if board.base.default_moved else ""
     printer.section(f"Tree board  base {_sha12(board.base.sha)}{moved}")
+    if board.hint:
+        printer.line(oneline(board.hint))
     error = board.error or (board.base.error if not board.base.reachable else None)
-    if error:
-        printer.line(_oneline(error), ok=False)
+    if error and advisory:
+        printer.warn(oneline(error))
+    elif error:
+        printer.line(oneline(error), ok=False)
     if not board.rows and not error:
         printer.ok("No arrivals, departures or gate changes.")
     for group in GROUP_ORDER:
@@ -305,5 +320,5 @@ def render_board_text(board: Board, printer: DryRunPrinter) -> None:
         if rows:
             _text_group(group, rows, printer)
     if board.untracked:
-        shown = ", ".join(_oneline(path) for path in board.untracked)
+        shown = ", ".join(oneline(path) for path in board.untracked)
         printer.warn(f"untracked, not part of the board (declare, ignore or delete): {shown}")

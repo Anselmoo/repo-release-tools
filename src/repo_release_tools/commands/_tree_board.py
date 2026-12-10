@@ -207,6 +207,7 @@ RowReason = Literal[
     "arch-undeclared",
     "arch-unplaced",
     "purpose-missing",
+    "unconfigured",
 ]
 
 #: Reasons that break the architecture model; a declaration cannot cure them.
@@ -219,6 +220,13 @@ _GATE_GENERATED = "(generated)"
 _GATE_REPO_ROOT = "(repo root)"
 _GATE_DECLARED = "(declared)"
 _GATE_NONE = "(no gate)"
+_GATE_UNCONFIGURED = "(unconfigured)"
+
+#: Shown on a board of a repository that declares no gates and no architecture.
+UNCONFIGURED_HINT = (
+    "No gates configured; only root files are checked. "
+    "Add [tool.rrt.tree] gates or [tool.rrt.architecture] to check folders."
+)
 
 _ARCH_ALLOWED_REASONS: dict[str, RowReason] = {
     "unit": "arch-unit",
@@ -244,6 +252,8 @@ class GatePolicy:
         map_config: The ``[tool.rrt.docs.map]`` config that supplies folder
             purposes, or ``None``.
         board_strict: ``[tool.rrt.tree].board_strict``.
+        primary_remote: Remote whose default branch anchors the base; ``origin``
+            without config.
     """
 
     arch: ArchitectureConfig | None
@@ -254,6 +264,12 @@ class GatePolicy:
     exceptions: Mapping[str, str]
     map_config: MapConfig | None
     board_strict: bool
+    primary_remote: str = "origin"
+
+    @property
+    def configured(self) -> bool:
+        """Return whether folders can be checked: an architecture or a gate glob exists."""
+        return self.arch is not None or bool(self.gate_globs)
 
 
 @dataclass(frozen=True)
@@ -340,6 +356,7 @@ def load_gate_policy(repo_root: Path) -> GatePolicy:
         exceptions=exceptions,
         map_config=config.docs.map if config.docs is not None else None,
         board_strict=config.tree.board_strict,
+        primary_remote=config.primary_remote,
     )
 
 
@@ -410,7 +427,9 @@ def classify_path(path: str, policy: GatePolicy) -> GateVerdict:
     """Classify one changed repo-relative path; the first matching rule wins.
 
     The rules, in order: generated, repo root, architecture root, declared
-    exception, gate glob, outside every gate.
+    exception, gate glob, outside every gate. A policy with no architecture and
+    no gate glob is unconfigured: after the repo-root rule every path is allowed
+    under the gate ``(unconfigured)``, because no folder can be checked.
 
     Args:
         path: Repository-relative POSIX path, which may no longer exist.
@@ -426,6 +445,8 @@ def classify_path(path: str, policy: GatePolicy) -> GateVerdict:
         declared = path in policy.exceptions
         reason: RowReason = "declared" if declared else "undeclared-root-file"
         return GateVerdict(_GATE_REPO_ROOT, declared, reason, purpose, None)
+    if not policy.configured:
+        return GateVerdict(_GATE_UNCONFIGURED, True, "unconfigured", purpose, None)
     arch_verdict = _classify_arch(path, policy)
     if arch_verdict is not None:
         return arch_verdict
@@ -510,6 +531,8 @@ class Board:
         untracked: Untracked, non-ignored paths. They warn and are not rows.
         strict: Whether violations fail the command.
         error: Message of a failure that stopped the board, else ``None``.
+        hint: A note about the board that is not a problem, such as the
+            unconfigured-mode advice, else ``None``. It never changes ``status``.
     """
 
     base: BaseResolution
@@ -518,6 +541,7 @@ class Board:
     untracked: tuple[str, ...]
     strict: bool
     error: str | None = None
+    hint: str | None = None
 
     @property
     def failing(self) -> tuple[BoardRow, ...]:
@@ -719,10 +743,12 @@ def build_board(
     Returns:
         The board. A modified or type-changed path gives no row unless it is
         generated. A departure is allowed and has no fix, even when its path
-        would fail classification. Each new directory that is a docs-map
+        would fail classification. An unconfigured policy adds the advice to
+        ``hint``. Each new directory that is a docs-map
         target without a purpose adds a ``purpose-missing`` arrival.
     """
     rows = [row for entry in entries if (row := _row_for_entry(entry, policy)) is not None]
     rows.extend(_new_dir_rows(new_dirs, entries, policy))
     rows.sort(key=lambda row: (GROUP_ORDER.index(row.group), row.gate, row.path))
-    return Board(base, head, tuple(rows), tuple(untracked), strict)
+    hint = None if policy.configured else UNCONFIGURED_HINT
+    return Board(base, head, tuple(rows), tuple(untracked), strict, hint=hint)

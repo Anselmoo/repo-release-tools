@@ -48,7 +48,6 @@ from repo_release_tools.commands.git_sync import (
 from repo_release_tools.commands.release_cmd import cmd_release_check
 from repo_release_tools.commands.sync_cmd import cmd_sync
 from repo_release_tools.commands.tag import cmd_tag_check
-from repo_release_tools.commands.tree import cmd_tree
 from repo_release_tools.config import (
     DEFAULT_CHANGELOG,
     DEFAULT_CHANGELOG_WORKFLOW,
@@ -1698,6 +1697,8 @@ def main(argv: list[str] | None = None) -> int:
                 verbose=verbose,
                 format="classic",
             )
+            from repo_release_tools.commands.tree import cmd_tree
+
             return cmd_tree(tree_args)
         case "tree-update":
             tree_update_args = argparse.Namespace(
@@ -1717,6 +1718,8 @@ def main(argv: list[str] | None = None) -> int:
                 verbose=verbose,
                 format="classic",
             )
+            from repo_release_tools.commands.tree import cmd_tree
+
             return cmd_tree(tree_update_args)
         case "lock-merge":
             return run_lock_merge(

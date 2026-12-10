@@ -142,6 +142,11 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
 - If the first base source cannot be resolved, the board reports
     `base-unreachable` and exits 1. It never falls back to another base.
     Fetch more history, or pass `--allow-unreachable-base` in an advisory hook.
+- Without `[tool.rrt.architecture]` and `[tool.rrt.tree]` gates, the board
+    checks only root files. Every other path is allowed under `(unconfigured)`,
+    and a hint says so. It is not a problem and does not change `ok`.
+- The base follows `primary_remote`, not a fixed `origin`.
+- `--json` with `--markdown` is a usage error: exit 2 and nothing on stdout.
 - `rrt tree board` is advisory and exits 0 by default. `--strict` or
     `[tool.rrt.tree].board_strict` makes violations exit 1, and `--no-strict`
     overrides the config. Exit codes are only 0 and 1.
@@ -188,6 +193,7 @@ from repo_release_tools.commands._check_fix import (
 )
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
+from repo_release_tools.commands.tree_board import install_tree_verbs
 from repo_release_tools.state import (
     hash_content,
     hash_file,
@@ -1649,7 +1655,4 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         epilog=TREE_EPILOG,
     )
     _add_tree_arguments(parser)
-    # Imported here: tree_board reaches workflow.hooks, which imports this module.
-    from repo_release_tools.commands.tree_board import install_tree_verbs
-
     install_tree_verbs(parser, _add_tree_arguments)

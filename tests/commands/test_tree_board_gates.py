@@ -187,7 +187,10 @@ def test_outside_gates_is_undeclared() -> None:
 
 
 def test_declared_file_and_folder_exceptions() -> None:
-    policy = make_policy(exceptions={"tools/run.py": "Runner.", "scripts/": "Helper scripts."})
+    policy = make_policy(
+        exceptions={"tools/run.py": "Runner.", "scripts/": "Helper scripts."},
+        gate_globs=("tests/**",),
+    )
     file_verdict = classify_path("tools/run.py", policy)
     folder_verdict = classify_path("scripts/x.sh", policy)
     nested = classify_path("scripts/deep/y.sh", policy)
@@ -212,6 +215,7 @@ def test_generated_paths_exempt() -> None:
     policy = make_policy(
         generated=frozenset({"HANDOFF.md"}),
         generated_patterns=("docs/**/gen-*.md",),
+        gate_globs=("tests/**",),
     )
     for path in ("HANDOFF.md", ".rrt/x.toml", "docs/a/gen-1.md", ".rrt/deep/y.json"):
         verdict = classify_path(path, policy)
@@ -225,7 +229,7 @@ def test_generated_paths_exempt() -> None:
 
 
 def test_policy_without_architecture_config() -> None:
-    bare = make_policy()
+    bare = make_policy(gate_globs=("tests/**",))
     assert classify_path("src/acme/x.py", bare).reason == "outside-gates"
     with_src = make_policy(gate_globs=("src/**",))
     verdict = classify_path("src/acme/x.py", with_src)
@@ -313,7 +317,8 @@ def test_policy_from_config_without_architecture(tmp_path: Path) -> None:
     assert policy.arch_baseline == frozenset()
     assert policy.gate_globs == ()
     assert policy.exceptions == {}
-    assert classify_path("src/acme/x.py", policy).reason == "outside-gates"
+    assert policy.configured is False
+    assert classify_path("src/acme/x.py", policy).reason == "unconfigured"
 
 
 def test_policy_loads_every_source(tmp_path: Path) -> None:
@@ -373,3 +378,29 @@ def test_git_failure_while_listing_generated_paths_raises_value_error(
     monkeypatch.setattr(tb, "collect_generated_paths", boom)
     with pytest.raises(ValueError, match="generated paths.*not a repository"):
         load_gate_policy(tmp_path)
+
+
+def test_unconfigured_policy_checks_only_root_files() -> None:
+    bare = make_policy(exceptions={"tools/run.py": "Runner."})
+    assert bare.configured is False
+    root = classify_path("NOTES.md", bare)
+    assert (root.gate, root.allowed, root.reason) == ("(repo root)", False, "undeclared-root-file")
+    folder = classify_path("src/acme/x.py", bare)
+    assert (folder.gate, folder.allowed, folder.reason) == ("(unconfigured)", True, "unconfigured")
+    assert (folder.purpose, folder.hint) == (None, None)
+    assert classify_path("tools/run.py", bare).purpose == "Runner."
+    assert classify_path(".rrt/x.toml", bare).reason == "generated"
+
+
+def test_policy_is_configured_by_a_gate_glob_or_an_architecture() -> None:
+    assert make_policy(gate_globs=("src/**",)).configured is True
+    arch = _load_architecture_config({"root": "src/acme", "units": [{"name": "core"}]})
+    assert make_policy(arch=arch).configured is True
+
+
+def test_policy_carries_the_primary_remote(tmp_path: Path) -> None:
+    assert load_gate_policy(tmp_path).primary_remote == "origin"
+    (tmp_path / "pyproject.toml").write_text(
+        _BASE.replace("[tool.rrt]", '[tool.rrt]\nprimary_remote = "upstream"'), encoding="utf-8"
+    )
+    assert load_gate_policy(tmp_path).primary_remote == "upstream"

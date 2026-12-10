@@ -1,0 +1,5 @@
+[meta]
+schema = 1
+
+[exceptions]
+".gitattributes" = "Merge driver binding for the stable tree lock"

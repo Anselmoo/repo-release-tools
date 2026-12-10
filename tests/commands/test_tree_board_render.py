@@ -10,6 +10,7 @@ import pytest
 
 from repo_release_tools.commands._check_fix import CheckFix
 from repo_release_tools.commands._tree_board import (
+    UNCONFIGURED_HINT,
     BaseResolution,
     Board,
     BoardRow,
@@ -278,7 +279,9 @@ def test_json_shape_and_checkfix_shape() -> None:
         "rows",
         "untracked",
         "problems",
+        "hint",
     ]
+    assert payload["hint"] is None
     assert payload["check"] == "tree-board"
     assert payload["status"] == "undeclared"
     assert (payload["ok"], payload["strict"], payload["exit_code"]) == (False, True, 1)
@@ -679,3 +682,64 @@ def test_text_fix_and_hint_sit_indented_under_their_row(
 def test_byte_glob_keeps_valid_characters_and_quotes_when_needed() -> None:
     row = make_board([DiffEntry("added", "ü \udce9\udcea.md")]).rows[0]
     assert row.hint is not None and "git rm -- 'ü ??.md'" in row.hint
+
+
+def test_error_status_line_carries_the_message_not_the_base() -> None:
+    reachable = Board(make_base(), HEAD, (), (), False, error="git diff failed: boom")
+    unknown = Board(make_base(sha=None), None, (), (), False, error="not inside a repo")
+
+    first = render_board_markdown(reachable)
+    second = render_board_markdown(unknown)
+
+    assert "Status: `error` · git diff failed: boom\n" in first
+    assert "Status: `error` · not inside a repo\n" in second
+    assert "base unreachable" not in second
+    assert "Error:" not in first + second
+    assert "Status: `base-unreachable` · base unreachable" in render_board_markdown(
+        Board(make_base(sha=None, error="no base"), None, (), (), False)
+    )
+
+
+def test_unconfigured_board_carries_a_hint_in_every_format(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    policy = make_policy(gate_globs=(), exceptions={})
+    board = make_board(
+        [DiffEntry("added", "src/acme/x.py"), DiffEntry("added", "NOTES.md")], policy=policy
+    )
+
+    assert board.hint == UNCONFIGURED_HINT
+    assert [(row.path, row.gate, row.allowed) for row in board.rows] == [
+        ("NOTES.md", "(repo root)", False),
+        ("src/acme/x.py", "(unconfigured)", True),
+    ]
+    assert board.rows[1].fix is None
+    payload = board_to_json(board)
+    assert payload["hint"] == UNCONFIGURED_HINT
+    assert UNCONFIGURED_HINT not in " ".join(payload["problems"])
+    assert board.status == "undeclared"
+    lines = render_board_markdown(board).splitlines()
+    assert lines[2].startswith("Status: `undeclared`")
+    assert f"Hint: {UNCONFIGURED_HINT}" in lines[3:5]
+    text = text_of(board, capsys).splitlines()
+    assert text[1] == f"{GLYPHS.arrow.right} {UNCONFIGURED_HINT}"
+
+
+def test_configured_board_has_no_hint(capsys: pytest.CaptureFixture[str]) -> None:
+    board = make_board([DiffEntry("added", "tests/a.py")])
+
+    assert board.hint is None
+    assert "Hint:" not in render_board_markdown(board)
+    assert "No gates configured" not in text_of(board, capsys)
+
+
+def test_advisory_text_prints_the_failure_as_a_warning(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    board = Board(make_base(sha=None, error="no base"), None, (), (), False)
+
+    render_board_text(board, DryRunPrinter(False), advisory=True)
+
+    out = capsys.readouterr().out
+    assert f"{GLYPHS.bullet.warning} no base" in out
+    assert str(GLYPHS.bullet.error) not in out

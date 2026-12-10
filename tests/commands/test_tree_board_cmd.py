@@ -470,7 +470,8 @@ def test_markdown_error_still_prints_one_document(
 
     captured = capsys.readouterr()
     assert captured.out.startswith("rrt board: 0 arrivals, 0 departures, 0 undeclared at unknown")
-    assert "Error: not inside a git repository" in captured.out
+    assert "Status: `error` · not inside a git repository" in captured.out
+    assert "base unreachable" not in captured.out
     assert "not inside a git repository" in captured.err
 
 
@@ -562,10 +563,13 @@ def test_board_in_repo_without_rrt_config(
     payload = _json(capsys)
 
     assert payload["status"] == "undeclared"
-    assert {(row["path"], row["reason"]) for row in _rows(payload)} == {
-        ("lib/util.py", "outside-gates"),
-        ("NOTES.md", "undeclared-root-file"),
+    assert {(row["path"], row["gate"], row["reason"]) for row in _rows(payload)} == {
+        ("lib/util.py", "(unconfigured)", "unconfigured"),
+        ("NOTES.md", "(repo root)", "undeclared-root-file"),
     }
+    assert payload["hint"].startswith("No gates configured; only root files are checked.")
+    assert payload["problems"] == ["NOTES.md: undeclared-root-file"]
+    assert payload["ok"] is False
 
 
 def test_new_source_directory_without_a_purpose_fails(
@@ -729,3 +733,135 @@ def test_parser_defaults() -> None:
     assert (args.full, args.staged, args.allow_unreachable_base) == (False, False, False)
     assert _parse("--no-strict").strict is False
     assert _parse("--strict").strict is True
+
+
+def test_configured_repo_has_a_null_hint(
+    repo: Path, base: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _run("--base", base, "--json") == 0
+
+    assert _json(capsys)["hint"] is None
+
+
+def test_unconfigured_text_shows_the_hint_under_the_title(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path.resolve() / "bare"
+    fork = _make_repo(root, config=None)
+    monkeypatch.chdir(root)
+    _write(root, "lib/util.py")
+    _commit_all(root, "more")
+
+    assert _run("--base", fork, "--strict") == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1].endswith("No gates configured; only root files are checked. " + _HINT_TAIL)
+
+
+_HINT_TAIL = "Add [tool.rrt.tree] gates or [tool.rrt.architecture] to check folders."
+
+
+def test_primary_remote_anchors_the_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bare = tmp_path / "remote.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+    root = tmp_path.resolve() / "work"
+    config = _CONFIG.replace("[tool.rrt]\n", '[tool.rrt]\nprimary_remote = "upstream"\n', 1)
+    fork = _make_repo(root, config)
+    _git(root, "remote", "add", "upstream", str(bare))
+    _git(root, "push", "-q", "upstream", "main")
+    _git(root, "fetch", "-q", "upstream")
+    monkeypatch.chdir(root)
+    _git(root, "switch", "-q", "-c", "feat/sample")
+    _write(root, "tests/test_a.py")
+    _commit_all(root, "a")
+
+    assert _run("--json") == 0
+    payload = _json(capsys)
+
+    assert payload["status"] == "ok"
+    assert payload["base"]["sha"] == fork
+    assert payload["base"]["default_ref"] == "upstream/main"
+    assert [row["path"] for row in _rows(payload)] == ["tests/test_a.py"]
+
+
+def test_git_failure_after_the_base_resolved_keeps_base_and_head(
+    repo: Path, base: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("git diff failed: boom")
+
+    monkeypatch.setattr(tree_board.git, "diff_name_status", boom)
+
+    assert _run("--base", base, "--json") == 1
+    payload = _json(capsys)
+
+    assert payload["status"] == "error"
+    assert payload["base"]["sha"] == base
+    assert payload["head"] == _git(repo, "rev-parse", "HEAD")
+    assert payload["problems"] == ["git diff failed: boom"]
+    assert _run("--base", base) == 1
+    assert f"base {base[:12]}" in capsys.readouterr().err
+
+
+def test_unmerged_index_error_keeps_base_and_head(
+    repo: Path, base: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(repo, "shared.txt", "base\n")
+    fork = _commit_all(repo, "shared")
+    _git(repo, "switch", "-q", "-c", "feat/left")
+    _write(repo, "shared.txt", "left\n")
+    left = _commit_all(repo, "left")
+    _git(repo, "switch", "-q", "-c", "feat/right", fork)
+    _write(repo, "shared.txt", "right\n")
+    _commit_all(repo, "right")
+    subprocess.run(["git", "merge", "--no-edit", left], cwd=repo, capture_output=True)
+
+    assert _run("--base", base, "--staged", "--json") == 1
+    payload = _json(capsys)
+
+    assert payload["status"] == "error"
+    assert payload["base"]["sha"] == base
+    assert payload["head"] == _git(repo, "rev-parse", "HEAD")
+
+
+def test_allow_unreachable_base_in_a_shallow_diverged_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bare = tmp_path / "remote.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+    seed = tmp_path / "seed"
+    fork = _make_repo(seed)
+    _git(seed, "remote", "add", "origin", str(bare))
+    _git(seed, "push", "-q", "origin", "main")
+    _write(seed, "mainline.txt")
+    _commit_all(seed, "mainline")
+    _git(seed, "push", "-q", "origin", "main")
+    shallow = tmp_path / "shallow"
+    _git(tmp_path, "clone", "-q", "--depth", "1", f"file://{bare}", str(shallow))
+    _git(shallow, "config", "user.email", "t@example.com")
+    _git(shallow, "config", "user.name", "Tester")
+    monkeypatch.chdir(shallow)
+    monkeypatch.setenv("CI_MERGE_REQUEST_DIFF_BASE_SHA", fork)
+
+    assert _run("--allow-unreachable-base", "--json") == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+
+    assert (payload["status"], payload["exit_code"]) == ("base-unreachable", 0)
+    assert "fetch-depth: 0" in payload["problems"][0]
+    assert "continuing because --allow-unreachable-base is set" in captured.err
+    assert "✖" not in captured.err
+    assert _run("--json") == 1
+    assert json.loads(capsys.readouterr().out)["exit_code"] == 1
+
+
+def test_allow_unreachable_base_text_prints_only_warnings(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _run("--base", "0" * 40, "--allow-unreachable-base") == 0
+
+    out = capsys.readouterr().out
+    assert "✖" not in out
+    assert out.count("▲") == 2
