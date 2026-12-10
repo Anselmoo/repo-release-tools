@@ -8,11 +8,11 @@ from pathlib import Path
 from repo_release_tools.state import (
     TREE_LOCK_SCHEMA,
     hash_content,
+    read_lock,
     render_tree_lock,
     tree_lock_is_current,
     tree_lock_is_legacy,
     tree_lock_summary,
-    write_lock,
     write_tree_lock,
 )
 
@@ -20,7 +20,20 @@ LEGACY_META = {"entry_count": 3, "tree_hash": "sha256:x"}
 
 
 def _write_legacy(lock_path: Path, snapshot: dict[str, object] | None = None) -> None:
-    write_lock(lock_path, {"snapshot": snapshot or dict(LEGACY_META)})
+    """Write a realistic on-disk legacy lock: ``[meta]`` without ``schema``."""
+    snap = snapshot or LEGACY_META
+    lock_path.write_text(
+        "[meta]\n"
+        'generated_at = "2026-01-01T00:00:00+00:00"\n'
+        'rrt_version = "1.0.0"\n'
+        "\n"
+        "[snapshot]\n"
+        f"entry_count = {snap['entry_count']}\n"
+        f'tree_hash = "{snap["tree_hash"]}"\n'
+        'updated_at = "2026-01-01T00:00:00+00:00"\n'
+        "ignored_count = 4\n",
+        encoding="utf-8",
+    )
 
 
 def test_schema_constant() -> None:
@@ -112,8 +125,11 @@ def test_summary_schema2() -> None:
     }
 
 
-def test_summary_legacy() -> None:
-    data = {"snapshot": {"entry_count": 7, "tree_hash": "sha256:abc"}}
+def test_summary_legacy(tmp_path: Path) -> None:
+    lock = tmp_path / "tree.lock.toml"
+    _write_legacy(lock, {"entry_count": 7, "tree_hash": "sha256:abc"})
+    data = read_lock(lock)
+    assert tree_lock_is_legacy(data) is True
     assert tree_lock_summary(data) == {
         "schema": 1,
         "entry_count": 7,
