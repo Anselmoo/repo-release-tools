@@ -44,6 +44,7 @@ best and misleading at worst — tiny chaos gremlin, large confusion.
 - optional folder structure validation (`check-folder`)
 - optional artifact hash integrity (`check-artifacts`)
 - optional tree lock and docs map checks (`check-tree`, `check-docs-map`)
+- optional arrivals board for the branch (`check-tree-board`)
 
 ## Changelog strategy: use `auto` unless you have a reason not to
 
@@ -112,6 +113,7 @@ hooks with CI `changelog-strategy: "unreleased"`.
 | `check-folder` | `"false"` | Fail if the repository folder structure violates `[tool.rrt.folders]` config |
 | `check-artifacts` | `"false"` | Fail if generated artifact hashes disagree with `.rrt/artifacts.lock.toml` |
 | `check-tree` | `"false"` | Fail if the tracked paths disagree with `.rrt/tree.lock.toml` |
+| `check-tree-board` | `"false"` | Fail if the branch adds, removes or renames an undeclared or misplaced file |
 | `check-docs-map` | `"false"` | Fail if an `rrt docs map` block differs from its target file |
 | `branch-name` | — | Override the branch name to validate |
 | `branch-ref-type` | — | Override branch ref type detection |
@@ -140,6 +142,11 @@ artifacts that were regenerated but not re-snapshotted, or vice versa.
 `check-tree` runs `rrt-hooks tree-check`, which compares the git-tracked paths
 with the committed `.rrt/tree.lock.toml`. It lists each added and removed path.
 Fix a failure with `rrt tree --snapshot`.
+
+`check-tree-board` runs `rrt-hooks tree-board --strict --markdown`. It lists what the
+branch adds, removes or renames, and writes the board with one fix per row to the
+job summary. It needs the base commit, so check out with `fetch-depth: 0`. A missing
+base fails the step and the summary names the `git fetch` that cures it.
 
 `check-docs-map` runs `rrt-hooks docs-map-check`, which compares each generated
 docs map block with the block stored in its target file. No lock file is read.

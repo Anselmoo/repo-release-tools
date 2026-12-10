@@ -7,8 +7,8 @@ invoke to inspect and mutate repo state.  Each module corresponds to one functio
 and exposes a single `register(mcp)` function that attaches its tools to the FastMCP
 instance.
 
-`register_tools(mcp)` (the public entry-point in this `__init__`) calls all six module
-registrations in dependency order.
+`register_tools(mcp)` (the public entry-point in this `__init__`) calls every module
+registration in dependency order.
 
 ## Tool modules
 
@@ -122,6 +122,13 @@ registrations in dependency order.
   Read-only — never writes the baseline or renders a template. Returns an
   `ArchCheckResponse` with one `ArchFindingEntry` per finding (`new`, `baselined`, `stale`).
 
+### `tree_tools` → `rrt_tree_board`
+
+- **`rrt_tree_board`** — Lists the files the branch adds, removes or renames, each with its
+  gate, reason and the fix command for a failing one. Read-only — never writes
+  `.rrt/gates.toml`; `rrt tree declare` stays CLI-only. Shares `run_board` with
+  `rrt tree board`. Returns a `TreeBoardResult` with one `TreeBoardRowModel` per file.
+
 ## Response conventions
 
 All tools return Pydantic models (see `mcp.models`) serialised to JSON by FastMCP.
@@ -154,6 +161,7 @@ from .lock_tools import register as register_locks
 from .publish_tools import register as register_publish
 from .release_tools import register as register_release
 from .sync_tools import register as register_sync
+from .tree_tools import register as register_tree
 from .validation_tools import register as register_validation
 from .version_tools import register as register_version
 
@@ -174,3 +182,4 @@ def register_tools(mcp: FastMCP) -> None:
     register_docs(mcp)
     register_arch(mcp)
     register_gate(mcp)
+    register_tree(mcp)

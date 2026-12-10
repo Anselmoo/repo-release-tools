@@ -161,6 +161,20 @@ Result of `rrt_gate_run`: one `GateLineModel` per gate with `exit`, `expected_ex
 and `ok`, so "failed as designed" is distinguishable from "failed". `exit` is `None`
 for a dry run, a missing executable, or a timeout.
 
+### `CheckFixModel` / `TreeBoardBaseModel` / `TreeBoardRowModel` / `TreeBoardResult`
+Result of `rrt_tree_board`: the arrivals board of the branch. `TreeBoardResult` carries the
+`status` (`ok`, `undeclared`, `forbidden-gate`, `base-unreachable` or `error`), the CLI
+`exit_code`, the `counts`, one `TreeBoardRowModel` per file and the untracked paths. Each
+row names its `gate`, `reason` and, when it fails, a `CheckFixModel` with the `command`
+that cures it and the files that command `touches`. `TreeBoardBaseModel` says how the
+base commit was resolved. The rename source of a row is `from_path`, because Pydantic
+cannot name a field `from`; the CLI's `--json` object calls it `from`.
+
+Fields of `TreeBoardResult`:
+- `error` — the board error or the unreachable-base message, with its `fetch` hint
+- `hint` — advice that is not a problem, such as the unconfigured-mode note
+- `markdown_first_line` — the stable first line of `rrt tree board --markdown`
+
 ### `RawLockData`
 Passthrough wrapper for arbitrary lock-style data when a structured tool model is not needed.
 
@@ -488,4 +502,64 @@ class GateRunResult(BaseModel):
     ok: bool
     dry_run: bool
     lines: list[GateLineModel] = Field(default_factory=list)
+    error: str | None = None
+
+
+class CheckFixModel(BaseModel):
+    """The command that cures one finding and the files it rewrites."""
+
+    command: str
+    touches: list[str] = Field(default_factory=list)
+
+
+class TreeBoardBaseModel(BaseModel):
+    """How the base commit of the board was resolved.
+
+    ``sha`` is ``None`` when no base could be resolved. ``source`` is ``flag``,
+    ``gitlab-mr``, ``github-pr`` or ``merge-base``.
+    """
+
+    sha: str | None = None
+    source: str | None = None
+    default_ref: str | None = None
+    default_moved: bool = False
+
+
+class TreeBoardRowModel(BaseModel):
+    """One file the branch adds, removes, renames or regenerates.
+
+    ``from_path`` is the rename source; the CLI's ``--json`` object calls it ``from``.
+    """
+
+    group: str
+    path: str
+    change: str
+    from_path: str | None = None
+    gate: str
+    purpose: str | None = None
+    allowed: bool
+    reason: str
+    fix: CheckFixModel | None = None
+    alt_fix: CheckFixModel | None = None
+    hint: str | None = None
+
+
+class TreeBoardResult(BaseModel):
+    """Result of ``rrt_tree_board``.
+
+    ``exit_code`` is what ``rrt tree board`` would return with the same ``strict``
+    setting. ``error`` is set for an ``error`` or ``base-unreachable`` board.
+    """
+
+    status: str
+    ok: bool
+    strict: bool
+    exit_code: int
+    head: str | None = None
+    base: TreeBoardBaseModel
+    counts: dict[str, int] = Field(default_factory=dict)
+    rows: list[TreeBoardRowModel] = Field(default_factory=list)
+    untracked: list[str] = Field(default_factory=list)
+    markdown_first_line: str | None = None
+    hint: str | None = None
     error: str | None = None

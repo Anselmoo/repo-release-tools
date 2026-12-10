@@ -76,7 +76,7 @@ text merge. See [Hooks](/repo-release-tools/commands/hooks/) for the setup and
 `argparse.Namespace` for several hook subcommands, independently of the real
 CLI's `register()` defaults — the exact bug class behind issue #140 (a flag
 rename in one place silently left the other's default stale). Phase 5 of the
-modernization removed this for three subcommands (a fourth, `arch-check`, was born shared) by extracting a shared
+modernization removed this for three subcommands (`arch-check` and `tree-board` were born shared) by extracting a shared
 `_add_*_arguments(parser)` helper next to each command's own `register()`:
 
 | Hook subcommand | Shared parser spec | Helper | Defined in |
@@ -85,8 +85,9 @@ modernization removed this for three subcommands (a fourth, `arch-check`, was bo
 | `publish-snapshot` | Yes | `_add_publish_snapshot_arguments` | `commands/git_sync.py` |
 | `folder-check` | Yes | `_add_folder_check_arguments` | `commands/folder.py` |
 | `arch-check` | Yes | `_add_arch_hook_arguments` | `commands/arch_cmd.py` |
+| `tree-board` | Yes | `_add_tree_board_arguments` | `commands/tree_board.py` |
 
-For these four, `hooks.py` builds its subparser by calling the same
+For these five, `hooks.py` builds its subparser by calling the same
 `_add_*_arguments()` helper the CLI's `register()` calls, then dispatches the
 real parsed `Namespace` straight to the `cmd_*` function — there is exactly
 one place flags and defaults are declared, so a flag rename can't silently
@@ -155,6 +156,14 @@ always behaves as a dry-run preview regardless of `dry_run`. This mirrors the
 CLI's two-signal requirement (`--yes-i-know-this-overwrites-remote-history`
 *and* not passing `--dry-run`) for the same destructive, history-rewriting
 operation (fixes D4/D6).
+
+`rrt_tree_board` (MCP) calls the same `run_board` as `rrt tree board`, the
+`rrt-tree-board` hook and the `check-tree-board` action input, and it never
+writes. Its `TreeBoardResult` is the CLI's `--json` object without `check` and
+`problems`, plus `markdown_first_line`. Two differences are deliberate.
+Pydantic cannot name a field `from`, so the rename source is `from_path` on MCP.
+And `error` carries the failure text, the board error or the unreachable-base
+message, where the CLI keeps it in `problems`.
 
 **Legitimate, intentional differences** (API contract, not divergence):
 

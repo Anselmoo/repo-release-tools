@@ -79,7 +79,8 @@ After restarting Claude Desktop the full rrt tool palette is available in chat.
 **Git workflow** — `rrt_branch_new`, `rrt_validate_branch`, `rrt_validate_commit`,
 `rrt_git_dirty_tree`, `rrt_git_commits_since`, `rrt_git_land`
 
-**Checks** — `rrt_gate_run` (expected-exit gate list; dry-run by default)
+**Checks** — `rrt_gate_run` (expected-exit gate list; dry-run by default),
+`rrt_tree_board` (read-only arrivals board of the branch)
 
 **Changelog** — `rrt_changelog`
 
