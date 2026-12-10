@@ -266,6 +266,7 @@ from repo_release_tools.changelog import (
 from repo_release_tools.commands._check_fix import (
     CheckFix,
     add_json_flag,
+    emit_check_error,
     emit_check_failure,
     emit_check_ok,
     json_stdout_guard,
@@ -762,6 +763,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def _cmd_doctor(args: argparse.Namespace, json_out: IO[str]) -> int:
     """Run :func:`cmd_doctor`; ``json_out`` receives the ``--check --json`` object."""
     opts = Options.from_args(args)
+    as_json = opts.json and opts.check
     root = find_repo_root(Path.cwd())
     verbose = opts.verbose
 
@@ -769,7 +771,9 @@ def _cmd_doctor(args: argparse.Namespace, json_out: IO[str]) -> int:
         config = load_or_autodetect_config(root)
     except FileNotFoundError as exc:
         err = describe_config_load_error(exc, root, no_config_file_checked=iter_config_files(root))
-        VerbosePrinter(verbose=verbose).line(err.text, ok=False, stream=sys.stderr)
+        p = VerbosePrinter(verbose=verbose)
+        p.line(err.text, ok=False, stream=sys.stderr)
+        emit_check_error(p, check="health", message=err.text, as_json=as_json, json_out=json_out)
         return 1
     except (ValueError, RuntimeError) as exc:
         err = describe_config_load_error(exc, root)
@@ -779,6 +783,7 @@ def _cmd_doctor(args: argparse.Namespace, json_out: IO[str]) -> int:
             p.action(err.text, stream=sys.stderr)
         else:
             p.line(err.text, ok=False, stream=sys.stderr)
+        emit_check_error(p, check="health", message=err.text, as_json=as_json, json_out=json_out)
         return 1
 
     p = VerbosePrinter(verbose=verbose)
@@ -815,6 +820,7 @@ def _cmd_doctor(args: argparse.Namespace, json_out: IO[str]) -> int:
         lock_data = build_health_lock(check_results)
         write_lock(health_lock_path(root), lock_data)
         p.ok("Health snapshot written to .rrt/health.lock.toml")
+        emit_check_ok(p, check="health", as_json=as_json, json_out=json_out)
         return 0
 
     if opts.check:
@@ -823,7 +829,7 @@ def _cmd_doctor(args: argparse.Namespace, json_out: IO[str]) -> int:
             root,
             check_results,
             strict=opts.strict,
-            as_json=opts.json,
+            as_json=as_json,
             json_out=json_out,
         )
 

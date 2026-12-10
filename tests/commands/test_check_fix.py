@@ -14,6 +14,7 @@ from repo_release_tools import cli
 from repo_release_tools.commands._check_fix import (
     CheckFix,
     add_json_flag,
+    emit_check_error,
     emit_check_failure,
     emit_check_ok,
     json_stdout_guard,
@@ -157,3 +158,29 @@ def test_main_entrypoint_keeps_stdout_to_one_json_object(
     payload = json.loads(captured.out)
     assert payload["fix"]["command"] == "rrt drift generate"
     assert "drift lockfile is stale" in captured.err
+
+
+def test_error_json_shape_and_text_noop(capsys: pytest.CaptureFixture[str]) -> None:
+    printer = DryRunPrinter(dry_run=False)
+
+    emit_check_error(printer, check="tree", message="boom", as_json=False)
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("", "")
+
+    emit_check_error(printer, check="tree", message="bo\u00f6m", as_json=True)
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == {
+        "check": "tree",
+        "ok": False,
+        "problems": ["bo\u00f6m"],
+        "fix": None,
+    }
+
+
+def test_error_honours_explicit_json_out() -> None:
+    buffer = io.StringIO()
+    emit_check_error(
+        DryRunPrinter(dry_run=False), check="x", message="m", as_json=True, json_out=buffer
+    )
+    assert json.loads(buffer.getvalue())["problems"] == ["m"]

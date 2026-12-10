@@ -8,6 +8,7 @@ import os
 import subprocess
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 from repo_fixtures import init_git_repo
@@ -504,3 +505,94 @@ def test_hook_tree_check_namespace_without_json_prints_fix_line(
     assert hooks_main(["tree-check"]) == 1
 
     assert _TREE_FIX in capsys.readouterr().err
+
+
+def _json_error(capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
+    """Parse all of stdout as one error object and check its fixed fields."""
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "tree"
+    assert payload["ok"] is False
+    assert payload["fix"] is None
+    return payload
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"inject": "README.md"}, "--inject and --anchor must be used together."),
+        ({"root": "nonexistent-dir"}, "Root path does not exist"),
+        ({"root": "a-file.txt"}, "Root path is not a directory"),
+    ],
+)
+def test_check_json_early_errors_emit_one_object(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    overrides: dict[str, object],
+    expected: str,
+) -> None:
+    (tmp_path / "a-file.txt").write_text("x", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(check=True, json=True, **overrides)) == 1
+
+    problems = _json_error(capsys)["problems"]
+    assert isinstance(problems, list)
+    assert expected in problems[0]
+
+
+def test_check_json_strict_empty_dirs_emits_one_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    (tmp_path / "src" / "icons").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+
+    rc = tree.cmd_tree(_args(check=True, json=True, strict_empty_dirs=True))
+
+    assert rc == 1
+    problems = _json_error(capsys)["problems"]
+    assert isinstance(problems, list)
+    assert "src/icons" in problems[0]
+
+
+def test_check_json_fix_empty_dirs_emits_one_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    (tmp_path / "src" / "icons").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("builtins.input", lambda *_: "n")
+
+    rc = tree.cmd_tree(_args(check=True, json=True, fix_empty_dirs=True, dry_run=True, yes=True))
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "tree"
+    assert payload["ok"] is (rc == 0)
+
+
+def test_check_json_fix_empty_dirs_failure_reports_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("repo_release_tools.commands._tree_fix.fix_empty_dirs", lambda *a, **k: 3)
+
+    assert tree.cmd_tree(_args(check=True, json=True, fix_empty_dirs=True)) == 3
+
+    problems = _json_error(capsys)["problems"]
+    assert isinstance(problems, list)
+    assert "fix-empty-dirs" in problems[0]
+
+
+def test_snapshot_with_check_and_json_emits_ok_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(snapshot=True, check=True, json=True)) == 0
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"check": "tree", "ok": True, "problems": [], "fix": None}
+    assert "Tree snapshot written" in captured.err

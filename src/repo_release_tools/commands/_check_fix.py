@@ -12,7 +12,10 @@ command's own problem output. JSON mode prints exactly one object on stdout::
      "fix": {"command": "rrt tree --snapshot", "touches": [".rrt/tree.lock.toml"]}}
 
 A passing check in JSON mode prints the same object with ``"ok": true``, an
-empty ``problems`` list and ``"fix": null``. Exit codes are never changed here.
+empty ``problems`` list and ``"fix": null``. An early error exit (bad flags,
+missing root, unreadable configuration) prints ``"ok": false`` with the error
+as the only problem and ``"fix": null``, so every exit path leaves exactly one
+parseable object on stdout. Exit codes are never changed here.
 
 Commands read the flag with ``getattr(args, "json", False)`` so namespaces
 built by hand (for example by ``rrt-hooks``) without the attribute keep working.
@@ -147,6 +150,34 @@ def emit_check_failure(
         )
         return
     printer.action(_fix_line(fix), stream=stream if stream is not None else sys.stderr)
+
+
+def emit_check_error(
+    printer: Printer,
+    *,
+    check: str,
+    message: str,
+    as_json: bool,
+    json_out: IO[str] | None = None,
+) -> None:
+    """Report an early error exit as JSON so stdout always parses.
+
+    Covers failures that stop a check before it can compare anything: a bad
+    flag combination, a missing root, an unreadable configuration. The object
+    has ``"ok": false``, the message as the only problem and no fix. Text mode
+    prints nothing extra because the command has already printed its error.
+
+    Args:
+        printer: Unused in text mode; accepted for symmetry with
+            :func:`emit_check_failure`.
+        check: Short check name, for example ``"tree"``.
+        message: The error text the command printed on stderr.
+        as_json: Print the JSON object; when false this is a no-op.
+        json_out: JSON-mode destination; ``sys.stdout`` when ``None``.
+    """
+    del printer
+    if as_json:
+        _dump({"check": check, "ok": False, "problems": [message], "fix": None}, json_out)
 
 
 def emit_check_ok(

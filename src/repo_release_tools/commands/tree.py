@@ -142,6 +142,7 @@ from typing import IO, Any, TypeAlias
 from repo_release_tools.commands._check_fix import (
     CheckFix,
     add_json_flag,
+    emit_check_error,
     emit_check_failure,
     emit_check_ok,
     json_stdout_guard,
@@ -1033,6 +1034,13 @@ def _report_tree_check_result(
     return 1 if strict else 0
 
 
+def _tree_error(printer: DryRunPrinter, message: str, *, as_json: bool, json_out: IO[str]) -> int:
+    """Print ``message`` as an error, mirror it as JSON when asked, and return exit code 1."""
+    printer.line(message, ok=False, stream=sys.stderr)
+    emit_check_error(printer, check="tree", message=message, as_json=as_json, json_out=json_out)
+    return 1
+
+
 def _tree_check_fix(
     opts: Options, *, root_input: str, root: Path, repo_root: Path | None
 ) -> CheckFix:
@@ -1199,23 +1207,22 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
     anchor_id: str | None = opts.anchor
 
     if bool(inject_file) != bool(anchor_id):
-        p.line(
-            "--inject and --anchor must be used together.",
-            ok=False,
-            stream=sys.stderr,
+        return _tree_error(
+            p, "--inject and --anchor must be used together.", as_json=as_json, json_out=json_out
         )
-        return 1
 
     # The positional `path` argument, when given, takes precedence over `--root`.
     positional_path: str | None = opts.path
     root_input = positional_path if positional_path else opts.root
     root = Path(root_input).resolve()
     if not root.exists():
-        p.line(f"Root path does not exist: {root}", ok=False, stream=sys.stderr)
-        return 1
+        return _tree_error(
+            p, f"Root path does not exist: {root}", as_json=as_json, json_out=json_out
+        )
     if not root.is_dir():
-        p.line(f"Root path is not a directory: {root}", ok=False, stream=sys.stderr)
-        return 1
+        return _tree_error(
+            p, f"Root path is not a directory: {root}", as_json=as_json, json_out=json_out
+        )
 
     p.verbose_line(f"tree: {root}", level=1)
     repo_root = _resolve_git_root(root)
@@ -1241,7 +1248,7 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
     if do_fix_empty_dirs:
         from repo_release_tools.commands._tree_fix import fix_empty_dirs
 
-        return fix_empty_dirs(
+        rc = fix_empty_dirs(
             root,
             phantom_empty_dirs,
             printer=p,
@@ -1249,6 +1256,17 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
             assume_yes=opts.yes,
             auto_resolve=opts.auto_resolve,
         )
+        if rc == 0:
+            emit_check_ok(p, check="tree", as_json=as_json, json_out=json_out)
+        else:
+            emit_check_error(
+                p,
+                check="tree",
+                message=f"--fix-empty-dirs exited with status {rc}.",
+                as_json=as_json,
+                json_out=json_out,
+            )
+        return rc
 
     fmt = opts.format
     absolute_paths: bool = opts.absolute
@@ -1276,6 +1294,14 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
             "Run `rrt tree --fix-empty-dirs` to add .gitkeep placeholders "
             "or remove the directories.",
             ok=False,
+        )
+        emit_check_error(
+            p,
+            check="tree",
+            message="Phantom empty directories (untrackable by git): "
+            + ", ".join(f"{path}/" for path in phantom_empty_dirs),
+            as_json=as_json,
+            json_out=json_out,
         )
         return 1
 
@@ -1310,6 +1336,7 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
             p.ok(f"Tree snapshot written to .rrt/tree.lock.toml ({count} entries)")
         else:
             p.ok(f"Tree snapshot already up to date ({count} entries)")
+        emit_check_ok(p, check="tree", as_json=as_json, json_out=json_out)
         return 0
 
     if do_check:

@@ -856,3 +856,60 @@ def test_check_hash_mismatch_with_command_but_unchanged_inputs_suggests_snapshot
 
     fix = json.loads(capsys.readouterr().out)["fix"]
     assert fix["command"] == "rrt artifacts --snapshot"
+
+
+def test_check_json_dry_run_flag_error_emits_one_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    assert _run(_make_config(), check=True, dry_run=True, json=True) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "artifacts"
+    assert payload["ok"] is False
+    assert payload["fix"] is None
+    assert "--dry-run requires --regenerate" in payload["problems"][0]
+
+
+@pytest.mark.parametrize(
+    "exc", [FileNotFoundError("none"), ValueError("bad config"), RuntimeError("broken")]
+)
+def test_check_json_config_error_emits_one_object(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exc: Exception,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    args = _make_args(check=True)
+    args.json = True
+
+    with patch(
+        "repo_release_tools.commands.artifacts_cmd.load_or_autodetect_config", side_effect=exc
+    ):
+        assert cmd_artifacts(args) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["fix"] is None
+    assert payload["problems"][0]
+
+
+def test_snapshot_with_check_and_json_emits_ok_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_svg(tmp_path / "badges" / "github.svg")
+    config = _make_config(targets=[{"path": "badges/*.svg"}])
+
+    assert _run(config, snapshot=True, check=True, json=True) == 0
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "check": "artifacts",
+        "ok": True,
+        "problems": [],
+        "fix": None,
+    }
+    assert "Artifact snapshot written" in captured.err

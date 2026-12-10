@@ -81,6 +81,7 @@ from typing import IO, Any
 from repo_release_tools.commands._check_fix import (
     CheckFix,
     add_json_flag,
+    emit_check_error,
     emit_check_failure,
     emit_check_ok,
     json_stdout_guard,
@@ -182,7 +183,12 @@ def _artifacts_check_fix(
     ``--regenerate`` only helps when an input file changed and some target has
     a ``command`` to rebuild its outputs; otherwise it would do nothing, so
     ``--snapshot`` is suggested. A regenerate also rewrites every
-    command-backed target, so those globs are listed as touched.
+    command-backed target, so those target patterns are listed as touched.
+
+    Returns:
+        The repair. For ``--regenerate`` its ``touches`` holds the lock path
+        followed by glob patterns (for example ``badges/*.svg``), not resolved
+        file names; for ``--snapshot`` it holds only the lock path.
     """
     lock = repo_relative(lock_path, root)
     commanded = [str(t["path"]) for t in targets if t.get("command")]
@@ -316,11 +322,11 @@ def _cmd_artifacts(args: argparse.Namespace, json_out: IO[str]) -> int:
     p = VerbosePrinter(verbose=verbose)
 
     if dry_run and not do_regenerate:
-        p.line(
-            "--dry-run requires --regenerate; it has no effect with --check, --snapshot, or --list",
-            ok=False,
-            stream=sys.stderr,
+        message = (
+            "--dry-run requires --regenerate; it has no effect with --check, --snapshot, or --list"
         )
+        p.line(message, ok=False, stream=sys.stderr)
+        emit_check_error(p, check="artifacts", message=message, as_json=as_json, json_out=json_out)
         return 1
 
     root = find_repo_root(Path.cwd())
@@ -330,6 +336,7 @@ def _cmd_artifacts(args: argparse.Namespace, json_out: IO[str]) -> int:
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         err = describe_config_load_error(exc, root)
         p.line(err.text, ok=False, stream=sys.stderr)
+        emit_check_error(p, check="artifacts", message=err.text, as_json=as_json, json_out=json_out)
         return 1
 
     targets = _target_dicts(config)
@@ -348,6 +355,7 @@ def _cmd_artifacts(args: argparse.Namespace, json_out: IO[str]) -> int:
             f"Artifact snapshot written: {file_count} file(s) → {lock_path.relative_to(root)}",
             ok=True,
         )
+        emit_check_ok(p, check="artifacts", as_json=as_json, json_out=json_out)
         return 0
 
     if do_check:

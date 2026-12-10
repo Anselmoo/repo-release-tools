@@ -1509,3 +1509,53 @@ def test_doctor_check_json_pass_reports_ok(
         "problems": [],
         "fix": None,
     }
+
+
+@pytest.mark.parametrize(
+    ("exc", "needle"),
+    [
+        (FileNotFoundError("no config"), "rrt"),
+        (ValueError("bad config"), "bad config"),
+        (RuntimeError("broken runtime"), "broken runtime"),
+        (ValueError("Missing [tool.rrt] table"), "tool.rrt"),
+    ],
+)
+def test_doctor_check_json_config_errors_emit_one_object(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exc: Exception,
+    needle: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def _boom(_: Path) -> RrtConfig:
+        raise exc
+
+    monkeypatch.setattr(doctor, "load_or_autodetect_config", _boom)
+
+    assert doctor.cmd_doctor(_json_args()) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "health"
+    assert payload["ok"] is False
+    assert payload["fix"] is None
+    assert needle in payload["problems"][0]
+
+
+def test_doctor_snapshot_with_check_and_json_emits_ok_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(doctor, "load_or_autodetect_config", lambda _: _make_config(tmp_path))
+
+    assert doctor.cmd_doctor(_json_args(snapshot=True)) == 0
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "check": "health",
+        "ok": True,
+        "problems": [],
+        "fix": None,
+    }
+    assert "Health snapshot written" in captured.err
