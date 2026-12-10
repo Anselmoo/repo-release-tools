@@ -684,6 +684,34 @@ def artifacts_lock_is_current(
 # ---------------------------------------------------------------------------
 
 
+_TOML_NAMED_ESCAPES: dict[str, str] = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+}
+
+
+def _toml_string(value: str) -> str:
+    """Render *value* as a valid TOML basic string.
+
+    Backslash, double quote, newline, carriage return and tab use their named
+    escapes. Every other control character (below ``0x20`` or ``0x7f``) is
+    written as a four-digit hex Unicode escape so the result always round-trips through a TOML parser.
+    """
+    parts: list[str] = []
+    for char in value:
+        named = _TOML_NAMED_ESCAPES.get(char)
+        if named is not None:
+            parts.append(named)
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            parts.append(f"\\u{ord(char):04X}")
+        else:
+            parts.append(char)
+    return f'"{"".join(parts)}"'
+
+
 def _toml_value(v: Any) -> str:
     match v:
         case bool():
@@ -693,8 +721,7 @@ def _toml_value(v: Any) -> str:
         case float():
             return repr(v)
         case str():
-            escaped = v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-            return f'"{escaped}"'
+            return _toml_string(v)
         case list():
             items = ", ".join(_toml_value(i) for i in v)
             return f"[{items}]"

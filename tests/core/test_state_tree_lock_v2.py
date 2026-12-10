@@ -212,3 +212,9 @@ def test_is_current_legacy_lock_uses_hash(tmp_path: Path) -> None:
     assert not ok
     assert msgs[0].startswith("Tree structure changed since snapshot:")
     assert "entry count:" in msgs[0]
+
+
+def test_render_tree_lock_escapes_control_characters_and_round_trips() -> None:
+    paths = ["cr\rname", "tab\tname", "ctl\x01name", "del\x7fname", "nl\nname"]
+    parsed = tomllib.loads(render_tree_lock(paths))
+    assert parsed["snapshot"]["paths"] == sorted(paths)

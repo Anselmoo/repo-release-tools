@@ -1112,21 +1112,16 @@ def test_canonical_entry_repr_none_children_omitted() -> None:
     assert "children" not in parsed[0]
 
 
-def test_canonical_entry_repr_stable_across_formats(tmp_path: Path) -> None:
-    """tree_hash in snapshot is stable regardless of --format flag used."""
-    import tomllib as _tomllib
-
+def test_snapshot_lock_is_stable_across_formats(tmp_path: Path) -> None:
+    """The snapshot lock content does not depend on the --format flag used."""
     (tmp_path / "a.txt").write_text("x", encoding="utf-8")
 
-    hashes: list[str] = []
+    contents: list[str] = []
     for fmt in ("classic", "ascii"):
         tree.cmd_tree(_args(root=str(tmp_path), snapshot=True, format=fmt))
-        lock_data = _tomllib.loads(
-            (tmp_path / ".rrt" / "tree.lock.toml").read_text(encoding="utf-8")
-        )
-        hashes.append(lock_data["snapshot"]["tree_hash"])
+        contents.append((tmp_path / ".rrt" / "tree.lock.toml").read_text(encoding="utf-8"))
 
-    assert hashes[0] == hashes[1]
+    assert contents[0] == contents[1]
 
 
 # ---------------------------------------------------------------------------
@@ -1217,11 +1212,12 @@ def test_cmd_tree_fix_empty_dirs_yes_creates_gitkeep(
     assert (target / ".gitkeep").exists()
 
 
-def test_cmd_tree_snapshot_persists_phantom_empty_dirs_count(
+def test_cmd_tree_snapshot_omits_phantom_empty_dirs_but_warning_still_prints(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The tree snapshot writes phantom_empty_dirs into [snapshot] for CI diagnosis."""
+    """The lock no longer records phantom dirs; the plain render still warns about them."""
     import tomllib as _tomllib
 
     (tmp_path / "src" / "icons").mkdir(parents=True)
@@ -1232,13 +1228,17 @@ def test_cmd_tree_snapshot_persists_phantom_empty_dirs_count(
         tree, "_batch_ignored_by_git", lambda paths_from_repo_root, repo_root: set()
     )
 
-    rc = tree.cmd_tree(_args(snapshot=True))
-
-    assert rc == 0
+    assert tree.cmd_tree(_args(snapshot=True)) == 0
     lock_data = _tomllib.loads(
         (tmp_path / ".rrt" / "tree.lock.toml").read_text(encoding="utf-8"),
     )
-    assert lock_data["snapshot"]["phantom_empty_dirs"] == ["src/icons"]
+    assert "phantom_empty_dirs" not in lock_data["snapshot"]
+    assert "ignored_count" not in lock_data["snapshot"]
+    assert "generated_at" not in lock_data["meta"]
+
+    capsys.readouterr()
+    assert tree.cmd_tree(_args()) == 0
+    assert "Empty directory detected: src/icons/" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

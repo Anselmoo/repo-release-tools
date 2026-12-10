@@ -231,6 +231,35 @@ def capture_checked(cmd: list[str], cwd: Path) -> str:
     return result.stdout.strip()
 
 
+def tracked_paths(repo_root: Path) -> set[str] | None:
+    """Return every path in the git index, relative to *repo_root* with ``/`` separators.
+
+    Reads ``git ls-files -z --cached``, so staged new files count as tracked
+    while untracked and ignored files do not. Submodules appear as a single
+    path (the gitlink).
+
+    Args:
+        repo_root: Repository root to run git in.
+
+    Returns:
+        The set of indexed paths, or ``None`` when git is unavailable or the
+        command fails (for example outside a work tree).
+    """
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z", "--cached"],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    raw = result.stdout.decode("utf-8", errors="replace")
+    return {item for item in raw.split("\0") if item}
+
+
 def list_tags(cwd: Path) -> list[str]:
     """Return every tag name in the repository, in git's default (name) order.
 

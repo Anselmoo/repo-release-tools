@@ -97,6 +97,14 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
 - The root itself is not printed as a tree node; output begins with its
     children.
 - Rich formatting is optional and never required for baseline output.
+- `--snapshot` records only git-tracked paths (the index, so staged new
+    files count), and untracked or ignored files never appear in the lock.
+- The lock holds a sorted path list with no timestamps and is rewritten
+    only when that list changes.
+- A merge conflict in `.rrt/tree.lock.toml` is resolved by re-running
+    `rrt tree --snapshot`.
+- A lock in the legacy hash format still passes `--check`; `--snapshot`
+    migrates it to the path-list format.
 
 ## Related docs
 
@@ -118,19 +126,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeAlias
 
-from repo_release_tools import __version__
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.state import (
     hash_content,
     hash_file,
     now_utc,
+    read_lock,
     rrt_dir,
     tree_lock_is_current,
+    tree_lock_is_legacy,
     tree_lock_path,
     tree_manifest_gz_path,
     tree_manifest_path,
-    write_lock,
+    write_tree_lock,
 )
 from repo_release_tools.tools.inject import (
     ANCHOR_END_TOKEN,
@@ -138,6 +147,11 @@ from repo_release_tools.tools.inject import (
     replace_anchored_block,
 )
 from repo_release_tools.ui import GLYPHS, IS_LEGACY_TERMINAL, DryRunPrinter
+from repo_release_tools.workflow import git
+
+_LEGACY_LOCK_HINT = (
+    "Lock uses the legacy format; run 'rrt tree --snapshot' to migrate to the mergeable format."
+)
 
 _TREE_FALLBACK_IGNORE_DIR_NAMES: frozenset[str] = frozenset(
     {
@@ -454,20 +468,71 @@ def render_tree_content(
             return GLYPHS.tree.render(entries), None
 
 
-def _legacy_tree_lock(tree_meta: dict[str, Any]) -> dict[str, Any]:
-    """Build the legacy (schema 1) tree lock dict from *tree_meta*.
+def _flatten_lock_paths(entries: list[TreeEntry], prefix: str = "") -> list[str]:
+    """Flatten *entries* to root-relative POSIX paths; directories end with ``/``."""
+    flat: list[str] = []
+    for name, is_dir, children in entries:
+        rel = f"{prefix}{name}"
+        if is_dir:
+            flat.append(f"{rel}/")
+            flat.extend(_flatten_lock_paths(children or [], f"{rel}/"))
+        else:
+            flat.append(rel)
+    return flat
 
-    Transitional shim for the snapshot path until it writes the schema-2 lock.
+
+def _tracked_directories(tracked: set[str]) -> set[str]:
+    """Return every ancestor directory of the *tracked* paths (no trailing slash)."""
+    directories: set[str] = set()
+    for item in tracked:
+        parent = item.rpartition("/")[0]
+        while parent and parent not in directories:
+            directories.add(parent)
+            parent = parent.rpartition("/")[0]
+    return directories
+
+
+def _lock_paths(
+    entries: list[TreeEntry],
+    *,
+    root: Path,
+    repo_root: Path | None,
+    tracked: set[str] | None,
+) -> list[str]:
+    """Flatten the walk to the root-relative path list stored in the tree lock.
+
+    Paths are POSIX-style and directories end with ``/``. With *tracked* given,
+    a file is kept only when its repository-relative path is tracked, and a
+    directory only when it is itself tracked (a gitlink) or contains a tracked
+    path, so untracked and ignored files never reach the lock. Without
+    *tracked* (no git, or git failed) every walked entry is kept.
+
+    Args:
+        entries: The walked tree model.
+        root: The traversal root the paths are relative to.
+        repo_root: Git work-tree root, or ``None`` outside git.
+        tracked: Repository-relative tracked paths from the git index, or ``None``.
+
+    Returns:
+        The kept paths in walk order.
     """
-    ts = now_utc()
-    snapshot: dict[str, Any] = {
-        "entry_count": tree_meta["entry_count"],
-        "tree_hash": tree_meta["tree_hash"],
-        "updated_at": ts,
-        "ignored_count": tree_meta["ignored_count"],
-        "phantom_empty_dirs": tree_meta["phantom_empty_dirs"],
-    }
-    return {"meta": {"generated_at": ts, "rrt_version": __version__}, "snapshot": snapshot}
+    flat = _flatten_lock_paths(entries)
+    if tracked is None or repo_root is None:
+        return flat
+    try:
+        base = root.relative_to(repo_root).as_posix()
+    except ValueError:
+        return flat
+    base_prefix = "" if base in ("", ".") else f"{base}/"
+    tracked_dirs = _tracked_directories(tracked)
+
+    def keep(path: str) -> bool:
+        if path.endswith("/"):
+            repo_rel = f"{base_prefix}{path[:-1]}"
+            return repo_rel in tracked or repo_rel in tracked_dirs
+        return f"{base_prefix}{path}" in tracked
+
+    return [path for path in flat if keep(path)]
 
 
 def _entry_count(entries: list[TreeEntry]) -> int:
@@ -1100,12 +1165,12 @@ def cmd_tree(args: argparse.Namespace) -> int:
         p.warn(render_warning)
 
     entry_count = _entry_count(entries)
-    ignored_count = sum(ignore_cache.values())
+    tracked = git.tracked_paths(repo_root) if repo_root is not None else None
+    lock_paths = _lock_paths(entries, root=root, repo_root=repo_root, tracked=tracked)
     tree_meta = {
         "entry_count": entry_count,
         "tree_hash": hash_content(_canonical_entry_repr(entries)),
-        "ignored_count": ignored_count,
-        "phantom_empty_dirs": [str(d) for d in phantom_empty_dirs],
+        "paths": lock_paths,
     }
 
     strict_empty: bool = opts.strict_empty_dirs
@@ -1140,18 +1205,26 @@ def cmd_tree(args: argparse.Namespace) -> int:
             return 0
 
     if do_snapshot:
-        lock_data = _legacy_tree_lock(tree_meta)
-        write_lock(tree_lock_path(root), lock_data)
-        p.ok(f"Tree snapshot written to .rrt/tree.lock.toml ({entry_count} entries)")
+        wrote = write_tree_lock(tree_lock_path(root), lock_paths)
+        count = len(lock_paths)
+        if wrote:
+            p.ok(f"Tree snapshot written to .rrt/tree.lock.toml ({count} entries)")
+        else:
+            p.ok(f"Tree snapshot already up to date ({count} entries)")
         return 0
 
     if do_check:
-        current, drifted = tree_lock_is_current(tree_lock_path(root), tree_meta)
+        lock_file = tree_lock_path(root)
+        legacy = tree_lock_is_legacy(read_lock(lock_file))
+        current, drifted = tree_lock_is_current(lock_file, tree_meta)
         if current:
             p.ok("No tree structure drift detected.")
+            if legacy:
+                p.line(_LEGACY_LOCK_HINT)
             return 0
 
-        _append_manifest_diff_summary(drifted, root, entries, warnings)
+        if legacy:
+            _append_manifest_diff_summary(drifted, root, entries, warnings)
 
         return _report_tree_check_result(p, drifted=drifted, strict=strict)
 

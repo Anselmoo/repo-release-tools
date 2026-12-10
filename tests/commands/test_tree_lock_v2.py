@@ -1,0 +1,302 @@
+"""Tests for the tracked-path, write-on-change tree snapshot and check."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import tomllib
+from pathlib import Path
+
+import pytest
+from repo_fixtures import init_git_repo
+
+from repo_release_tools.commands import tree
+from repo_release_tools.state import hash_content, tree_lock_path
+from repo_release_tools.workflow import git
+
+LOCK_REL = Path(".rrt") / "tree.lock.toml"
+
+
+def _args(**overrides: object) -> argparse.Namespace:
+    values: dict[str, object] = {
+        "format": "classic",
+        "max_depth": None,
+        "dirs_only": False,
+        "show_hidden": False,
+        "root": ".",
+        "inject": None,
+        "anchor": None,
+        "dry_run": False,
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+def _write(root: Path, rel: str, text: str = "x\n") -> None:
+    target = root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+
+def _repo(tmp_path: Path, files: list[str]) -> Path:
+    init_git_repo(tmp_path)
+    for rel in files:
+        _write(tmp_path, rel)
+    _git(tmp_path, "add", "-A")
+    return tmp_path
+
+
+def _lock_paths(root: Path) -> list[str]:
+    data = tomllib.loads((root / LOCK_REL).read_text(encoding="utf-8"))
+    paths: list[str] = data["snapshot"]["paths"]
+    return paths
+
+
+def test_tracked_paths_lists_index_entries(tmp_path: Path) -> None:
+    _repo(tmp_path, ["a.py", "src/b.py"])
+    _write(tmp_path, "untracked.txt")
+    assert git.tracked_paths(tmp_path) == {"a.py", "src/b.py"}
+
+
+def test_tracked_paths_none_outside_git(tmp_path: Path) -> None:
+    assert git.tracked_paths(tmp_path) is None
+
+
+def test_snapshot_ignores_untracked_and_ignored_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py", ".gitignore"])
+    (tmp_path / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    _git(tmp_path, "add", "-A")
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(snapshot=True)) == 0
+    assert "Tree snapshot written to .rrt/tree.lock.toml (1 entries)" in capsys.readouterr().out
+    before = (tmp_path / LOCK_REL).read_bytes()
+
+    _write(tmp_path, "untracked.txt")
+    _write(tmp_path, ".venv/x")
+    assert tree.cmd_tree(_args(snapshot=True)) == 0
+
+    assert "Tree snapshot already up to date (1 entries)" in capsys.readouterr().out
+    assert (tmp_path / LOCK_REL).read_bytes() == before
+
+
+def test_snapshot_lock_has_schema_and_no_volatile_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    assert tree.cmd_tree(_args(snapshot=True)) == 0
+
+    data = tomllib.loads((tmp_path / LOCK_REL).read_text(encoding="utf-8"))
+    assert data == {"meta": {"schema": 2}, "snapshot": {"paths": ["a.py"]}}
+
+
+def test_snapshot_includes_staged_new_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    tree.cmd_tree(_args(snapshot=True))
+
+    _write(tmp_path, "new.py")
+    _git(tmp_path, "add", "new.py")
+    tree.cmd_tree(_args(snapshot=True))
+
+    assert _lock_paths(tmp_path) == ["a.py", "new.py"]
+
+
+def test_snapshot_from_subdirectory_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _repo(tmp_path, ["top.py", "src/app.py", "src/pkg/mod.py"])
+    _write(tmp_path, "src/loose.py")
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(snapshot=True, root="src")) == 0
+
+    lock = tmp_path / "src" / LOCK_REL
+    data = tomllib.loads(lock.read_text(encoding="utf-8"))
+    assert data["snapshot"]["paths"] == ["app.py", "pkg/", "pkg/mod.py"]
+
+
+def test_max_depth_keeps_directories_with_deep_tracked_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, ["a/b/c.py"])
+    _write(tmp_path, "empty/.keep-not-tracked-dir/x")
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(snapshot=True, max_depth=1)) == 0
+
+    assert _lock_paths(tmp_path) == ["a/"]
+
+
+def test_dirs_only_snapshot_lists_tracked_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, ["a/b/c.py", "top.py"])
+    (tmp_path / "ghost").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(snapshot=True, dirs_only=True)) == 0
+
+    assert _lock_paths(tmp_path) == ["a/", "a/b/"]
+
+
+def test_check_reports_added_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    tree.cmd_tree(_args(snapshot=True))
+    capsys.readouterr()
+
+    _write(tmp_path, "added.py")
+    _git(tmp_path, "add", "added.py")
+
+    assert tree.cmd_tree(_args(check=True, strict=True)) == 1
+    captured = capsys.readouterr()
+    assert "+ added.py" in captured.out + captured.err
+
+
+def test_check_passes_when_only_untracked_files_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    tree.cmd_tree(_args(snapshot=True))
+    _write(tmp_path, "scratch.txt")
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=True)) == 0
+    out = capsys.readouterr().out
+    assert "No tree structure drift detected." in out
+    assert "legacy format" not in out
+
+
+def test_check_legacy_lock_passes_with_migration_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py", "src/b.py"])
+    _write(tmp_path, "untracked.txt")
+    monkeypatch.chdir(tmp_path)
+    entries = tree._build_entries(
+        tmp_path,
+        root=tmp_path,
+        repo_root=tree._resolve_git_root(tmp_path),
+        depth=1,
+        max_depth=None,
+        dirs_only=False,
+        show_hidden=False,
+        ignore_cache={},
+        warnings=[],
+    )
+    lock = tree_lock_path(tmp_path)
+    lock.parent.mkdir()
+    lock.write_text(
+        "[meta]\n"
+        'generated_at = "2026-01-01T00:00:00+00:00"\n'
+        'rrt_version = "1.0.0"\n'
+        "\n"
+        "[snapshot]\n"
+        f"entry_count = {tree._entry_count(entries)}\n"
+        f'tree_hash = "{hash_content(tree._canonical_entry_repr(entries))}"\n',
+        encoding="utf-8",
+    )
+
+    assert tree.cmd_tree(_args(check=True, strict=True)) == 0
+
+    out = capsys.readouterr().out
+    assert "No tree structure drift detected." in out
+    assert (
+        "Lock uses the legacy format; run 'rrt tree --snapshot' to migrate to the mergeable format."
+        in out
+    )
+
+
+def test_check_legacy_lock_drift_appends_manifest_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    lock = tree_lock_path(tmp_path)
+    lock.parent.mkdir()
+    lock.write_text(
+        '[meta]\ngenerated_at = "x"\n\n[snapshot]\nentry_count = 9\ntree_hash = "sha256:old"\n',
+        encoding="utf-8",
+    )
+    called: list[bool] = []
+    monkeypatch.setattr(tree, "_append_manifest_diff_summary", lambda *a, **k: called.append(True))
+
+    assert tree.cmd_tree(_args(check=True, strict=True)) == 1
+    assert called == [True]
+
+
+def test_check_schema2_drift_skips_manifest_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    tree.cmd_tree(_args(snapshot=True))
+    _write(tmp_path, "b.py")
+    _git(tmp_path, "add", "b.py")
+    called: list[bool] = []
+    monkeypatch.setattr(tree, "_append_manifest_diff_summary", lambda *a, **k: called.append(True))
+
+    assert tree.cmd_tree(_args(check=True, strict=True)) == 1
+    assert called == []
+
+
+def test_non_git_directory_uses_filesystem_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(tmp_path, "a.py")
+    _write(tmp_path, "pkg/b.py")
+    _write(tmp_path, ".hidden")
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(snapshot=True)) == 0
+
+    assert _lock_paths(tmp_path) == ["a.py", "pkg/", "pkg/b.py"]
+
+
+def test_lock_paths_gitlink_directory_is_kept() -> None:
+    entries: list[tree.TreeEntry] = [("vendor", True, [("inner.py", False, None)])]
+    root = Path("/repo")
+    kept = tree._lock_paths(entries, root=root, repo_root=root, tracked={"vendor"})
+    assert kept == ["vendor/"]
+
+
+def test_lock_paths_without_tracked_keeps_everything() -> None:
+    entries: list[tree.TreeEntry] = [("d", True, [("f", False, None)]), ("g", False, None)]
+    root = Path("/repo")
+    assert tree._lock_paths(entries, root=root, repo_root=None, tracked=None) == [
+        "d/",
+        "d/f",
+        "g",
+    ]
+    assert tree._lock_paths(entries, root=root, repo_root=root, tracked=None) == [
+        "d/",
+        "d/f",
+        "g",
+    ]
+
+
+def test_lock_paths_root_outside_repo_keeps_everything() -> None:
+    entries: list[tree.TreeEntry] = [("f", False, None)]
+    kept = tree._lock_paths(
+        entries, root=Path("/elsewhere"), repo_root=Path("/repo"), tracked=set()
+    )
+    assert kept == ["f"]
+
+
+def test_tracked_paths_none_when_git_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _boom(*_a: object, **_k: object) -> object:
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+    assert git.tracked_paths(tmp_path) is None
