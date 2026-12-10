@@ -801,28 +801,37 @@ def run_dirty_tree_check(
     )
 
 
-def _read_tree_lock_paths(path: Path, *, empty_ok: bool = False) -> set[str]:
+_LOCK_MERGE_FALLBACK = (
+    "Left the file unchanged so git reports the conflict; "
+    "resolve it with `rrt tree --snapshot` on the merged tree."
+)
+
+
+def _read_tree_lock_paths(path: Path, *, as_base: bool = False) -> set[str]:
     """Return the ``snapshot.paths`` of the schema-2 tree lock at *path*.
 
     Args:
         path: Lock file to read.
-        empty_ok: Treat a missing or empty file as an empty path set. Only
-            the merge base may be empty, which is the add/add case.
+        as_base: Read the merge base. A missing, empty or legacy (schema-less)
+            base is an empty path set, so the merge keeps everything both
+            sides have. That covers the add/add case and a branch that was
+            cut before the lock moved to schema 2.
 
     Returns:
         The locked paths.
 
     Raises:
         ValueError: The file is unreadable, not valid TOML, a legacy lock
-            without a schema, or its ``snapshot.paths`` is not a string list.
+            without a schema (unless *as_base*), or its ``snapshot.paths`` is
+            not a string list.
     """
     try:
         data = read_lock(path)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ValueError(f"{path}: cannot be parsed ({exc})") from exc
-    if empty_ok and not data:
-        return set()
     if tree_lock_is_legacy(data):
+        if as_base:
+            return set()
         raise ValueError(f"{path}: not a schema-2 tree lock (missing or legacy format)")
     snapshot = data.get("snapshot")
     paths = snapshot.get("paths") if isinstance(snapshot, dict) else None
@@ -835,9 +844,11 @@ def run_lock_merge(base: Path, ours: Path, theirs: Path, *, target: str = "") ->
     """Run the tree-lock merge driver and write the result into *ours*.
 
     Git calls the driver as ``lock-merge %O %A %B %P``. The merged lock is
-    the three-way set merge of the three path lists. A missing or empty
-    *base* is an empty set. Any other legacy or unparsable input leaves
-    *ours* untouched and returns 1, so git keeps its normal conflict. The
+    the three-way set merge of the three path lists. A missing, empty or
+    legacy *base* is an empty set, so the result is *ours* and *theirs*
+    combined. A legacy or unparsable *ours* or *theirs*, or an unparsable
+    *base*, leaves *ours* untouched and returns 1, so git keeps its normal
+    conflict; the fix is then ``rrt tree --snapshot`` on the merged tree. The
     result replaces *ours* atomically, so a failed write keeps it intact too.
 
     Args:
@@ -851,14 +862,14 @@ def run_lock_merge(base: Path, ours: Path, theirs: Path, *, target: str = "") ->
     """
     try:
         merged = merge_tree_lock_paths(
-            _read_tree_lock_paths(base, empty_ok=True),
+            _read_tree_lock_paths(base, as_base=True),
             _read_tree_lock_paths(ours),
             _read_tree_lock_paths(theirs),
         )
     except ValueError as exc:
         return emit_failure(
             f"lock-merge failed{f' for {target}' if target else ''}.",
-            [str(exc), "Left the file unchanged so git reports the conflict."],
+            [str(exc), _LOCK_MERGE_FALLBACK],
         )
     try:
         write_tree_lock(ours, merged)
@@ -867,7 +878,7 @@ def run_lock_merge(base: Path, ours: Path, theirs: Path, *, target: str = "") ->
             f"lock-merge failed{f' for {target}' if target else ''}.",
             [
                 f"{ours}: cannot be written ({exc})",
-                "Left the file unchanged so git reports the conflict.",
+                _LOCK_MERGE_FALLBACK,
             ],
         )
     return 0
@@ -1978,7 +1989,7 @@ changelog bullets from becoming one giant release footnote monster. Pair it with
 | `rrt-artifacts-snapshot` | manual | Snapshot artifact hashes without running generation commands |
 | `rrt-tree-check` | pre-push | Validate project tree structure against the committed `.rrt/tree.lock.toml` |
 | `rrt-tree-update` | pre-commit | Refresh `.rrt/tree.lock.toml` from tracked paths; writes only when the structure changed |
-| `rrt-hooks lock-merge` | git merge driver | Merge `.rrt/tree.lock.toml` three-way by path set, so concurrent branches never conflict |
+| `rrt-hooks lock-merge` | git merge driver | Merge `.rrt/tree.lock.toml` three-way by path set, so concurrent branches rarely conflict |
 | `rrt-docs-map-update` | pre-commit | Regenerate per-directory purpose docs with `rrt docs map` |
 | `rrt-docs-map-check` | manual | Fail when a per-directory purpose doc is stale against its source directory |
 | `rrt-arch-check` | pre-commit / pre-push | Check the tree against `[tool.rrt.architecture]` and its findings baseline |
@@ -2064,8 +2075,8 @@ the tracked structure changed. Stage it in `pre-commit` so the lock follows
 every commit. Lock lines are ordered by path hash, so neighbouring names rarely collide.
 
 When two branches still touch the lock, register `rrt-hooks lock-merge` as a
-git merge driver. It merges the three path sets and never conflicts.
-Add the `.gitattributes` line once and commit it:
+git merge driver. It merges the three path sets, so concurrent branches rarely
+conflict. Add the `.gitattributes` line once and commit it:
 
 ```text
 .rrt/tree.lock.toml merge=rrt-tree-lock
@@ -2080,7 +2091,16 @@ git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"
 ```
 
 Without them git falls back to its normal text merge. Nothing breaks, but the lock may conflict.
-A legacy or unparsable lock makes the driver exit 1, so git reports the usual conflict.
+A legacy or unparsable side makes the driver exit 1 and leave git's normal conflict.
+A legacy merge base is treated as empty, so the merge keeps both sides.
+Whatever the driver cannot settle is fixed by running `rrt tree --snapshot` on the merged tree.
+
+Projects that install `rrt-hooks` only through pre-commit have no `rrt-hooks` on
+`PATH`. Register the driver through `uvx` instead:
+
+```bash
+git config merge.rrt-tree-lock.driver "uvx --from repo-release-tools rrt-hooks lock-merge %O %A %B %P"
+```
 
 ### Architecture check
 

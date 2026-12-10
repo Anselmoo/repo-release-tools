@@ -95,7 +95,7 @@ changelog bullets from becoming one giant release footnote monster. Pair it with
 | `rrt-artifacts-snapshot` | manual | Snapshot artifact hashes without running generation commands |
 | `rrt-tree-check` | pre-push | Validate project tree structure against the committed `.rrt/tree.lock.toml` |
 | `rrt-tree-update` | pre-commit | Refresh `.rrt/tree.lock.toml` from tracked paths; writes only when the structure changed |
-| `rrt-hooks lock-merge` | git merge driver | Merge `.rrt/tree.lock.toml` three-way by path set, so concurrent branches never conflict |
+| `rrt-hooks lock-merge` | git merge driver | Merge `.rrt/tree.lock.toml` three-way by path set, so concurrent branches rarely conflict |
 | `rrt-docs-map-update` | pre-commit | Regenerate per-directory purpose docs with `rrt docs map` |
 | `rrt-docs-map-check` | manual | Fail when a per-directory purpose doc is stale against its source directory |
 | `rrt-arch-check` | pre-commit / pre-push | Check the tree against `[tool.rrt.architecture]` and its findings baseline |
@@ -181,8 +181,8 @@ the tracked structure changed. Stage it in `pre-commit` so the lock follows
 every commit. Lock lines are ordered by path hash, so neighbouring names rarely collide.
 
 When two branches still touch the lock, register `rrt-hooks lock-merge` as a
-git merge driver. It merges the three path sets and never conflicts.
-Add the `.gitattributes` line once and commit it:
+git merge driver. It merges the three path sets, so concurrent branches rarely
+conflict. Add the `.gitattributes` line once and commit it:
 
 ```text
 .rrt/tree.lock.toml merge=rrt-tree-lock
@@ -197,7 +197,16 @@ git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"
 ```
 
 Without them git falls back to its normal text merge. Nothing breaks, but the lock may conflict.
-A legacy or unparsable lock makes the driver exit 1, so git reports the usual conflict.
+A legacy or unparsable side makes the driver exit 1 and leave git's normal conflict.
+A legacy merge base is treated as empty, so the merge keeps both sides.
+Whatever the driver cannot settle is fixed by running `rrt tree --snapshot` on the merged tree.
+
+Projects that install `rrt-hooks` only through pre-commit have no `rrt-hooks` on
+`PATH`. Register the driver through `uvx` instead:
+
+```bash
+git config merge.rrt-tree-lock.driver "uvx --from repo-release-tools rrt-hooks lock-merge %O %A %B %P"
+```
 
 ### Architecture check
 

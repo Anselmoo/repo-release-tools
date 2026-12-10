@@ -113,7 +113,10 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
 - Optional merge driver for local merges: add
     `.rrt/tree.lock.toml merge=rrt-tree-lock` to `.gitattributes`. Then run
     `git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"`.
+    Without `rrt-hooks` on `PATH`, use
+    `uvx --from repo-release-tools rrt-hooks lock-merge %O %A %B %P`.
     Without that git config, git falls back to its normal text merge.
+- Migrate on the default branch first, then merge it into open branches.
 - `rrt docs map` no longer uses `.rrt/docs_map.lock.toml`. Delete a leftover
     copy with `git rm`.
 - On drift, `--check` prints a `Fix:` line naming the repair command and the

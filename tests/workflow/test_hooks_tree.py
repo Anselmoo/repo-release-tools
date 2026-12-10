@@ -110,8 +110,15 @@ def test_lock_merge_empty_base_file_counts_as_empty_set(tmp_path: Path) -> None:
     assert _lock_paths(ours) == {"a", "b"}
 
 
-@pytest.mark.parametrize("broken", ["ours", "theirs", "base"])
-@pytest.mark.parametrize("content", [_LEGACY_LOCK, "this is = [not toml", "[meta]\nschema = 2\n"])
+@pytest.mark.parametrize(
+    ("broken", "content"),
+    [
+        (broken, content)
+        for broken in ("ours", "theirs", "base")
+        for content in ("this is = [not toml", "[meta]\nschema = 2\n")
+    ]
+    + [("ours", _LEGACY_LOCK), ("theirs", _LEGACY_LOCK)],
+)
 def test_lock_merge_refuses_legacy_or_garbage_input_and_keeps_ours(
     tmp_path: Path, broken: str, content: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -126,6 +133,31 @@ def test_lock_merge_refuses_legacy_or_garbage_input_and_keeps_ours(
     assert rc == 1
     assert files["ours"].read_bytes() == before
     assert "lock-merge" in capsys.readouterr().err
+
+
+def test_lock_merge_legacy_base_counts_as_empty_set(tmp_path: Path) -> None:
+    base = tmp_path / "base"
+    base.write_text(_LEGACY_LOCK, encoding="utf-8")
+    ours = _write(tmp_path / "ours", {"a", "b"})
+    theirs = _write(tmp_path / "theirs", {"b", "c"})
+    assert hooks.main(["lock-merge", str(base), str(ours), str(theirs)]) == 0
+    assert _lock_paths(ours) == {"a", "b", "c"}
+
+
+def test_lock_merge_legacy_side_fails_with_the_snapshot_repair_in_the_message(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = tmp_path / "base"
+    base.write_text(_LEGACY_LOCK, encoding="utf-8")
+    ours = tmp_path / "ours"
+    ours.write_text(_LEGACY_LOCK, encoding="utf-8")
+    theirs = _write(tmp_path / "theirs", {"c"})
+    before = ours.read_bytes()
+    assert hooks.main(["lock-merge", str(base), str(ours), str(theirs)]) == 1
+    assert ours.read_bytes() == before
+    err = capsys.readouterr().err
+    assert "legacy format" in err
+    assert "rrt tree --snapshot" in err
 
 
 def test_lock_merge_refuses_non_string_paths(tmp_path: Path) -> None:
