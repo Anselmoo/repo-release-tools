@@ -205,7 +205,7 @@ and folder results merged in by `rrt eol --snapshot` / `rrt folder --snapshot`, 
 |---|---|---|
 | `rrt_health` | locks, inspection | `.rrt/health.lock.toml` contents |
 | `rrt_drift` | locks, inspection | `.rrt/drift.lock.toml` contents |
-| `rrt_tree` | locks, inspection | `.rrt/tree.lock.toml` contents |
+| `rrt_tree` | locks, inspection | `.rrt/tree.lock.toml` contents plus a `summary` key (schema, entry_count, tree_hash, paths) |
 | `rrt_artifacts` | locks, inspection | `.rrt/artifacts.lock.toml` contents |
 
 ---

@@ -17,8 +17,8 @@ All seven lock/manifest filenames used under `.rrt/` are constants owned by
 [`state.py`](https://github.com/Anselmoo/repo-release-tools/blob/main/src/repo_release_tools/state.py) —
 no command module defines its own filename string. Each lock has a path
 helper (`docs_lock_path`, `health_lock_path`, `tree_lock_path`,
-`artifacts_lock_path`, `drift_lock_path`, `docs_map_lock_path`,
-`arch_baseline_path`) and, for the four with drift-detection semantics, an
+`artifacts_lock_path`, `drift_lock_path`, `docs_map_lock_path` (legacy: only locates a leftover file),
+`arch_baseline_path`) and, for each lock with drift-detection semantics, an
 `*_is_current()` comparator that also lives in `state.py`. The architecture
 baseline has `arch_baseline_compare()` in the same shape.
 
@@ -26,22 +26,49 @@ baseline has `arch_baseline_compare()` in the same shape.
 |---|---|---|---|
 | `docs.lock.toml` | Hash of every extracted source-doc block (`docs/extractor.py` output) at generation time | Any tracked source file's extracted doc block changing | `rrt docs generate --format toml` (write), `rrt docs check` / `rrt-docs-check` hook (verify) |
 | `health.lock.toml` | Per-check status (`ok` / `obsolete` / `warning` / `error`) from doctor, folder, and EOL checks, merged into one namespace | A check's status *regressing* to a higher severity than what's locked (improvements are silently accepted — see `health_lock_is_current`) | `rrt doctor --snapshot` (write), `rrt doctor --check` (verify); `rrt folder check --snapshot` and `rrt eol check --snapshot` merge their own checks in without clobbering others |
-| `tree.lock.toml` | `entry_count` + a combined `tree_hash` of the project's directory structure | The tree hash differing from the snapshot (file/dir added, removed, or renamed) | `rrt tree --snapshot` (write), `rrt tree --check` (verify); also the `rrt-tree-check` hook at pre-push |
+| `tree.lock.toml` | Schema 2: `[meta] schema = 2` and `[snapshot] paths`, the git-tracked leaf paths of the project (a directory is listed only when nothing beneath it is), one per line, ordered by SHA-256 of the path. Hidden paths such as `.github/` and `.rrt/` are excluded unless `--show-hidden` is set. No timestamps, version, hash or counts are stored. | A tracked path being added, removed, or renamed (legacy single-hash locks compare `tree_hash` instead and still pass) | `rrt tree --snapshot` (write, only when the paths change), `rrt tree --check` (verify, lists `+ added` / `- removed`); the `rrt-tree-update` hook at pre-commit, the `rrt-tree-check` hook at pre-push, and the `check-tree` action input; `rrt-hooks lock-merge` as an optional merge driver |
 | `artifacts.lock.toml` | Per-file SHA-256 + size for every file matched by `artifact_targets` globs, plus an optional combined `inputs_hash` per target (for source→output staleness) | A tracked file's hash changing, a new file matching the glob, a locked file going missing, or (when `inputs` is configured) the input-file hash changing | `rrt artifacts --snapshot` (write), `rrt artifacts --check` (verify), `rrt artifacts --regenerate` (runs each target's generation command, then re-snapshots) |
 | `drift.lock.toml` | SHA-256 of every tracked agent-facing surface file (`.claude/settings.json`, `.claude/hooks/*.py`, `.github/copilot-instructions.md`, `.github/instructions/*.md`, `.github/skills/*/SKILL.md`, `.github/agents/*.agent.md`) | Any tracked surface file's content changing, or a tracked file appearing/disappearing | `rrt drift generate` (write), `rrt drift check` / `rrt-drift-check` hook at pre-push (verify) |
-| `docs_map.lock.toml` | Per-directory hash of the generated Purpose+Tree README block emitted by `rrt docs map` | The generated block's content changing (new/removed files in the directory, purpose-doc edits) | `rrt docs map` (write/update), `rrt docs map --check` / `rrt-docs-map-check` hook (verify) |
+| `docs_map.lock.toml` (retired) | None. `rrt docs map` no longer reads or writes this file. | n/a: `rrt docs map --check` compares each generated Purpose+Tree block with the anchored block in its target file and reports `stale`, `missing-file`, `missing-anchor`, `orphan-block` and `malformed-anchor` (a start marker without its end marker: no fix command, restore the marker by hand) | `rrt docs map` (write), `rrt docs map --check` / `rrt-docs-map-check` hook / `check-docs-map` action input (verify); a leftover file triggers a warning to delete it |
 | `architecture.baseline.toml` | Sorted ids (`<kind>:<path>`) of accepted `rrt arch check` findings; shrink-only, rewritten only when the list changes | A baselined finding disappearing (stale) or a finding appearing that is not baselined (new) | `rrt arch baseline` (seed/shrink; `--force` adds), `rrt arch check --strict` (verify) |
 
-Two lock files intentionally overlap in *subject matter* but stay separate
-files by design: `docs.lock.toml` tracks source-doc extraction blocks used by
-the generated docs *site*, while `docs_map.lock.toml` tracks the generated
-*per-directory README* blocks from `rrt docs map` — different generators,
-different drift surfaces, so a change to one never marks the other stale.
+`docs.lock.toml` tracks source-doc extraction blocks used by the generated
+docs *site*. `rrt docs map` generates per-directory README blocks and keeps no
+lock of its own, so a change to one never marks the other stale.
+`[tool.rrt.docs.map].lock_file` is still accepted but ignored.
 
 **Note:** this repo does not currently configure `[tool.rrt.docs.map]` in
-`pyproject.toml`, so `rrt docs map` / `docs_map.lock.toml` are inactive here
-even though the mechanism ships in the package. `drift.lock.toml` is active
-and regenerated by the `rrt-drift-check`/generate hooks.
+`pyproject.toml`, so `rrt docs map` is inactive here even though the mechanism
+ships in the package. `drift.lock.toml` is active and regenerated by the
+`rrt-drift-check`/generate hooks.
+
+### Lock contract
+
+Locks that follow this contract merge cleanly and never change without a
+reason. Each rule describes what a lock writer must guarantee.
+
+1. **Deterministic.** No wall-clock timestamps, no `rrt_version`, and nothing
+   read from untracked or ignored files. A `schema` integer replaces version
+   information.
+2. **Tracked inputs only** inside a git repository.
+3. **Line-mergeable.** One item per line in a stable, deterministic order and no stored aggregates.
+   Counts and hashes are derived when the lock is read.
+4. **Write only on change.** Byte-identical output is never rewritten. Writes
+   are atomic.
+5. **Conflicts resolve by regeneration.** Re-run the writer on the merged tree
+   and commit the result.
+6. **No lock that only restates tracked files.** If a check can compare the
+   generated output directly, it does, and the lock goes away.
+
+Today `tree.lock.toml` follows rules 1 to 5, and the docs map follows rule 6
+by having no lock at all. `docs.lock.toml`, `health.lock.toml`,
+`artifacts.lock.toml` and `drift.lock.toml` follow the contract in a later
+phase.
+
+Local merges can use `rrt-hooks lock-merge` as an optional merge driver for
+`tree.lock.toml`. It is configured per clone. Without it git uses its normal
+text merge. See [Hooks](/repo-release-tools/commands/hooks/) for the setup and
+[`rrt tree`](/repo-release-tools/commands/tree/) for the migration steps.
 
 ## 2. Hooks↔CLI parser-spec sharing
 

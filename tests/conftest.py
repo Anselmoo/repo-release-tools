@@ -94,3 +94,21 @@ def pytest_collection_finish(session: pytest.Session) -> None:
                 "or remove it from the docstring.",
             )
         pytest.exit("\n".join(lines), returncode=2)
+
+
+@pytest.fixture(autouse=True)
+def _non_interactive_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every git call in the suite non-interactive and unsigned.
+
+    A developer's global config may set ``tag.gpgsign`` or ``commit.gpgsign``.
+    Git then turns a plain ``git tag NAME`` into a signed annotated tag, which
+    needs a message and opens ``core.editor``. That blocks the run, for example
+    inside the pre-push coverage hook. Tests that set their own
+    ``GIT_CONFIG_COUNT`` overrides replace these within their own scope.
+    """
+    monkeypatch.setenv("GIT_EDITOR", "true")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "tag.gpgsign")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "commit.gpgsign")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "false")

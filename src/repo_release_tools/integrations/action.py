@@ -42,6 +42,7 @@ best and misleading at worst — tiny chaos gremlin, large confusion.
 - optional `rrt release check` release-target validation
 - optional folder structure validation (`check-folder`)
 - optional artifact hash integrity (`check-artifacts`)
+- optional tree lock and docs map checks (`check-tree`, `check-docs-map`)
 
 ## Changelog strategy: use `auto` unless you have a reason not to
 
@@ -109,6 +110,8 @@ hooks with CI `changelog-strategy: "unreleased"`.
 | `check-release-health` | `"false"` | Run `rrt release check` for version targets, pin targets, and changelog files |
 | `check-folder` | `"false"` | Fail if the repository folder structure violates `[tool.rrt.folders]` config |
 | `check-artifacts` | `"false"` | Fail if generated artifact hashes disagree with `.rrt/artifacts.lock.toml` |
+| `check-tree` | `"false"` | Fail if the tracked paths disagree with `.rrt/tree.lock.toml` |
+| `check-docs-map` | `"false"` | Fail if an `rrt docs map` block differs from its target file |
 | `branch-name` | — | Override the branch name to validate |
 | `branch-ref-type` | — | Override branch ref type detection |
 | `commit-subject` | — | Override the commit subject to validate |
@@ -132,6 +135,14 @@ enforce a consistent project structure across contributors and CI environments.
 `check-artifacts` runs `rrt-hooks artifacts-check`, which compares generated
 artifact hashes against the committed `.rrt/artifacts.lock.toml`. It detects
 artifacts that were regenerated but not re-snapshotted, or vice versa.
+
+`check-tree` runs `rrt-hooks tree-check`, which compares the git-tracked paths
+with the committed `.rrt/tree.lock.toml`. It lists each added and removed path.
+Fix a failure with `rrt tree --snapshot`.
+
+`check-docs-map` runs `rrt-hooks docs-map-check`, which compares each generated
+docs map block with the block stored in its target file. No lock file is read.
+Fix a failure with `rrt docs map`.
 
 ## Outputs
 
@@ -157,7 +168,7 @@ version. The output is empty when no version target can be read.
   instead of forcing one changelog policy everywhere.
 - Only `check-branch-name`, `check-commit-subject` and `check-changelog`
   default to `"true"`. Every other check is opt-in, including dirty-tree,
-  doctor, release-health, eol, docs, folder and artifacts.
+  doctor, release-health, eol, docs, folder, artifacts, tree and docs map.
 - The version pin in each example tracks the current release. Pin the tag you
   actually want.
 

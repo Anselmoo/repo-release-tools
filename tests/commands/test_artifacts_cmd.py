@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import unittest.mock
 from pathlib import Path
 from unittest.mock import patch
@@ -687,3 +688,330 @@ def test_dry_run_without_snapshot_returns_error(
     err = capsys.readouterr().err
     assert "--dry-run" in err
     assert "--regenerate" in err
+
+
+# ---------------------------------------------------------------------------
+# cmd_artifacts --check: fix hints and --json
+# ---------------------------------------------------------------------------
+
+_ARTIFACTS_FIX = "Fix: rrt artifacts --snapshot (rewrites: .rrt/artifacts.lock.toml)"
+
+
+def _drifted_badge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RrtConfig:
+    """Snapshot one badge, then change its content so ``--check`` reports a mismatch."""
+    monkeypatch.chdir(tmp_path)
+    badge = _write_svg(tmp_path / "badges" / "github.svg", "<svg>v1</svg>")
+    config = _make_config(targets=[{"path": "badges/*.svg"}])
+    with patch(
+        "repo_release_tools.commands.artifacts_cmd.load_or_autodetect_config", return_value=config
+    ):
+        cmd_artifacts(_make_args(snapshot=True))
+    badge.write_text("<svg>v2</svg>")
+    return config
+
+
+def _run(config: RrtConfig, **flags: object) -> int:
+    args = _make_args()
+    for name, value in flags.items():
+        setattr(args, name, value)
+    with patch(
+        "repo_release_tools.commands.artifacts_cmd.load_or_autodetect_config", return_value=config
+    ):
+        return cmd_artifacts(args)
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_check_text_failure_prints_fix_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    config = _drifted_badge(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert _run(config, check=True, strict=strict) == rc
+
+    err = capsys.readouterr().err
+    assert err.count("Fix:") == 1
+    assert _ARTIFACTS_FIX in err
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_check_json_failure_is_one_object_and_keeps_exit_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    config = _drifted_badge(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert _run(config, check=True, strict=strict, json=True) == rc
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "artifacts"
+    assert payload["ok"] is False
+    assert payload["problems"] == ["Artifact hash mismatch (content changed): badges/github.svg"]
+    assert payload["fix"] == {
+        "command": "rrt artifacts --snapshot",
+        "touches": [".rrt/artifacts.lock.toml"],
+    }
+
+
+def test_check_json_pass_reports_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_svg(tmp_path / "badges" / "github.svg")
+    config = _make_config(targets=[{"path": "badges/*.svg"}])
+    _run(config, snapshot=True)
+    capsys.readouterr()
+
+    assert _run(config, check=True, json=True) == 0
+
+    assert json.loads(capsys.readouterr().out) == {
+        "check": "artifacts",
+        "ok": True,
+        "problems": [],
+        "fix": None,
+    }
+
+
+def test_check_json_without_targets_reports_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    assert _run(_make_config(), check=True, json=True) == 0
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["ok"] is True
+    assert "No artifact_targets configured" in captured.err
+
+
+def _stale_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, command: list[str]
+) -> RrtConfig:
+    """Snapshot a target with inputs, then change an input file."""
+    monkeypatch.chdir(tmp_path)
+    _write_svg(tmp_path / "badge.svg")
+    generator = tmp_path / "gen.py"
+    generator.write_text("# v1")
+    target = ArtifactTarget(path="*.svg", description="", command=command, inputs=["*.py"])
+    config = _make_config(tmp_path, artifact_targets=[target])
+    _run(config, snapshot=True)
+    generator.write_text("# v2")
+    return config
+
+
+def test_check_inputs_changed_with_command_suggests_regenerate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _stale_inputs(tmp_path, monkeypatch, command=["python", "gen.py"])
+    capsys.readouterr()
+
+    assert _run(config, check=True, strict=True, json=True) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["problems"][0].startswith("Input files changed since last snapshot")
+    assert payload["fix"] == {
+        "command": "rrt artifacts --regenerate",
+        "touches": [".rrt/artifacts.lock.toml", "*.svg"],
+    }
+
+
+def test_check_inputs_changed_without_command_suggests_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _stale_inputs(tmp_path, monkeypatch, command=[])
+    capsys.readouterr()
+
+    assert _run(config, check=True, strict=True, json=True) == 1
+
+    fix = json.loads(capsys.readouterr().out)["fix"]
+    assert fix == {
+        "command": "rrt artifacts --snapshot",
+        "touches": [".rrt/artifacts.lock.toml"],
+    }
+
+
+def test_check_hash_mismatch_with_command_but_unchanged_inputs_suggests_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    badge = _write_svg(tmp_path / "badge.svg", "<svg>v1</svg>")
+    (tmp_path / "gen.py").write_text("# v1")
+    target = ArtifactTarget(
+        path="*.svg", description="", command=["python", "gen.py"], inputs=["*.py"]
+    )
+    config = _make_config(tmp_path, artifact_targets=[target])
+    _run(config, snapshot=True)
+    badge.write_text("<svg>v2</svg>")
+    capsys.readouterr()
+
+    assert _run(config, check=True, strict=True, json=True) == 1
+
+    fix = json.loads(capsys.readouterr().out)["fix"]
+    assert fix["command"] == "rrt artifacts --snapshot"
+
+
+def test_check_json_dry_run_flag_error_emits_one_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    assert _run(_make_config(), check=True, dry_run=True, json=True) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "artifacts"
+    assert payload["ok"] is False
+    assert payload["fix"] is None
+    assert "--dry-run requires --regenerate" in payload["problems"][0]
+
+
+@pytest.mark.parametrize(
+    "exc", [FileNotFoundError("none"), ValueError("bad config"), RuntimeError("broken")]
+)
+def test_check_json_config_error_emits_one_object(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exc: Exception,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    args = _make_args(check=True)
+    args.json = True
+
+    with patch(
+        "repo_release_tools.commands.artifacts_cmd.load_or_autodetect_config", side_effect=exc
+    ):
+        assert cmd_artifacts(args) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["fix"] is None
+    assert payload["problems"][0]
+
+
+def test_snapshot_with_check_and_json_emits_ok_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_svg(tmp_path / "badges" / "github.svg")
+    config = _make_config(targets=[{"path": "badges/*.svg"}])
+
+    assert _run(config, snapshot=True, check=True, json=True) == 0
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "check": "artifacts",
+        "ok": True,
+        "problems": [],
+        "fix": None,
+    }
+    assert "Artifact snapshot written" in captured.err
+
+
+_CONFLICTED = "<<<<<<< HEAD\n[meta]\nschema = 2\n=======\n[meta]\nschema = 1\n>>>>>>> branch\n"
+
+
+def _conflicted_artifacts_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RrtConfig:
+    monkeypatch.chdir(tmp_path)
+    _write_svg(tmp_path / "badges" / "github.svg")
+    config = _make_config(targets=[{"path": "badges/*.svg"}])
+    _run(config, snapshot=True)
+    (tmp_path / ".rrt" / "artifacts.lock.toml").write_text(_CONFLICTED, encoding="utf-8")
+    return config
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_check_unreadable_lock_text_reports_fix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    config = _conflicted_artifacts_lock(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert _run(config, check=True, strict=strict) == rc
+
+    err = capsys.readouterr().err
+    assert "Lock file .rrt/artifacts.lock.toml is unreadable (merge conflict markers?)" in err
+    assert err.count("Fix:") == 1
+    assert _ARTIFACTS_FIX in err
+
+
+def test_check_unreadable_lock_json_reports_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _conflicted_artifacts_lock(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert _run(config, check=True, strict=True, json=True) == 1
+
+    assert json.loads(capsys.readouterr().out) == {
+        "check": "artifacts",
+        "ok": False,
+        "problems": ["Lock file .rrt/artifacts.lock.toml is unreadable (merge conflict markers?)"],
+        "fix": {"command": "rrt artifacts --snapshot", "touches": [".rrt/artifacts.lock.toml"]},
+    }
+
+
+def test_snapshot_repairs_conflicted_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _conflicted_artifacts_lock(tmp_path, monkeypatch)
+
+    assert _run(config, snapshot=True) == 0
+    assert _run(config, check=True, strict=True) == 0
+
+
+def test_check_lock_that_cannot_be_opened_is_one_json_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _conflicted_artifacts_lock(tmp_path, monkeypatch)
+    lock = tmp_path / ".rrt" / "artifacts.lock.toml"
+    lock.unlink()
+    lock.mkdir()
+    capsys.readouterr()
+
+    assert _run(config, check=True, strict=True, json=True) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "artifacts"
+    assert payload["fix"] is None
+    assert payload["problems"][0].startswith("Lock file .rrt/artifacts.lock.toml cannot be read:")
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_check_unreadable_artifact_file_is_a_json_error_not_a_lock_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    config = _make_config(targets=[{"path": "badges/*.svg"}])
+    monkeypatch.chdir(tmp_path)
+    _write_svg(tmp_path / "badges" / "github.svg")
+    _run(config, snapshot=True)
+    capsys.readouterr()
+
+    def _boom(*_args: object, **_kwargs: object) -> str:
+        raise PermissionError(13, "Permission denied", "badges/github.svg")
+
+    monkeypatch.setattr("repo_release_tools.state.hash_file", _boom)
+
+    assert _run(config, check=True, strict=strict, json=True) == rc
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "check": "artifacts",
+        "ok": False,
+        "problems": ["Cannot read artifact badges/github.svg: Permission denied"],
+        "fix": None,
+    }
+    assert "Lock file" not in captured.out + captured.err

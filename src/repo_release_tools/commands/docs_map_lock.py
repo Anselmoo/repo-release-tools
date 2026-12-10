@@ -1,137 +1,308 @@
-"""Lockfile management and drift detection for `rrt docs map`.
+"""Drift detection for `rrt docs map`, computed from the target files themselves.
 
-Stores a per-directory hash of the generated content block in a sibling lockfile
-(default `.rrt/docs_map.lock.toml`, configurable via `MapConfig.lock_file`). The
-file lives separately from the existing `docs.lock.toml` so source-doc drift
-(`rrt docs check`) and map drift remain independent.
+`rrt docs map --check` compares each freshly generated block with the anchored
+block that is actually stored in the target file. No lock file is read or
+written. The check therefore cannot disagree with the files. Nothing is left
+behind that could conflict on merge.
 
-Lockfile schema::
+## Overview
 
-    [meta]
-    generated_at = "2026-06-13T20:00:00+00:00"
+`detect_drift` regenerates the block for every target directory. It compares
+that text with the body between the `rrt-docs-map` anchors in the directory's
+purpose file. It returns one `DriftItem` per difference, sorted by kind and
+directory. A clean result means `rrt docs map` would change nothing.
 
-    [entries."src/repo_release_tools/commands"]
-    hash = "sha256:abc..."
-    updated_at = "2026-06-13T20:00:00+00:00"
+| Kind | Meaning |
+|---|---|
+| `stale` | The anchored block differs from the generated block. |
+| `missing-file` | The target directory has no purpose file. |
+| `missing-anchor` | The purpose file exists but has no anchor pair. |
+| `orphan-block` | A purpose file outside every target directory still carries the anchor. `rrt docs map` strips the block and keeps the prose around it. |
+| `malformed-anchor` | A purpose file has a start marker but no end marker. `rrt docs map` skips it, so restore the end marker by hand. |
+
+## Examples
+
+```python
+drift = detect_drift(config, repo_root)
+for item in drift:
+    print(item.kind, item.directory)
+```
+
+A hand edit inside a generated block shows up as `stale`. Run `rrt docs map`
+to rewrite the block and clear the drift.
+
+## Caveats
+
+Text outside the anchors is never compared, so prose around the block is free
+to change. Line endings are normalised, so a CRLF checkout does not drift.
+
+With `on_conflict = "skip"` an existing file is never reported as `stale`,
+`missing-anchor` or `orphan-block`. That mode never rewrites an existing file,
+so such drift could not be fixed. Only `missing-file` can still appear.
+
+Orphans are found among git-tracked files when git is available. Otherwise
+every purpose file under the map root is inspected, skipping hidden and
+tool-owned directories.
+
+A file whose end marker is missing is reported as `malformed-anchor`, whether it
+sits in a target directory or outside one. `rrt docs map` reports and skips it,
+because guessing which text belongs to the block could destroy prose.
+
+The files named by the `Fix:` line are those a real run writes. They include a
+parent whose own block is current, because a new child file changes its tree.
+
+Trees in the generated blocks list git-tracked paths. A new purpose file counts
+as present before it is staged, so generating and then staging does not drift.
+
+`MapConfig.lock_file` is still parsed but ignored. `legacy_lockfile` reports a
+leftover lock file so the command can ask the user to delete it.
+
+## Related docs
+
+- `commands/docs_map.py` generates the blocks that this module verifies.
+- `tools/inject.py` owns the anchor parsing used for the comparison.
+- `workflow/git.py` lists the tracked files used for orphan detection.
 """
 
 from __future__ import annotations
 
 import hashlib
-import tomllib
+import os
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from repo_release_tools.commands.docs_map import build_full_block, iter_target_directories
+from repo_release_tools.commands.docs_map import (
+    TrackedListing,
+    anchored_body,
+    build_full_block,
+    iter_target_directories,
+    listing_from_index,
+    orphan_purpose_files,
+    read_purpose_text,
+)
+from repo_release_tools.config import ignore_dir_names
 from repo_release_tools.state import docs_map_lock_path
+from repo_release_tools.workflow.git import tracked_paths
 
 if TYPE_CHECKING:
     from repo_release_tools.config import MapConfig
 
+MALFORMED_ANCHOR = "malformed-anchor"
+"""Drift kind for a start marker without its end marker, which only a person can repair."""
+
 
 def compute_block_hash(content: str) -> str:
-    """Return ``sha256:<hex>`` for the given content string."""
+    """Return the content digest used to describe a block in a drift item.
+
+    Args:
+        content: Block text to hash.
+
+    Returns:
+        ``sha256:<hex>`` for the UTF-8 encoding of *content*.
+    """
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
     return f"sha256:{digest}"
 
 
 @dataclass(frozen=True)
 class DriftItem:
-    """One drift between desired content and the lockfile."""
+    """One difference between the generated blocks and the target files.
 
-    kind: str  # "stale" | "missing-entry" | "orphan-entry"
-    directory: str  # repo-relative posix path
+    Attributes:
+        kind: ``"stale"``, ``"missing-file"``, ``"missing-anchor"``,
+            ``"orphan-block"`` or ``"malformed-anchor"``.
+        directory: Repo-relative POSIX path of the directory concerned.
+        expected_hash: Digest of the generated block; ``None`` for an orphan.
+        actual_hash: Digest of the anchored block found on disk; ``None`` when
+            there is none or its end marker is missing.
+    """
+
+    kind: str
+    directory: str
     expected_hash: str | None
     actual_hash: str | None
 
 
-def read_lockfile(path: Path) -> dict[str, str]:
-    """Return a dict of ``directory → hash`` from *path*; empty dict if absent."""
-    if not path.exists():
-        return {}
-    raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    entries = raw.get("entries", {})
-    if not isinstance(entries, dict):
-        raise ValueError(f"{path}: 'entries' must be a table")
-    out: dict[str, str] = {}
-    for key, value in entries.items():
-        if not isinstance(value, dict):
-            raise ValueError(f"{path}: 'entries.{key}' must be a table")
-        h = value.get("hash")
-        if not isinstance(h, str) or not h:
-            raise ValueError(f"{path}: 'entries.{key}.hash' must be a non-empty string")
-        out[key] = h
-    return out
+def _check_target(
+    directory: Path, config: MapConfig, repo_root: Path, listing: TrackedListing | None
+) -> DriftItem | None:
+    """Compare one target directory with its purpose file.
+
+    Args:
+        directory: Absolute target directory.
+        config: Map configuration.
+        repo_root: Repository root used to name the directory.
+        listing: Git-tracked paths the tree is drawn from, or ``None`` outside git.
+
+    Returns:
+        The drift found, or ``None`` when the file already holds the generated block
+        or ``on_conflict`` is ``"skip"`` and the file exists.
+    """
+    rel = directory.relative_to(repo_root).as_posix()
+    expected = build_full_block(directory, config, repo_root, listing)
+    expected_hash = compute_block_hash(expected)
+    path = directory / config.file_name
+    if not path.is_file():
+        return DriftItem("missing-file", rel, expected_hash, None)
+    if config.on_conflict == "skip":
+        return None
+    try:
+        actual = anchored_body(read_purpose_text(path))
+    except ValueError:
+        return DriftItem(MALFORMED_ANCHOR, rel, expected_hash, None)
+    if actual is None:
+        return DriftItem("missing-anchor", rel, expected_hash, None)
+    if actual == expected:
+        return None
+    return DriftItem("stale", rel, expected_hash, compute_block_hash(actual))
 
 
-def write_lockfile(path: Path, entries: dict[str, str]) -> None:
-    """Write a lockfile recording one hash per directory at *path*."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    now = datetime.now(UTC).isoformat(timespec="seconds")
-    lines = ["[meta]", f'generated_at = "{now}"', ""]
-    for directory in sorted(entries):
-        lines.append(f'[entries."{directory}"]')
-        lines.append(f'hash = "{entries[directory]}"')
-        lines.append(f'updated_at = "{now}"')
-        lines.append("")
-    path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-
-
-def compute_desired_hashes(config: MapConfig, repo_root: Path) -> dict[str, str]:
-    """Return ``directory-relpath → hash`` for every target directory."""
-    out: dict[str, str] = {}
-    for directory in iter_target_directories(config, repo_root):
-        block = build_full_block(directory, config, repo_root)
-        rel = directory.relative_to(repo_root).as_posix()
-        out[rel] = compute_block_hash(block)
-    return out
+def _orphan_items(
+    config: MapConfig, repo_root: Path, directories: list[Path], tracked: set[str] | None
+) -> list[DriftItem]:
+    """Return an item for each purpose file outside the targets that carries the block."""
+    items: list[DriftItem] = []
+    for path in orphan_purpose_files(config, repo_root, directories, tracked):
+        rel = path.parent.relative_to(repo_root).as_posix()
+        try:
+            actual = anchored_body(read_purpose_text(path))
+        except ValueError:
+            items.append(DriftItem(MALFORMED_ANCHOR, rel, None, None))
+            continue
+        items.append(
+            DriftItem(
+                "orphan-block", rel, None, None if actual is None else compute_block_hash(actual)
+            )
+        )
+    return items
 
 
 def detect_drift(config: MapConfig, repo_root: Path) -> list[DriftItem]:
-    """Compare desired hashes against the lockfile; return drift items."""
-    lockfile_path = docs_map_lock_path(repo_root, config.lock_file)
-    recorded = read_lockfile(lockfile_path)
-    desired = compute_desired_hashes(config, repo_root)
+    """Compare every generated block with the one stored in its target file.
 
-    drift: list[DriftItem] = []
-    for rel, expected in desired.items():
-        actual = recorded.get(rel)
-        if actual is None:
-            drift.append(
-                DriftItem(
-                    kind="missing-entry",
-                    directory=rel,
-                    expected_hash=expected,
-                    actual_hash=None,
-                )
-            )
-        elif actual != expected:
-            drift.append(
-                DriftItem(
-                    kind="stale",
-                    directory=rel,
-                    expected_hash=expected,
-                    actual_hash=actual,
-                )
-            )
-    for rel, actual in recorded.items():
-        if rel not in desired:
-            drift.append(
-                DriftItem(
-                    kind="orphan-entry",
-                    directory=rel,
-                    expected_hash=None,
-                    actual_hash=actual,
-                )
-            )
+    Args:
+        config: Map configuration.
+        repo_root: Repository root.
+
+    Returns:
+        Drift items sorted by ``(kind, directory)``; empty when ``rrt docs map``
+        would leave every file unchanged. A ``malformed-anchor`` item is the
+        exception: ``rrt docs map`` skips that file, so it is not a repair
+        target. When ``config.on_conflict`` is ``"skip"`` existing files are
+        not compared, so only ``missing-file`` items can appear.
+    """
+    directories = iter_target_directories(config, repo_root)
+    tracked = tracked_paths(repo_root)
+    listing = listing_from_index(config, repo_root, directories, tracked)
+    drift = [
+        item
+        for directory in directories
+        if (item := _check_target(directory, config, repo_root, listing)) is not None
+    ]
+    drift.extend(_orphan_items(config, repo_root, directories, tracked))
     drift.sort(key=lambda d: (d.kind, d.directory))
     return drift
 
 
-def refresh_lockfile(config: MapConfig, repo_root: Path) -> Path:
-    """Write the lockfile to match the current desired hashes; return the path."""
-    lockfile_path = repo_root / config.lock_file
-    write_lockfile(lockfile_path, compute_desired_hashes(config, repo_root))
-    return lockfile_path
+def _filesystem_paths(repo_root: Path, directories: list[Path]) -> list[str]:
+    """Return every non-hidden path below the target *directories* as repo-relative POSIX text.
+
+    Used outside git, where the README trees list the filesystem. Hidden and
+    tool-owned directories are pruned, matching what the tree renderer shows.
+    """
+    ignored = ignore_dir_names()
+    paths: list[str] = []
+    for directory in directories:
+        for current, dirnames, filenames in os.walk(directory):
+            dirnames[:] = [d for d in dirnames if d not in ignored and not d.startswith(".")]
+            base = Path(current).relative_to(repo_root)
+            paths.extend((base / name).as_posix() for name in (*dirnames, *filenames))
+    return paths
+
+
+def _settled_listing(
+    config: MapConfig,
+    repo_root: Path,
+    directories: list[Path],
+    tracked: set[str] | None,
+    created: set[str],
+) -> TrackedListing:
+    """Return the listing a real run sees once it has created the files of *created*.
+
+    Args:
+        config: Map configuration.
+        repo_root: Repository root.
+        directories: Target directories.
+        tracked: Git-tracked paths, or ``None`` outside git.
+        created: Repo-relative directories whose purpose file does not exist yet.
+    """
+    listing = listing_from_index(config, repo_root, directories, tracked)
+    if listing is None:
+        listing = TrackedListing.from_paths(repo_root, _filesystem_paths(repo_root, directories))
+    for rel in sorted(created):
+        if listing.node(rel):
+            purpose = f"{rel}/{config.file_name}"
+            listing.add(purpose)
+            listing.pending.add(purpose)
+    return listing
+
+
+def repair_directories(config: MapConfig, repo_root: Path, drift: list[DriftItem]) -> list[str]:
+    """Return the directories whose purpose file a real ``rrt docs map`` run would write.
+
+    A run that creates a purpose file renders every target a second time,
+    because the new file shows up in the tree of its own directory and of every
+    ancestor within ``tree_max_depth``. A parent whose block is current today
+    is rewritten by that pass, so it is absent from *drift* yet still changes.
+    This replays the pass without writing: it adds the files a run would create
+    to the listing, then compares each target's block with the file on disk.
+
+    Args:
+        config: Map configuration.
+        repo_root: Repository root.
+        drift: Result of :func:`detect_drift`.
+
+    Returns:
+        Sorted repo-relative directories; ``malformed-anchor`` files are never
+        included because the run skips them.
+    """
+    repairable = [item for item in drift if item.kind != MALFORMED_ANCHOR]
+    created = {item.directory for item in repairable if item.kind == "missing-file"}
+    writes = {item.directory for item in repairable}
+    if not created or config.on_conflict == "skip":
+        return sorted(writes)
+    directories = iter_target_directories(config, repo_root)
+    listing = _settled_listing(config, repo_root, directories, tracked_paths(repo_root), created)
+    for directory in directories:
+        rel = directory.relative_to(repo_root).as_posix()
+        if rel not in writes and _differs(directory, config, repo_root, listing):
+            writes.add(rel)
+    return sorted(writes)
+
+
+def _differs(directory: Path, config: MapConfig, repo_root: Path, listing: TrackedListing) -> bool:
+    """Return whether *directory*'s purpose file would change when rendered from *listing*.
+
+    A malformed file never differs: the run skips it.
+    """
+    expected = build_full_block(directory, config, repo_root, listing)
+    try:
+        actual = anchored_body(read_purpose_text(directory / config.file_name))
+    except ValueError:
+        return False
+    return actual != expected
+
+
+def legacy_lockfile(config: MapConfig, repo_root: Path) -> Path | None:
+    """Return the retired docs-map lock file when it is still on disk.
+
+    Args:
+        config: Map configuration; its ``lock_file`` names the file to look for.
+        repo_root: Repository root.
+
+    Returns:
+        The lock file path if it exists, otherwise ``None``.
+    """
+    path = docs_map_lock_path(repo_root, config.lock_file)
+    return path if path.exists() else None

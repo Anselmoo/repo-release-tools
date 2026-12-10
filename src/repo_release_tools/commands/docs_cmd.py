@@ -100,10 +100,20 @@ instead.
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO, TYPE_CHECKING
 
+from repo_release_tools.commands._check_fix import (
+    CheckFix,
+    add_json_flag,
+    emit_check_error,
+    emit_check_failure,
+    emit_check_ok,
+    json_stdout_guard,
+)
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.commands.docs_suggest import cmd_docs_suggest
@@ -132,6 +142,10 @@ from repo_release_tools.tools.platform import (
 )
 from repo_release_tools.tools.toc import parse_headings, render_toc
 from repo_release_tools.ui import DryRunPrinter, VerbosePrinter
+
+if TYPE_CHECKING:
+    from repo_release_tools.commands.docs_map_lock import DriftItem
+    from repo_release_tools.config import MapConfig
 
 # ---------------------------------------------------------------------------
 # Source-owned topic docs
@@ -1093,6 +1107,7 @@ class MapOptions:
     root: str
     dry_run: bool
     check: bool
+    json: bool = False
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> MapOptions:
@@ -1113,56 +1128,144 @@ class MapOptions:
             root=getattr(args, "root", "."),
             dry_run=getattr(args, "dry_run", False),
             check=getattr(args, "check", False),
+            json=getattr(args, "json", False),
         )
+
+
+def _warn_legacy_map_lock(p: DryRunPrinter, lock: Path | None, cwd: Path) -> None:
+    """Warn on stderr that a leftover docs-map lock file is ignored.
+
+    Args:
+        p: Printer used for the warning.
+        lock: Path returned by ``legacy_lockfile``, or ``None`` when absent.
+        cwd: Resolved project root; the lock is shown relative to it when it lies below it.
+    """
+    if lock is None:
+        return
+    shown = lock.relative_to(cwd).as_posix() if lock.is_relative_to(cwd) else lock.as_posix()
+    p.warn(f"{shown} is no longer used by rrt docs map; delete it.", stream=sys.stderr)
+
+
+def _map_check_fix(
+    opts: MapOptions, drift: list[DriftItem], map_cfg: MapConfig, repo_root: Path
+) -> CheckFix | None:
+    """Build the repair for a failing ``rrt docs map --check``.
+
+    A ``malformed-anchor`` item is not a repair target: ``rrt docs map`` skips
+    that file, so only a person can fix it. When nothing else drifted there is
+    no command to offer.
+
+    The files listed are those a real run writes, which can include a parent
+    whose own block is current: creating a child file changes the parent's tree.
+
+    Args:
+        opts: Parsed options; a non-default ``--root`` is repeated in the command.
+        drift: The drift items found; each names a directory whose purpose file changes.
+        map_cfg: Map configuration; names the purpose file.
+        repo_root: Resolved repository root.
+
+    Returns:
+        ``rrt docs map`` and the purpose files it rewrites, relative to the root,
+        or ``None`` when every item needs a manual repair.
+    """
+    from repo_release_tools.commands.docs_map_lock import (  # noqa: PLC0415
+        MALFORMED_ANCHOR,
+        repair_directories,
+    )
+
+    if all(item.kind == MALFORMED_ANCHOR for item in drift):
+        return None
+    command = "rrt docs map"
+    if opts.root != ".":
+        command += f" --root {shlex.quote(opts.root)}"
+    touches = [
+        f"{rel}/{map_cfg.file_name}" for rel in repair_directories(map_cfg, repo_root, drift)
+    ]
+    return CheckFix(command=command, touches=tuple(touches))
+
+
+def _drift_problem(item: DriftItem, file_name: str) -> str:
+    """Describe one drift item; a malformed anchor also names the manual repair."""
+    from repo_release_tools.commands.docs_map_lock import MALFORMED_ANCHOR  # noqa: PLC0415
+
+    problem = f"{item.kind}: {item.directory}"
+    if item.kind == MALFORMED_ANCHOR:
+        problem += f" (restore the end marker in {item.directory}/{file_name})"
+    return problem
+
+
+def _check_map(
+    p: DryRunPrinter, opts: MapOptions, map_cfg: MapConfig, cwd: Path, json_out: IO[str]
+) -> int:
+    """Compare the generated blocks with the files and report drift, the fix and JSON."""
+    from repo_release_tools.commands.docs_map_lock import detect_drift  # noqa: PLC0415
+
+    drift = detect_drift(map_cfg, cwd)
+    if not drift:
+        p.ok("docs map is up-to-date.")
+        emit_check_ok(p, check="docs-map", as_json=opts.json, json_out=json_out)
+        return 0
+    p.line(
+        f"docs map is stale: {len(drift)} drift item(s).",
+        ok=False,
+        stream=sys.stderr,
+    )
+    problems = [_drift_problem(item, map_cfg.file_name) for item in drift]
+    for problem in problems:
+        p.line(problem, ok=None, stream=sys.stderr)
+    emit_check_failure(
+        p,
+        check="docs-map",
+        problems=problems,
+        fix=_map_check_fix(opts, drift, map_cfg, cwd),
+        as_json=opts.json,
+        json_out=json_out,
+    )
+    return 1
 
 
 def _cmd_map(args: argparse.Namespace) -> int:
-    """Generate or check per-directory purpose docs via `rrt docs map`."""
+    """Generate or check per-directory purpose docs via `rrt docs map`.
+
+    With ``--check --json`` every human line goes to stderr and stdout carries
+    exactly one JSON object; ``--json`` has no effect without ``--check``.
+    """
+    as_json = bool(getattr(args, "json", False) and getattr(args, "check", False))
+    with json_stdout_guard(as_json) as json_out:
+        return _run_map(args, json_out)
+
+
+def _run_map(args: argparse.Namespace, json_out: IO[str]) -> int:
+    """Run :func:`_cmd_map`; ``json_out`` receives the ``--check --json`` object."""
     from repo_release_tools.commands.docs_map import generate  # noqa: PLC0415
-    from repo_release_tools.commands.docs_map_lock import (  # noqa: PLC0415
-        detect_drift,
-        refresh_lockfile,
-    )
+    from repo_release_tools.commands.docs_map_lock import legacy_lockfile  # noqa: PLC0415
 
     opts = MapOptions.from_args(args)
+    as_json = opts.json and opts.check
     # Resolve once at the boundary: the map helpers resolve the map root and
     # call ``relative_to(repo_root)``, which fails against a relative ``"."``.
     cwd = Path(opts.root).resolve()
-    docs_cfg = _config_for_cwd(cwd)
     p = DryRunPrinter(dry_run=opts.dry_run, verbose=opts.verbose)
+    try:
+        docs_cfg = _config_for_cwd(cwd)
+    except (FileNotFoundError, ValueError) as exc:
+        if not as_json:
+            raise
+        p.line(str(exc), ok=False, stream=sys.stderr)
+        emit_check_error(p, check="docs-map", message=str(exc), as_json=as_json, json_out=json_out)
+        return 1
 
     if docs_cfg.map is None:
-        p.line(
-            "[tool.rrt.docs.map] is not configured.",
-            ok=False,
-            stream=sys.stderr,
-        )
+        message = "[tool.rrt.docs.map] is not configured."
+        p.line(message, ok=False, stream=sys.stderr)
+        emit_check_error(p, check="docs-map", message=message, as_json=as_json, json_out=json_out)
         return 1
 
     map_cfg = docs_cfg.map
-    check: bool = opts.check
+    _warn_legacy_map_lock(p, legacy_lockfile(map_cfg, cwd), cwd)
 
-    if check:
-        drift = detect_drift(map_cfg, cwd)
-        if not drift:
-            p.ok("docs map is up-to-date.")
-            return 0
-        p.line(
-            f"docs map is stale: {len(drift)} drift item(s).",
-            ok=False,
-            stream=sys.stderr,
-        )
-        for item in drift:
-            p.line(
-                f"{item.kind}: {item.directory}",
-                ok=None,
-                stream=sys.stderr,
-            )
-        p.action(
-            "Run `rrt docs map` (or `rrt-hooks docs-map-update`) to refresh.",
-            stream=sys.stderr,
-        )
-        return 1
+    if opts.check:
+        return _check_map(p, opts, map_cfg, cwd, json_out)
 
     p.header(
         "Generating purpose docs",
@@ -1177,15 +1280,15 @@ def _cmd_map(args: argparse.Namespace) -> int:
     for r in results:
         counts[r.status] = counts.get(r.status, 0) + 1
         rel = r.file_path.relative_to(cwd).as_posix()
-        if p.dry_run:
+        if r.status == "malformed":
+            p.warn(
+                f"malformed-anchor: {rel} has no end marker; restore it by hand.",
+                stream=sys.stderr,
+            )
+        elif p.dry_run:
             p.would_write(rel, detail=r.status)
         else:
             p.action(f"{r.status}: {rel}")
-
-    if not p.dry_run:
-        lockfile = refresh_lockfile(map_cfg, cwd)
-        p.blank_line()
-        p.ok(f"Lockfile refreshed: {lockfile.relative_to(cwd)}")
 
     summary = ", ".join(f"{count} {status}" for status, count in sorted(counts.items()))
     p.footer(f"Done. {summary or 'no target directories'}")
@@ -1363,7 +1466,7 @@ def _add_docs_map_arguments(parser: argparse.ArgumentParser) -> None:
         "--check",
         action="store_true",
         default=False,
-        help="Fail if any directory's purpose doc disagrees with the lockfile.",
+        help="Fail if any directory's purpose doc differs from the generated block.",
     )
     parser.add_argument(
         "--root",
@@ -1371,7 +1474,8 @@ def _add_docs_map_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="PATH",
         help="Project root directory (default: current directory).",
     )
-    add_dry_run_flag(parser, verb="writing files or the lockfile")
+    add_json_flag(parser)
+    add_dry_run_flag(parser, verb="writing files")
 
 
 @register_command(name="docs", category=CommandCategory.READ, group=CommandGroup.REPO_HEALTH)

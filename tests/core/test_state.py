@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from repo_release_tools.state import (
+    LockReadError,
     _dict_to_toml,
     _toml_value,
     artifacts_lock_is_current,
@@ -14,7 +15,6 @@ from repo_release_tools.state import (
     build_artifacts_lock,
     build_health_lock,
     build_lock,
-    build_tree_lock,
     docs_lock_path,
     hash_content,
     hash_file,
@@ -165,6 +165,16 @@ class TestReadWriteLock:
         """Should return empty dict when file does not exist."""
         result = read_lock(tmp_path / "nonexistent.toml")
         assert result == {}
+
+    def test_read_lock_wraps_an_os_refusal_with_the_cause(self, tmp_path: Path) -> None:
+        """A directory in the lock's place raises LockReadError, not a bare OSError."""
+        lock = tmp_path / "a.toml"
+        lock.mkdir()
+        with pytest.raises(LockReadError) as excinfo:
+            read_lock(lock)
+        assert isinstance(excinfo.value.__cause__, IsADirectoryError)
+        assert excinfo.value.strerror == "Is a directory"
+        assert str(lock) in str(excinfo.value)
 
     def test_write_then_read_lock(self, tmp_path: Path) -> None:
         """Should round-trip data through write then read."""
@@ -388,36 +398,6 @@ class TestHealthLockPath:
         assert health_lock_path(tmp_path) == tmp_path / ".rrt" / "health.lock.toml"
 
 
-class TestBuildTreeLock:
-    """Test build_tree_lock."""
-
-    def test_structure(self) -> None:
-        """Should produce meta and snapshot sections."""
-        meta = {"entry_count": 42, "tree_hash": "sha256:abc"}
-        result = build_tree_lock(meta)
-        assert "meta" in result
-        assert "snapshot" in result
-        assert result["snapshot"]["entry_count"] == 42
-
-    def test_hash_stored(self) -> None:
-        """Should store the tree_hash verbatim."""
-        meta = {"entry_count": 10, "tree_hash": "sha256:xyz"}
-        result = build_tree_lock(meta)
-        assert result["snapshot"]["tree_hash"] == "sha256:xyz"
-
-    def test_ignored_count_optional(self) -> None:
-        """ignored_count is included when present."""
-        meta = {"entry_count": 5, "tree_hash": "sha256:abc", "ignored_count": 3}
-        result = build_tree_lock(meta)
-        assert result["snapshot"]["ignored_count"] == 3
-
-    def test_ignored_count_absent(self) -> None:
-        """ignored_count is absent when not provided."""
-        meta = {"entry_count": 5, "tree_hash": "sha256:abc"}
-        result = build_tree_lock(meta)
-        assert "ignored_count" not in result["snapshot"]
-
-
 class TestTreeLockIsCurrent:
     """Test tree_lock_is_current."""
 
@@ -425,7 +405,7 @@ class TestTreeLockIsCurrent:
         """Same hash as snapshot → no drift."""
         lock_path = tmp_path / "tree.lock.toml"
         meta = {"entry_count": 10, "tree_hash": "sha256:abc"}
-        write_lock(lock_path, build_tree_lock(meta))
+        write_lock(lock_path, {"snapshot": meta})
         ok, msgs = tree_lock_is_current(lock_path, meta)
         assert ok
         assert msgs == []
@@ -433,15 +413,15 @@ class TestTreeLockIsCurrent:
     def test_hash_changed(self, tmp_path: Path) -> None:
         """Different hash → drift detected."""
         lock_path = tmp_path / "tree.lock.toml"
-        write_lock(lock_path, build_tree_lock({"entry_count": 10, "tree_hash": "sha256:old"}))
+        write_lock(lock_path, {"snapshot": {"entry_count": 10, "tree_hash": "sha256:old"}})
         ok, msgs = tree_lock_is_current(lock_path, {"entry_count": 12, "tree_hash": "sha256:new"})
         assert not ok
         assert any("changed" in m for m in msgs)
 
     def test_hash_changed_counts_equal_reports_bullets(self, tmp_path: Path) -> None:
-        """When counts are equal but hashes differ, report bulleted hashes and suggestion."""
+        """When counts are equal but hashes differ, report bulleted hashes without a suggestion."""
         lock_path = tmp_path / "tree.lock.toml"
-        write_lock(lock_path, build_tree_lock({"entry_count": 10, "tree_hash": "sha256:oldhash"}))
+        write_lock(lock_path, {"snapshot": {"entry_count": 10, "tree_hash": "sha256:oldhash"}})
         ok, msgs = tree_lock_is_current(
             lock_path, {"entry_count": 10, "tree_hash": "sha256:newhash"}
         )
@@ -453,12 +433,12 @@ class TestTreeLockIsCurrent:
         assert "(Δ 0" in msg
         assert "  - snapshot hash: oldhash (sha256:oldhash)" in msg
         assert "  - current hash: newhash (sha256:newhash)" in msg
-        assert "run 'rrt tree --snapshot' to refresh" in msg
+        assert "suggestion" not in msg
 
     def test_hash_changed_counts_differ_reports_bullets(self, tmp_path: Path) -> None:
         """When counts differ, report was/now bullet and both hashes."""
         lock_path = tmp_path / "tree.lock.toml"
-        write_lock(lock_path, build_tree_lock({"entry_count": 7, "tree_hash": "sha256:old2"}))
+        write_lock(lock_path, {"snapshot": {"entry_count": 7, "tree_hash": "sha256:old2"}})
         ok, msgs = tree_lock_is_current(lock_path, {"entry_count": 9, "tree_hash": "sha256:new2"})
         assert not ok
         assert len(msgs) == 1

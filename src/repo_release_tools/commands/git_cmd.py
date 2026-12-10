@@ -25,6 +25,9 @@ summary first, followed by the details needed to act on the result.
   paths instead of failing on them.
 - `commits-since` lists commits in `<ref>..HEAD`; `--exclude` leaves out commits
   that only touch the given pathspecs, so a file that records HEAD can skip itself.
+- `generated` lists the paths rrt owns: tracked files matching
+  `[tool.rrt.git].generated`, the `.rrt/*.toml` state files and the docs-map
+  targets. `--json` prints one object with each path's source.
 
 ### Commit drafting
 
@@ -82,6 +85,7 @@ $ rrt git purge-cache --dry-run
 $ rrt git backport-from-target demo
 $ rrt git land feat/parser --restore-generated --dry-run
 $ rrt git commits-since v1.2.0 --exclude-generated --count
+$ rrt git generated --json
 ```
 
 ## Safety notes

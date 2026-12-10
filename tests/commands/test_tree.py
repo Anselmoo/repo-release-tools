@@ -215,7 +215,7 @@ def test_cmd_tree_gitignore_filtering_uses_git_check(
     (tmp_path / "keep.txt").write_text("keep", encoding="utf-8")
     (tmp_path / "ignored.txt").write_text("ignore", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(tree, "_resolve_git_root", lambda cwd: tmp_path)
+    monkeypatch.setattr(tree.git, "repository_root", lambda cwd: tmp_path)
     monkeypatch.setattr(
         tree,
         "_batch_ignored_by_git",
@@ -371,42 +371,6 @@ def test_register_exposes_inject_and_anchor_flags() -> None:
     )
     assert parsed.inject == "README.md"
     assert parsed.anchor == "my-tree"
-
-
-# ---------------------------------------------------------------------------
-# _resolve_git_root coverage
-# ---------------------------------------------------------------------------
-
-
-def test_resolve_git_root_returns_path_on_success(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Cover lines 181-182: success path when git returns a repo root."""
-    expected = tmp_path
-
-    def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(returncode=0, stdout=str(expected) + "\n")
-
-    monkeypatch.setattr(tree.subprocess, "run", fake_run)
-
-    result = tree._resolve_git_root(tmp_path)
-    assert result == expected
-
-
-def test_resolve_git_root_returns_none_on_empty_stdout(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Cover line 182 branch: raw is empty string after strip."""
-
-    def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(returncode=0, stdout="   ")
-
-    monkeypatch.setattr(tree.subprocess, "run", fake_run)
-
-    result = tree._resolve_git_root(tmp_path)
-    assert result is None
 
 
 # ---------------------------------------------------------------------------
@@ -751,7 +715,7 @@ def test_cmd_tree_silent_on_gitkeep_only_directories(
     (tmp_path / "src" / "mcp").mkdir(parents=True)
     (tmp_path / "src" / "mcp" / ".gitkeep").write_text("", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(tree, "_resolve_git_root", lambda cwd: tmp_path)
+    monkeypatch.setattr(tree.git, "repository_root", lambda cwd: tmp_path)
     monkeypatch.setattr(
         tree, "_batch_ignored_by_git", lambda paths_from_repo_root, repo_root: set()
     )
@@ -823,7 +787,7 @@ def test_cmd_tree_warns_on_truly_empty_directories(
     """Directories with no children at all warn — they cause local/CI drift."""
     (tmp_path / "src" / "icons").mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(tree, "_resolve_git_root", lambda cwd: tmp_path)
+    monkeypatch.setattr(tree.git, "repository_root", lambda cwd: tmp_path)
     monkeypatch.setattr(
         tree, "_batch_ignored_by_git", lambda paths_from_repo_root, repo_root: set()
     )
@@ -963,7 +927,7 @@ def test_batch_ignored_returns_nonempty_set_from_stdout(
     import subprocess as _sp
 
     def fake_run(cmd: object, **kw: object) -> SimpleNamespace:
-        return SimpleNamespace(returncode=0, stdout="dist/\nbuild/\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout=b"dist/\0build/\0", stderr=b"")
 
     monkeypatch.setattr(_sp, "run", fake_run)
     result = tree._batch_ignored_by_git(["dist/", "build/"], repo_root=tmp_path)
@@ -1003,7 +967,7 @@ def test_build_entries_rel_text_set_to_none_when_equal_repo_root(
     import subprocess as _sp
 
     def fake_run(cmd: object, **kw: object) -> SimpleNamespace:
-        return SimpleNamespace(returncode=1, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(_sp, "run", fake_run)
 
@@ -1112,21 +1076,16 @@ def test_canonical_entry_repr_none_children_omitted() -> None:
     assert "children" not in parsed[0]
 
 
-def test_canonical_entry_repr_stable_across_formats(tmp_path: Path) -> None:
-    """tree_hash in snapshot is stable regardless of --format flag used."""
-    import tomllib as _tomllib
-
+def test_snapshot_lock_is_stable_across_formats(tmp_path: Path) -> None:
+    """The snapshot lock content does not depend on the --format flag used."""
     (tmp_path / "a.txt").write_text("x", encoding="utf-8")
 
-    hashes: list[str] = []
+    contents: list[str] = []
     for fmt in ("classic", "ascii"):
         tree.cmd_tree(_args(root=str(tmp_path), snapshot=True, format=fmt))
-        lock_data = _tomllib.loads(
-            (tmp_path / ".rrt" / "tree.lock.toml").read_text(encoding="utf-8")
-        )
-        hashes.append(lock_data["snapshot"]["tree_hash"])
+        contents.append((tmp_path / ".rrt" / "tree.lock.toml").read_text(encoding="utf-8"))
 
-    assert hashes[0] == hashes[1]
+    assert contents[0] == contents[1]
 
 
 # ---------------------------------------------------------------------------
@@ -1142,7 +1101,7 @@ def test_cmd_tree_strict_empty_dirs_exits_nonzero(
     """--strict-empty-dirs returns exit 1 and names the offender when phantoms exist."""
     (tmp_path / "src" / "icons").mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(tree, "_resolve_git_root", lambda cwd: tmp_path)
+    monkeypatch.setattr(tree.git, "repository_root", lambda cwd: tmp_path)
     monkeypatch.setattr(
         tree, "_batch_ignored_by_git", lambda paths_from_repo_root, repo_root: set()
     )
@@ -1163,7 +1122,7 @@ def test_cmd_tree_strict_empty_dirs_passes_when_gitkept(
     (tmp_path / "src" / "mcp").mkdir(parents=True)
     (tmp_path / "src" / "mcp" / ".gitkeep").write_text("", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(tree, "_resolve_git_root", lambda cwd: tmp_path)
+    monkeypatch.setattr(tree.git, "repository_root", lambda cwd: tmp_path)
     monkeypatch.setattr(
         tree, "_batch_ignored_by_git", lambda paths_from_repo_root, repo_root: set()
     )
@@ -1182,7 +1141,7 @@ def test_cmd_tree_fix_empty_dirs_dry_run_yes_previews_gitkeep(
     target = tmp_path / "src" / "icons"
     target.mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(tree, "_resolve_git_root", lambda cwd: tmp_path)
+    monkeypatch.setattr(tree.git, "repository_root", lambda cwd: tmp_path)
     monkeypatch.setattr(
         tree, "_batch_ignored_by_git", lambda paths_from_repo_root, repo_root: set()
     )
@@ -1206,7 +1165,7 @@ def test_cmd_tree_fix_empty_dirs_yes_creates_gitkeep(
     target = tmp_path / "src" / "icons"
     target.mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(tree, "_resolve_git_root", lambda cwd: tmp_path)
+    monkeypatch.setattr(tree.git, "repository_root", lambda cwd: tmp_path)
     monkeypatch.setattr(
         tree, "_batch_ignored_by_git", lambda paths_from_repo_root, repo_root: set()
     )
@@ -1217,28 +1176,33 @@ def test_cmd_tree_fix_empty_dirs_yes_creates_gitkeep(
     assert (target / ".gitkeep").exists()
 
 
-def test_cmd_tree_snapshot_persists_phantom_empty_dirs_count(
+def test_cmd_tree_snapshot_omits_phantom_empty_dirs_but_warning_still_prints(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """build_tree_lock writes phantom_empty_dirs into [snapshot] for CI diagnosis."""
+    """The lock no longer records phantom dirs; the plain render still warns about them."""
     import tomllib as _tomllib
 
     (tmp_path / "src" / "icons").mkdir(parents=True)
     (tmp_path / "README.md").write_text("# x\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(tree, "_resolve_git_root", lambda cwd: tmp_path)
+    monkeypatch.setattr(tree.git, "repository_root", lambda cwd: tmp_path)
     monkeypatch.setattr(
         tree, "_batch_ignored_by_git", lambda paths_from_repo_root, repo_root: set()
     )
 
-    rc = tree.cmd_tree(_args(snapshot=True))
-
-    assert rc == 0
+    assert tree.cmd_tree(_args(snapshot=True)) == 0
     lock_data = _tomllib.loads(
         (tmp_path / ".rrt" / "tree.lock.toml").read_text(encoding="utf-8"),
     )
-    assert lock_data["snapshot"]["phantom_empty_dirs"] == ["src/icons"]
+    assert "phantom_empty_dirs" not in lock_data["snapshot"]
+    assert "ignored_count" not in lock_data["snapshot"]
+    assert "generated_at" not in lock_data["meta"]
+
+    capsys.readouterr()
+    assert tree.cmd_tree(_args()) == 0
+    assert "Empty directory detected: src/icons/" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
@@ -1415,7 +1379,7 @@ def test_cmd_tree_output_replays_warnings(
     (tmp_path / "src" / "empty_widget").mkdir(parents=True)
     (tmp_path / "README.md").write_text("x", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(tree, "_resolve_git_root", lambda cwd: tmp_path)
+    monkeypatch.setattr(tree.git, "repository_root", lambda cwd: tmp_path)
     monkeypatch.setattr(
         tree, "_batch_ignored_by_git", lambda paths_from_repo_root, repo_root: set()
     )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import pytest
@@ -865,6 +866,7 @@ def test_options_from_args_sparse_namespace_uses_defaults() -> None:
         check=False,
         strict=False,
         verbose=0,
+        json=False,
     )
 
 
@@ -877,6 +879,7 @@ def test_options_from_args_reads_explicit_values() -> None:
         check=True,
         strict=True,
         verbose=2,
+        json=True,
     )
 
     opts = doctor.Options.from_args(args)
@@ -888,6 +891,7 @@ def test_options_from_args_reads_explicit_values() -> None:
         check=True,
         strict=True,
         verbose=2,
+        json=True,
     )
 
 
@@ -1422,3 +1426,208 @@ def test_doctor_artifact_protection_stale_entry_warns_doctor(
     out = capsys.readouterr().out
     assert "ghost-job" in out
     assert "matching no scanned CI fetch" in out
+
+
+# ---------------------------------------------------------------------------
+# --check: fix hints and --json
+# ---------------------------------------------------------------------------
+
+_HEALTH_FIX = "Fix: rrt doctor --snapshot (rewrites: .rrt/health.lock.toml)"
+
+
+def _regressed_health(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Write a health baseline that is better than the real state, so --check regresses."""
+    from repo_release_tools.state import build_health_lock, write_lock
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(doctor, "load_or_autodetect_config", lambda _: _make_config(tmp_path))
+    lock_path = tmp_path / ".rrt" / "health.lock.toml"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    names = ("pre_commit", "lefthook", "husky", "workflows", "artifact_protection")
+    write_lock(lock_path, build_health_lock([{"name": n, "status": "ok"} for n in names]))
+
+
+def _json_args(**overrides: object) -> argparse.Namespace:
+    return argparse.Namespace(check=True, json=True, **overrides)
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_doctor_check_text_failure_prints_fix_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    _regressed_health(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert doctor.cmd_doctor(_args_snapshot(check=True, strict=strict)) == rc
+
+    err = capsys.readouterr().err
+    assert err.count("Fix:") == 1
+    assert _HEALTH_FIX in err
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_doctor_check_json_failure_is_one_object_and_keeps_exit_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    _regressed_health(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert doctor.cmd_doctor(_json_args(strict=strict)) == rc
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "health"
+    assert payload["ok"] is False
+    assert payload["problems"]
+    assert all("Health regression" in problem for problem in payload["problems"])
+    assert payload["fix"] == {
+        "command": "rrt doctor --snapshot",
+        "touches": [".rrt/health.lock.toml"],
+    }
+
+
+def test_doctor_check_json_pass_reports_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(doctor, "load_or_autodetect_config", lambda _: _make_config(tmp_path))
+    doctor.cmd_doctor(_args_snapshot(snapshot=True))
+    capsys.readouterr()
+
+    assert doctor.cmd_doctor(_json_args()) == 0
+
+    assert json.loads(capsys.readouterr().out) == {
+        "check": "health",
+        "ok": True,
+        "problems": [],
+        "fix": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("exc", "needle"),
+    [
+        (FileNotFoundError("no config"), "rrt"),
+        (ValueError("bad config"), "bad config"),
+        (RuntimeError("broken runtime"), "broken runtime"),
+        (ValueError("Missing [tool.rrt] table"), "tool.rrt"),
+    ],
+)
+def test_doctor_check_json_config_errors_emit_one_object(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exc: Exception,
+    needle: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def _boom(_: Path) -> RrtConfig:
+        raise exc
+
+    monkeypatch.setattr(doctor, "load_or_autodetect_config", _boom)
+
+    assert doctor.cmd_doctor(_json_args()) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "health"
+    assert payload["ok"] is False
+    assert payload["fix"] is None
+    assert needle in payload["problems"][0]
+
+
+def test_doctor_snapshot_with_check_and_json_emits_ok_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(doctor, "load_or_autodetect_config", lambda _: _make_config(tmp_path))
+
+    assert doctor.cmd_doctor(_json_args(snapshot=True)) == 0
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "check": "health",
+        "ok": True,
+        "problems": [],
+        "fix": None,
+    }
+    assert "Health snapshot written" in captured.err
+
+
+_CONFLICTED = "<<<<<<< HEAD\n[meta]\nschema = 2\n=======\n[meta]\nschema = 1\n>>>>>>> branch\n"
+
+
+def _conflicted_health_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(doctor, "load_or_autodetect_config", lambda _: _make_config(tmp_path))
+    lock_path = tmp_path / ".rrt" / "health.lock.toml"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text(_CONFLICTED, encoding="utf-8")
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_doctor_check_unreadable_lock_text_reports_fix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    _conflicted_health_lock(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert doctor.cmd_doctor(_args_snapshot(check=True, strict=strict)) == rc
+
+    err = capsys.readouterr().err
+    assert "Lock file .rrt/health.lock.toml is unreadable (merge conflict markers?)" in err
+    assert err.count("Fix:") == 1
+    assert _HEALTH_FIX in err
+
+
+def test_doctor_check_unreadable_lock_json_reports_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _conflicted_health_lock(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert doctor.cmd_doctor(_json_args(strict=True)) == 1
+
+    assert json.loads(capsys.readouterr().out) == {
+        "check": "health",
+        "ok": False,
+        "problems": ["Lock file .rrt/health.lock.toml is unreadable (merge conflict markers?)"],
+        "fix": {"command": "rrt doctor --snapshot", "touches": [".rrt/health.lock.toml"]},
+    }
+
+
+def test_doctor_snapshot_repairs_conflicted_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _conflicted_health_lock(tmp_path, monkeypatch)
+
+    assert doctor.cmd_doctor(_args_snapshot(snapshot=True)) == 0
+    assert doctor.cmd_doctor(_args_snapshot(check=True, strict=True)) == 0
+
+
+def test_doctor_check_lock_that_cannot_be_opened_is_one_json_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _conflicted_health_lock(tmp_path, monkeypatch)
+    lock = tmp_path / ".rrt" / "health.lock.toml"
+    lock.unlink()
+    lock.mkdir()
+    capsys.readouterr()
+
+    assert doctor.cmd_doctor(_json_args(strict=True)) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "health"
+    assert payload["fix"] is None
+    assert payload["problems"][0].startswith("Lock file .rrt/health.lock.toml cannot be read:")

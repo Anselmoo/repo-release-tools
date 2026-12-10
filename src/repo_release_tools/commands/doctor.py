@@ -226,6 +226,7 @@ main report so you can tell that rrt did not use an explicitly selected file.
 
 ```bash
 rrt doctor
+rrt doctor --check --json
 ```
 
 ## Caveats
@@ -235,6 +236,8 @@ rrt doctor
 - Feature-specific checks belong to their own surfaces: `rrt release check`,
     `rrt docs check`, and `rrt eol`.
 - A warning does not fail the command; only error-level findings do.
+- On a regression, `--check` prints a `Fix:` line naming the repair command and
+    the files it rewrites. With `--json`, stdout carries one JSON object instead.
 
 ## Related docs
 
@@ -251,6 +254,7 @@ import argparse
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 from repo_release_tools.changelog import (
     RST_UNRELEASED_PLACEHOLDER,
@@ -258,6 +262,17 @@ from repo_release_tools.changelog import (
     ChangelogFormat,
     detect_changelog_format,
     has_unreleased_section,
+)
+from repo_release_tools.commands._check_fix import (
+    LOCK_UNREADABLE_ERRORS,
+    CheckFix,
+    add_json_flag,
+    emit_check_error,
+    emit_check_failure,
+    emit_check_ok,
+    json_stdout_guard,
+    repo_relative,
+    report_unreadable_lock,
 )
 from repo_release_tools.commands._common import describe_config_load_error
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
@@ -627,6 +642,7 @@ class Options:
     check: bool
     strict: bool
     verbose: int
+    json: bool
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> Options:
@@ -646,6 +662,7 @@ class Options:
             check=getattr(args, "check", False),
             strict=getattr(args, "strict", False),
             verbose=getattr(args, "verbose", 0) or 0,
+            json=getattr(args, "json", False),
         )
 
 
@@ -696,9 +713,71 @@ def _render_doctor_report(
     return all_ok
 
 
+def _run_health_check(
+    p: VerbosePrinter,
+    root: Path,
+    check_results: list[dict[str, str]],
+    *,
+    strict: bool,
+    as_json: bool,
+    json_out: IO[str],
+) -> int:
+    """Compare ``check_results`` with the health lock and report regressions.
+
+    Advisory by default (exit 0); ``strict`` makes any regression exit 1. A
+    regression in either mode ends with the shared fix hint, or with one JSON
+    object when ``as_json`` is set.
+    """
+    lock_path = health_lock_path(root)
+    fix = CheckFix(command="rrt doctor --snapshot", touches=(repo_relative(lock_path, root),))
+    try:
+        current, regressions = health_lock_is_current(lock_path, check_results)
+    except LOCK_UNREADABLE_ERRORS as exc:
+        return report_unreadable_lock(
+            p,
+            check="health",
+            fix=fix,
+            strict=strict,
+            as_json=as_json,
+            error=exc,
+            json_out=json_out,
+        )
+    if current:
+        p.ok("No health regressions detected.")
+        emit_check_ok(p, check="health", as_json=as_json, json_out=json_out)
+        return 0
+    for msg in regressions:
+        p.warn(f"  {msg}")
+    if strict:
+        p.line("Health regressions detected (--strict mode).", ok=False, stream=sys.stderr)
+    else:
+        p.warn("Health regressions detected (advisory). Use --strict to block.")
+    emit_check_failure(
+        p,
+        check="health",
+        problems=regressions,
+        fix=fix,
+        as_json=as_json,
+        json_out=json_out,
+    )
+    return 1 if strict else 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
-    """Check the health of the rrt configuration."""
+    """Check the health of the rrt configuration.
+
+    With ``--check --json`` every human line goes to stderr and stdout carries
+    exactly one JSON object; ``--json`` has no effect in any other mode.
+    """
+    as_json = bool(getattr(args, "json", False) and getattr(args, "check", False))
+    with json_stdout_guard(as_json) as json_out:
+        return _cmd_doctor(args, json_out)
+
+
+def _cmd_doctor(args: argparse.Namespace, json_out: IO[str]) -> int:
+    """Run :func:`cmd_doctor`; ``json_out`` receives the ``--check --json`` object."""
     opts = Options.from_args(args)
+    as_json = opts.json and opts.check
     root = find_repo_root(Path.cwd())
     verbose = opts.verbose
 
@@ -706,7 +785,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         config = load_or_autodetect_config(root)
     except FileNotFoundError as exc:
         err = describe_config_load_error(exc, root, no_config_file_checked=iter_config_files(root))
-        VerbosePrinter(verbose=verbose).line(err.text, ok=False, stream=sys.stderr)
+        p = VerbosePrinter(verbose=verbose)
+        p.line(err.text, ok=False, stream=sys.stderr)
+        emit_check_error(p, check="health", message=err.text, as_json=as_json, json_out=json_out)
         return 1
     except (ValueError, RuntimeError) as exc:
         err = describe_config_load_error(exc, root)
@@ -716,6 +797,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             p.action(err.text, stream=sys.stderr)
         else:
             p.line(err.text, ok=False, stream=sys.stderr)
+        emit_check_error(p, check="health", message=err.text, as_json=as_json, json_out=json_out)
         return 1
 
     p = VerbosePrinter(verbose=verbose)
@@ -752,25 +834,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         lock_data = build_health_lock(check_results)
         write_lock(health_lock_path(root), lock_data)
         p.ok("Health snapshot written to .rrt/health.lock.toml")
+        emit_check_ok(p, check="health", as_json=as_json, json_out=json_out)
         return 0
 
     if opts.check:
-        current, regressions = health_lock_is_current(health_lock_path(root), check_results)
-        if current:
-            p.ok("No health regressions detected.")
-            return 0
-        for msg in regressions:
-            p.warn(f"  {msg}")
-        if opts.strict:
-            p.line("Health regressions detected (--strict mode).", ok=False, stream=sys.stderr)
-            p.line(
-                "Run `rrt doctor --snapshot` to update the health snapshot.",
-                ok=False,
-                stream=sys.stderr,
-            )
-            return 1
-        p.warn("Health regressions detected (advisory). Use --strict to block.")
-        return 0
+        return _run_health_check(
+            p,
+            root,
+            check_results,
+            strict=opts.strict,
+            as_json=as_json,
+            json_out=json_out,
+        )
 
     all_ok = _render_doctor_report(p, named_checks, config)
 
@@ -834,3 +909,4 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         default=False,
         help="With --check: exit 1 on any regression (default: advisory, exit 0).",
     )
+    add_json_flag(parser)

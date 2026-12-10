@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import os
 import re
+import secrets
+import stat
 import tomllib
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -147,12 +152,31 @@ def _short_hash(h: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+class LockReadError(OSError):
+    """A lock file that exists could not be opened or read.
+
+    Raised by :func:`read_lock` for a permission error, a directory in the
+    lock's place or any other operating-system refusal. Callers can tell a
+    lock they cannot read from an ``OSError`` raised elsewhere, such as while
+    hashing a target file. The original error is the ``__cause__``.
+    """
+
+
 def read_lock(lock_path: Path) -> dict[str, Any]:
-    """Read and parse a TOML lockfile; return an empty dict if missing."""
-    if not lock_path.exists():
-        return {}
-    with lock_path.open("rb") as fh:
-        return tomllib.load(fh)
+    """Read and parse a TOML lockfile; return an empty dict if missing.
+
+    Raises:
+        LockReadError: When the file exists but the operating system refuses to read it.
+        tomllib.TOMLDecodeError: When the content is not valid TOML.
+        UnicodeDecodeError: When the content is not valid UTF-8.
+    """
+    try:
+        if not lock_path.exists():
+            return {}
+        raw = lock_path.read_bytes()
+    except OSError as exc:
+        raise LockReadError(exc.errno, exc.strerror, str(lock_path)) from exc
+    return tomllib.loads(raw.decode("utf-8"))
 
 
 def write_lock(lock_path: Path, data: dict[str, Any]) -> None:
@@ -291,42 +315,270 @@ def health_lock_is_current(
     return (not regressions, regressions)
 
 
-def build_tree_lock(tree_meta: dict[str, Any]) -> dict[str, Any]:
-    """Construct a tree snapshot lock dict from tree metadata.
+TREE_LOCK_SCHEMA: int = 2
+"""Current ``.rrt/tree.lock.toml`` schema: a hash-ordered, volatile-free path list."""
 
-    *tree_meta* must contain ``entry_count`` (int) and ``tree_hash`` (str).
-    An optional ``ignored_count`` (int) is preserved when present.
+_TREE_LOCK_LISTING_LIMIT = 20
+
+
+def tree_lock_sort_key(path: str) -> tuple[str, str]:
+    """Return the ordering key of *path* inside the tree lock.
+
+    Lines are ordered by the SHA-256 of the UTF-8 path, so neighbouring
+    names such as ``notes/0002.md`` and ``notes/0003.md`` land far apart
+    and two branches adding them do not insert at the same spot. The path
+    itself is the tie-break, which keeps the order total.
+
+    Args:
+        path: Repository-relative tree entry; directories end in ``/``.
+
+    Returns:
+        ``(hexdigest, path)``.
     """
-    ts = now_utc()
-    snapshot: dict[str, Any] = {
-        "entry_count": tree_meta["entry_count"],
-        "tree_hash": tree_meta["tree_hash"],
-        "updated_at": ts,
+    return (hashlib.sha256(path.encode("utf-8")).hexdigest(), path)
+
+
+def tree_lock_leaves(paths: Iterable[str]) -> list[str]:
+    """Reduce *paths* to the leaves the tree lock stores.
+
+    A path is a leaf when no other path lies beneath it. Ancestor directories
+    are implied by their descendants, so the lock never lists them. Two
+    branches that delete different children of one directory then change
+    different lines, and a branch that removes a directory while another adds
+    a file below it does not leave a stale directory line behind. Files,
+    submodule gitlinks, ``--dirs-only`` leaf directories and directories cut
+    off by ``--max-depth`` are all leaves.
+
+    Snapshot, check, summary and the merge driver all use this one rule.
+
+    Args:
+        paths: Repository-relative tree entries; directories end in ``/``.
+
+    Returns:
+        The leaves, unique and in path order.
+    """
+    unique = set(paths)
+    ancestors = {
+        path[: index + 1]
+        for path in unique
+        for index, char in enumerate(path)
+        if char == "/" and index + 1 < len(path)
     }
-    if "ignored_count" in tree_meta:
-        snapshot["ignored_count"] = tree_meta["ignored_count"]
-    if "phantom_empty_dirs" in tree_meta:
-        snapshot["phantom_empty_dirs"] = tree_meta["phantom_empty_dirs"]
+    return sorted(unique - ancestors)
+
+
+def render_tree_lock(paths: Iterable[str]) -> str:
+    """Render the schema-2 tree lock for *paths* as deterministic TOML.
+
+    Paths are de-duplicated and ordered by :func:`tree_lock_sort_key`, then
+    written one per line so that concurrent branches merge line by line.
+    This is the single place that decides line order. The output
+    deliberately carries no timestamps, version, counts or hashes: it is a
+    pure function of the path set.
+
+    Args:
+        paths: Repository-relative tree entries; directories end in ``/``.
+            Pass leaves (see :func:`tree_lock_leaves`); this function writes
+            exactly what it is given.
+
+    Returns:
+        The lock text, ending in a single newline. An empty input renders
+        ``paths = []``.
+    """
+    entries = sorted(set(paths), key=tree_lock_sort_key)
+    lines = ["[meta]", f"schema = {TREE_LOCK_SCHEMA}", "", "[snapshot]"]
+    if entries:
+        lines.append("paths = [")
+        lines.extend(f"    {_toml_value(item)}," for item in entries)
+        lines.append("]")
+    else:
+        lines.append("paths = []")
+    return "\n".join(lines) + "\n"
+
+
+def write_tree_lock(lock_path: Path, paths: Iterable[str]) -> bool:
+    """Write the schema-2 tree lock for *paths* only when its content changed.
+
+    The existing file is compared after normalising CRLF line endings to LF,
+    so a checkout with converted line endings is not rewritten. Undecodable
+    bytes read as U+FFFD, so a damaged lock compares as different and is
+    rewritten instead of aborting the snapshot. The file is
+    always written with LF line endings. A write goes to a temporary file in
+    the same directory and replaces the lock with :func:`os.replace`, so a
+    crash or full disk never leaves a truncated lock behind. An existing
+    file keeps its permission bits.
+
+    Args:
+        lock_path: Destination of the lock; parent directories are created.
+        paths: Repository-relative tree entries.
+
+    Returns:
+        ``True`` when the file was written, ``False`` when it was already
+        up to date.
+
+    Raises:
+        OSError: The temporary file could not be written or moved into
+            place. The previous lock is left untouched.
+    """
+    content = render_tree_lock(paths)
+    if lock_path.exists():
+        existing = lock_path.read_bytes().decode("utf-8", errors="replace").replace("\r\n", "\n")
+        if existing == content:
+            return False
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    _replace_atomically(lock_path, content.encode("utf-8"))
+    return True
+
+
+def _replace_atomically(target: Path, data: bytes) -> None:
+    """Replace *target* with *data* via a same-directory temp file and :func:`os.replace`.
+
+    Args:
+        target: File to create or replace.
+        data: New file content.
+
+    Raises:
+        OSError: Writing or renaming failed; the temp file is removed and
+            *target* is left as it was.
+    """
+    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+    temp = target.with_name(f".{target.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        if mode is not None:
+            temp.chmod(mode)
+        os.replace(temp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temp.unlink()
+        raise
+
+
+def merge_tree_lock_paths(base: set[str], ours: set[str], theirs: set[str]) -> list[str]:
+    """Three-way merge the path sets of a tree lock.
+
+    A path survives when every side still has it, or when either side added
+    it relative to the base. A path one side deleted therefore stays
+    deleted, and a path both sides added appears once. An add/add merge
+    passes an empty *base*. Every input and the result are reduced to leaves
+    with :func:`tree_lock_leaves`, so a directory that gained a child on the
+    other side is not kept as a leaf of its own.
+
+    Args:
+        base: Paths in the common ancestor lock.
+        ours: Paths in the current branch's lock.
+        theirs: Paths in the merged-in branch's lock.
+
+    Returns:
+        The merged leaves, sorted and unique. Pass them to
+        :func:`render_tree_lock`, which applies the lock's own line order.
+    """
+    base, ours, theirs = (set(tree_lock_leaves(side)) for side in (base, ours, theirs))
+    return tree_lock_leaves((base & ours & theirs) | (ours - base) | (theirs - base))
+
+
+def tree_lock_is_legacy(data: dict[str, Any]) -> bool:
+    """Return whether parsed lock *data* predates schema 2 (``meta.schema`` missing or < 2)."""
+    meta = data.get("meta")
+    schema = meta.get("schema") if isinstance(meta, dict) else None
+    return not isinstance(schema, int) or schema < TREE_LOCK_SCHEMA
+
+
+def tree_lock_summary(data: dict[str, Any]) -> dict[str, Any]:
+    """Summarise parsed tree-lock *data* independent of its schema.
+
+    Args:
+        data: Result of :func:`read_lock` for the tree lock.
+
+    Returns:
+        A dict with ``schema`` (``2`` or higher as recorded, ``1`` for a
+        legacy lock, ``0`` for an empty dict), ``entry_count`` (``int`` or
+        ``None``), ``tree_hash`` (``str`` or ``None``) and ``paths``
+        (``list[str]`` in lock (hash) order for schema 2, otherwise ``None``).
+        For schema 2 the paths are reduced to leaves by
+        :func:`tree_lock_leaves`, so ``entry_count`` is the number of leaves.
+        The hash is derived from them in lock order and ignores file order.
+    """
+    if not data:
+        return {"schema": 0, "entry_count": None, "tree_hash": None, "paths": None}
+    snapshot = data.get("snapshot")
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    if tree_lock_is_legacy(data):
+        return {
+            "schema": 1,
+            "entry_count": snapshot.get("entry_count"),
+            "tree_hash": snapshot.get("tree_hash"),
+            "paths": None,
+        }
+    raw_paths = snapshot.get("paths")
+    if not isinstance(raw_paths, list):
+        return {
+            "schema": data["meta"]["schema"],
+            "entry_count": None,
+            "tree_hash": None,
+            "paths": None,
+        }
+    paths = sorted(tree_lock_leaves(str(item) for item in raw_paths), key=tree_lock_sort_key)
     return {
-        "meta": {
-            "generated_at": ts,
-            "rrt_version": __version__,
-        },
-        "snapshot": snapshot,
+        "schema": data["meta"]["schema"],
+        "entry_count": len(paths),
+        "tree_hash": hash_content("\n".join(paths)),
+        "paths": paths,
     }
+
+
+def _tree_lock_path_drift(locked: list[str], current: list[str]) -> list[str]:
+    """Return the schema-2 drift message for two path lists, or ``[]`` when equal."""
+    added = sorted(set(current) - set(locked))
+    removed = sorted(set(locked) - set(current))
+    if not added and not removed:
+        return []
+    listing = [f"  + {item}" for item in added] + [f"  - {item}" for item in removed]
+    lines = ["Tree structure changed since snapshot:", *listing[:_TREE_LOCK_LISTING_LIMIT]]
+    hidden = len(listing) - _TREE_LOCK_LISTING_LIMIT
+    if hidden > 0:
+        lines.append(f"  … and {hidden} more")
+    return ["\n".join(lines)]
 
 
 def tree_lock_is_current(
     lock_path: Path,
     tree_meta: dict[str, Any],
 ) -> tuple[bool, list[str]]:
-    """Compare current tree metadata against the tree lockfile.
+    """Compare the current tree against the tree lockfile.
+
+    A schema-2 lock is compared as a set of ``tree_meta["paths"]``; a legacy
+    lock is compared by ``tree_meta["tree_hash"]`` and ``entry_count`` (the
+    unfiltered walk). Both path lists are reduced to leaves first, so a lock
+    that still lists directory lines passes while its leaves are unchanged.
+    Line order and duplicate lines are not compared; the next
+    ``rrt tree --snapshot`` restores the canonical form.
+
+    Returns ``(is_current, list_of_drift_messages)``.
+    """
+    current = read_lock(lock_path)
+    if tree_lock_is_legacy(current):
+        return _legacy_tree_lock_is_current(current, tree_meta)
+    locked_paths = tree_lock_summary(current)["paths"]
+    if locked_paths is None:
+        return (False, ["Tree snapshot not found in lockfile"])
+    current_paths = tree_lock_leaves(str(p) for p in tree_meta["paths"])
+    drifted = _tree_lock_path_drift(locked_paths, current_paths)
+    return (not drifted, drifted)
+
+
+def _legacy_tree_lock_is_current(
+    current: dict[str, Any],
+    tree_meta: dict[str, Any],
+) -> tuple[bool, list[str]]:
+    """Compare *tree_meta* against a legacy (hash and count) tree lock.
 
     Drifts when the ``tree_hash`` differs from the snapshot.
 
     Returns ``(is_current, list_of_drift_messages)``.
     """
-    current = read_lock(lock_path)
     locked_snapshot: dict[str, Any] = current.get("snapshot", {})
 
     drifted: list[str] = []
@@ -342,18 +594,6 @@ def tree_lock_is_current(
         # Provide a clearer diagnostic when the snapshot hash differs.
         locked_count = locked_snapshot.get("entry_count", "?")
         new_count = tree_meta.get("entry_count", "?")
-
-        # Compare raw counts when available (integers). Fall back to
-        # conservative equality if types differ. This is diagnostic-message
-        # formatting, not the drift decision itself (already made above) —
-        # a malformed lock value (e.g. an object with a broken __eq__) must
-        # not prevent the drift from being reported, so the broad guard here
-        # is intentional; see test_state_exceptions.py for the pinned cases.
-        counts_equal = False
-        try:
-            counts_equal = locked_snapshot.get("entry_count") == tree_meta.get("entry_count")
-        except Exception:
-            counts_equal = False
 
         header = "Tree structure changed since snapshot:"
         # Compute numeric delta when both counts are integers; otherwise show '?'.
@@ -407,10 +647,6 @@ def tree_lock_is_current(
             f"  - snapshot hash: {locked_short} ({locked_hash})",
             f"  - current hash: {current_short} ({current_hash})",
         ]
-        if counts_equal:
-            # When counts are equal but hashes differ, offer a remediation hint.
-            message_lines.append("  - suggestion: run 'rrt tree --snapshot' to refresh")
-
         drifted.append("\n".join(message_lines))
 
     return (not drifted, drifted)
@@ -567,6 +803,35 @@ def artifacts_lock_is_current(
 # ---------------------------------------------------------------------------
 
 
+_TOML_NAMED_ESCAPES: dict[str, str] = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+}
+
+
+def _toml_string(value: str) -> str:
+    """Render *value* as a valid TOML basic string.
+
+    Backslash, double quote, newline, carriage return and tab use their named
+    escapes. Every other control character (below ``0x20`` or ``0x7f``) is
+    written as a four-digit hex Unicode escape, so the result always
+    round-trips through a TOML parser.
+    """
+    parts: list[str] = []
+    for char in value:
+        named = _TOML_NAMED_ESCAPES.get(char)
+        if named is not None:
+            parts.append(named)
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            parts.append(f"\\u{ord(char):04X}")
+        else:
+            parts.append(char)
+    return f'"{"".join(parts)}"'
+
+
 def _toml_value(v: Any) -> str:
     match v:
         case bool():
@@ -576,8 +841,7 @@ def _toml_value(v: Any) -> str:
         case float():
             return repr(v)
         case str():
-            escaped = v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-            return f'"{escaped}"'
+            return _toml_string(v)
         case list():
             items = ", ".join(_toml_value(i) for i in v)
             return f"[{items}]"

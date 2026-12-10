@@ -16,7 +16,7 @@ def test_short_hash_raises_returns_question() -> None:
     assert rstate._short_hash(cast(str, Bad())) == "?"
 
 
-def test_tree_lock_counts_equal_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tree_lock_uncomparable_count_still_reports_drift(monkeypatch: pytest.MonkeyPatch) -> None:
     class BadEq:
         def __eq__(self, other: object) -> bool:  # pragma: no cover - triggers exception
             raise RuntimeError("eq-bad")
@@ -80,26 +80,22 @@ def test_tree_lock_glyph_exception(monkeypatch: pytest.MonkeyPatch) -> None:
     assert any("Tree structure changed since snapshot" in m for m in drifted)
 
 
-def test_tree_lock_counts_equal_suggestion_appended(tmp_path: Path) -> None:
+def test_tree_lock_counts_equal_adds_no_suggestion_line(tmp_path: Path) -> None:
     # Write a snapshot where entry_count equals the current tree_meta but hashes differ
     lock_path = rstate.tree_lock_path(tmp_path)
-    rstate.write_lock(
-        lock_path, rstate.build_tree_lock({"entry_count": 5, "tree_hash": "sha256:old"})
-    )
+    rstate.write_lock(lock_path, {"snapshot": {"entry_count": 5, "tree_hash": "sha256:old"}})
 
     current, drifted = rstate.tree_lock_is_current(
         lock_path, {"entry_count": 5, "tree_hash": "sha256:new"}
     )
     assert not current
-    assert any("suggestion: run 'rrt tree --snapshot' to refresh" in m for m in drifted)
+    assert not any("suggestion" in m for m in drifted)
 
 
 def test_tree_lock_negative_delta_uses_down_glyph(tmp_path: Path) -> None:
     # Create a snapshot with a larger entry_count than the current tree
     lock_path = rstate.tree_lock_path(tmp_path)
-    rstate.write_lock(
-        lock_path, rstate.build_tree_lock({"entry_count": 5, "tree_hash": "sha256:old"})
-    )
+    rstate.write_lock(lock_path, {"snapshot": {"entry_count": 5, "tree_hash": "sha256:old"}})
 
     current, drifted = rstate.tree_lock_is_current(
         lock_path, {"entry_count": 3, "tree_hash": "sha256:new"}

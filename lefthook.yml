@@ -19,8 +19,8 @@ pre-commit:
       # Validates the active branch name against the project's branch policy.
       run: rrt-hooks pre-commit
     rrt-tree-auto-update:
-      # Auto-refreshes .rrt/tree.lock.toml and stages it when drift is detected.
-      run: rrt tree --check --strict || (rrt tree --snapshot && git add .rrt/tree.lock.toml)
+      # Refreshes .rrt/tree.lock.toml (writes only on change) and stages it.
+      run: rrt tree --snapshot && git add .rrt/tree.lock.toml
     rrt-doctor-auto-update:
       # Auto-refreshes .rrt/health.lock.toml and stages it when health drift is detected.
       run: rrt doctor --check --strict || (rrt doctor --snapshot && git add .rrt/health.lock.toml)

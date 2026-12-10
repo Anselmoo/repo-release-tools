@@ -10,11 +10,16 @@
   sync base.
 - `check-dirty-tree` exits non-zero when the worktree is dirty, which makes it
   useful for hooks and CI.
+- `generated` lists the paths rrt owns: tracked files matching
+  `[tool.rrt.git].generated`, the `.rrt/*.toml` state files, and the docs-map
+  targets. `--json` prints one object for scripts.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -27,12 +32,17 @@ from repo_release_tools.commands._git_shared import (
     split_generated_dirt,
     summarize_status,
 )
+from repo_release_tools.commands.docs_map import iter_target_directories
 from repo_release_tools.config import (
+    MapConfig,
+    is_missing_tool_rrt_error,
+    load_config,
     load_git_config,
     load_release_branch_templates,
     load_type_registry,
 )
 from repo_release_tools.conventions import TypeRegistry
+from repo_release_tools.state import rrt_dir
 from repo_release_tools.ui import GLYPHS, VerbosePrinter
 from repo_release_tools.workflow import git
 from repo_release_tools.workflow.hooks import (
@@ -62,6 +72,8 @@ GIT_SYNC_STATUS_EXAMPLES = "  $ rrt git sync-status\n  $ rrt git sync-status --b
 GIT_CHECK_DIRTY_TREE_EXAMPLES = """\
   $ rrt git check-dirty-tree
   $ rrt git check-dirty-tree --ignore-generated"""
+
+GIT_GENERATED_EXAMPLES = "  $ rrt git generated\n  $ rrt git generated --json"
 
 
 def describe_sync_relation(*, ahead: int, behind: int, base_ref: str | None) -> str:
@@ -597,6 +609,149 @@ def _check_dirty_tree_ignoring_generated(root: Path, *, verbose: int) -> int:
 
 
 @dataclass(frozen=True)
+class GeneratedOptions:
+    """Typed view of ``argparse.Namespace`` for ``rrt git generated``.
+
+    Attributes:
+        verbose: Verbosity level set by the global parser.
+        json: Print one JSON object instead of one path per line.
+    """
+
+    verbose: int
+    json: bool
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> GeneratedOptions:
+        """Build a :class:`GeneratedOptions` from a parsed ``argparse.Namespace``.
+
+        The getattr fallbacks absorb callers that pass a bare namespace
+        without the global ``verbose`` flag.
+        """
+        return cls(
+            verbose=getattr(args, "verbose", 0) or 0,
+            json=bool(getattr(args, "json", False)),
+        )
+
+
+def _load_generated_settings(root: Path) -> tuple[tuple[str, ...], MapConfig | None]:
+    """Return the ``[tool.rrt.git].generated`` patterns and the docs-map config of *root*.
+
+    A repository without an rrt config yields no patterns and no docs map.
+    Any other configuration error raises ``ValueError``.
+    """
+    try:
+        config = load_config(root)
+    except FileNotFoundError:
+        return (), None
+    except ValueError as exc:
+        if is_missing_tool_rrt_error(exc):
+            return (), None
+        raise ValueError(f"Failed to load rrt configuration: {exc}") from exc
+    return config.git.generated, config.docs.map if config.docs is not None else None
+
+
+def _lock_paths(root: Path) -> list[str]:
+    """Return the repo-relative ``.rrt/*.toml`` state files that exist under *root*."""
+    state_dir = rrt_dir(root)
+    if not state_dir.is_dir():
+        return []
+    return [
+        path.relative_to(root).as_posix() for path in state_dir.glob("*.toml") if path.is_file()
+    ]
+
+
+def _docs_map_paths(root: Path, map_config: MapConfig | None) -> list[str]:
+    """Return the repo-relative docs-map target files that exist under *root*."""
+    if map_config is None:
+        return []
+    targets = (
+        directory / map_config.file_name for directory in iter_target_directories(map_config, root)
+    )
+    return [target.relative_to(root).as_posix() for target in targets if target.is_file()]
+
+
+def collect_generated_paths(root: Path) -> tuple[tuple[str, ...], list[tuple[str, str]]]:
+    """Collect every rrt-owned path under *root* with the source that claims it.
+
+    Sources are tried in this order, and a path keeps the first one that
+    names it: ``git.generated`` (tracked files matching a configured
+    pattern), ``rrt-lock`` (``.rrt/*.toml``) and ``docs-map`` (existing
+    target files of ``[tool.rrt.docs.map]``).
+
+    Args:
+        root: Repository root.
+
+    Returns:
+        The configured patterns and the ``(path, source)`` pairs sorted by path.
+
+    Raises:
+        ValueError: When the rrt configuration is invalid.
+        RuntimeError: When git cannot list the tracked files.
+    """
+    patterns, map_config = _load_generated_settings(root)
+    by_source = (
+        ("git.generated", git.tracked_paths_matching(root, patterns)),
+        ("rrt-lock", _lock_paths(root)),
+        ("docs-map", _docs_map_paths(root, map_config)),
+    )
+    owners: dict[str, str] = {}
+    for source, paths in by_source:
+        for path in paths:
+            owners.setdefault(path, source)
+    return patterns, sorted(owners.items())
+
+
+def _write_paths(paths: list[str]) -> None:
+    """Write one path per line to stdout, even when a name is not valid UTF-8.
+
+    Names read from git carry ``surrogateescape`` code points, which a text
+    stream cannot encode. The bytes go straight to ``sys.stdout.buffer`` when
+    it exists; a stream without one gets the same bytes decoded with
+    ``replace`` so the write cannot raise.
+    """
+    sys.stdout.flush()
+    data = b"".join(os.fsencode(path) + b"\n" for path in paths)
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write(data)
+        buffer.flush()
+        return
+    sys.stdout.write(data.decode(sys.stdout.encoding or "utf-8", errors="replace"))
+
+
+def cmd_generated(args: argparse.Namespace) -> int:
+    """List the paths rrt owns: generated files, ``.rrt`` state and docs-map targets.
+
+    Text mode prints one repo-relative path per line. ``--json`` prints one
+    object with the configured ``patterns`` and a ``paths`` list of
+    ``{"path", "source"}`` entries. Exit 1 outside a git work tree or on a
+    configuration or git error.
+    """
+    opts = GeneratedOptions.from_args(args)
+    cwd = Path.cwd()
+    p = VerbosePrinter(verbose=opts.verbose)
+    found = git.repository_root(cwd)
+    if found is None:
+        p.line(f"{cwd} is not inside a Git work tree.", ok=False, stream=sys.stderr)
+        return 1
+    root = found.resolve()
+    try:
+        patterns, entries = collect_generated_paths(root)
+    except (RuntimeError, ValueError) as exc:
+        p.line(str(exc), ok=False, stream=sys.stderr)
+        return 1
+    if opts.json:
+        payload = {
+            "patterns": list(patterns),
+            "paths": [{"path": path, "source": source} for path, source in entries],
+        }
+        sys.stdout.write(json.dumps(payload) + "\n")
+    else:
+        _write_paths([path for path, _ in entries])
+    return 0
+
+
+@dataclass(frozen=True)
 class SyncStatusOptions:
     """Typed view of ``argparse.Namespace`` for ``rrt git sync-status``.
 
@@ -917,7 +1072,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
 
 def register_inspect(git_sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register status, diff, log, doctor, sync-status, and check-dirty-tree."""
+    """Register status, diff, log, doctor, sync-status, check-dirty-tree, and generated."""
     status_parser = git_sub.add_parser(
         "status",
         help="Show a compact branch and worktree status view.",
@@ -1028,3 +1183,19 @@ def register_inspect(git_sub: argparse._SubParsersAction[argparse.ArgumentParser
         help="Do not count paths matching [tool.rrt.git].generated as dirty; list them instead.",
     )
     dirty_parser.set_defaults(handler=cmd_check_dirty_tree)
+
+    generated_parser = git_sub.add_parser(
+        "generated",
+        help="List the paths rrt owns: generated files, .rrt state and docs-map targets.",
+        description=(
+            "List tracked files matching [tool.rrt.git].generated, the .rrt/*.toml state "
+            "files and the [tool.rrt.docs.map] target files, one repo-relative path per line."
+        ),
+        epilog=GIT_GENERATED_EXAMPLES,
+    )
+    generated_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print one JSON object with the patterns and each path's source.",
+    )
+    generated_parser.set_defaults(handler=cmd_generated)

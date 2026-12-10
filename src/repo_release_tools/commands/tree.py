@@ -55,6 +55,7 @@ rrt tree --format markdown --max-depth 3
 rrt tree --root src/repo_release_tools --dirs-only
 rrt tree --format markdown --inject README.md --anchor project-tree
 rrt tree --format markdown --inject README.md --anchor project-tree --dry-run
+rrt tree --check --strict --json
 ```
 
 ## Embedding a tree into a Markdown file
@@ -93,15 +94,43 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
 
 ## Caveats
 
-- Symlinked directories are listed but not recursively traversed.
+- A symlink is a leaf, whether or not its target exists. A tracked link to a
+    directory is listed as `link`, not `link/`, and is never traversed.
+    `--dirs-only` leaves symlinks to directories out.
+- A repo with a tracked symlink to a directory and a legacy hash lock shows
+    drift once. Run `rrt tree --snapshot` to clear it.
 - The root itself is not printed as a tree node; output begins with its
     children.
 - Rich formatting is optional and never required for baseline output.
+- `--snapshot` records only git-tracked paths (the index, so staged new
+    files count), and untracked or ignored files never appear in the lock.
+- The lock lists leaves only: a directory is implied by the paths beneath it
+    and has its own line only when nothing beneath it is recorded.
+- The lock holds paths in a stable hash order, not alphabetical, with no
+    timestamps. It is rewritten only when that list changes.
+- A merge conflict in `.rrt/tree.lock.toml` is resolved by re-running
+    `rrt tree --snapshot` on the merged tree and committing the result.
+- A lock in the legacy hash format still passes `--check`, with a hint to
+    migrate. `--snapshot` rewrites it as a path list.
+- Upgrading from the single-hash tree lock: run `rrt tree --snapshot` once
+    and commit the result. Old locks keep passing `rrt tree --check` until then.
+- Optional merge driver for local merges: add
+    `.rrt/tree.lock.toml merge=rrt-tree-lock` to `.gitattributes`. Then run
+    `git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"`.
+    Without `rrt-hooks` on `PATH`, use
+    `uvx --from repo-release-tools rrt-hooks lock-merge %O %A %B %P`.
+    Without that git config, git falls back to its normal text merge.
+- Migrate on the default branch first, then merge it into open branches.
+- `rrt docs map` no longer uses `.rrt/docs_map.lock.toml`. Delete a leftover
+    copy with `git rm`.
+- On drift, `--check` prints a `Fix:` line naming the repair command and the
+    files it rewrites. With `--json`, stdout carries one JSON object instead.
 
 ## Related docs
 
 - [Generated CLI reference](/repo-release-tools/commands/rrt-cli/)
 - [rrt git](/repo-release-tools/commands/git_cmd/)
+- [Hooks](/repo-release-tools/commands/hooks/) for the `rrt-tree-update` hook and merge driver setup
 """
 
 from __future__ import annotations
@@ -111,33 +140,55 @@ import gzip
 import importlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeAlias
+from typing import IO, Any, TypeAlias
 
+from repo_release_tools.commands._check_fix import (
+    LOCK_UNREADABLE_ERRORS,
+    CheckFix,
+    add_json_flag,
+    emit_check_error,
+    emit_check_failure,
+    emit_check_ok,
+    json_stdout_guard,
+    repo_relative,
+    report_unreadable_lock,
+)
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.state import (
-    build_tree_lock,
     hash_content,
     hash_file,
     now_utc,
+    read_lock,
     rrt_dir,
     tree_lock_is_current,
+    tree_lock_is_legacy,
+    tree_lock_leaves,
     tree_lock_path,
     tree_manifest_gz_path,
     tree_manifest_path,
-    write_lock,
+    write_tree_lock,
 )
+from repo_release_tools.tools.fs import is_real_dir
 from repo_release_tools.tools.inject import (
     ANCHOR_END_TOKEN,
     ANCHOR_START_TOKEN,
     replace_anchored_block,
 )
 from repo_release_tools.ui import GLYPHS, IS_LEGACY_TERMINAL, DryRunPrinter
+from repo_release_tools.workflow import git
+
+_LEGACY_LOCK_HINT = (
+    "Lock uses the legacy format; run 'rrt tree --snapshot' to migrate to the mergeable format."
+)
+
+_GIT_LS_FILES_FAILED = "git ls-files failed; lock uses the filesystem walk"
 
 _TREE_FALLBACK_IGNORE_DIR_NAMES: frozenset[str] = frozenset(
     {
@@ -219,21 +270,6 @@ def _canonical_entry_repr(entries: list[TreeEntry]) -> str:
     return json.dumps(_to_list(entries), sort_keys=True, separators=(",", ":"))
 
 
-def _resolve_git_root(cwd: Path) -> Path | None:
-    """Return repository root when *cwd* is inside a git work tree."""
-    result = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        return None
-    raw = result.stdout.strip()
-    return Path(raw) if raw else None
-
-
 def _is_ignored_by_git(path_from_repo_root: str, *, repo_root: Path) -> bool:
     """Return whether a path is ignored according to current git ignore semantics."""
     result = subprocess.run(
@@ -249,36 +285,34 @@ def _is_ignored_by_git(path_from_repo_root: str, *, repo_root: Path) -> bool:
 def _batch_ignored_by_git(paths_from_repo_root: list[str], *, repo_root: Path) -> set[str]:
     """Return ignored paths for *paths_from_repo_root* via one git invocation.
 
-    Uses ``git check-ignore --stdin`` to avoid one subprocess per file.
-    Returns an empty set when no paths are ignored or when git reports no
-    matches. Other non-zero return codes are treated conservatively as
-    "no ignored paths" for this pass.
+    Uses ``git check-ignore -z --stdin`` to avoid one subprocess per file. Names
+    travel as NUL-separated bytes (``os.fsencode`` in, ``os.fsdecode`` out), so
+    a non-UTF-8 name reaches git intact and git never C-quotes a non-ASCII name
+    in its answer. Returns an empty set when no paths are ignored or when git
+    reports no matches. Other non-zero return codes are treated conservatively
+    as "no ignored paths" for this pass.
     """
     if not paths_from_repo_root:
         return set()
 
-    payload = "\n".join(paths_from_repo_root)
-    if payload:
-        payload += "\n"
-
+    payload = b"".join(os.fsencode(path) + b"\0" for path in paths_from_repo_root)
     result = subprocess.run(
-        ["git", "check-ignore", "--stdin"],
+        ["git", "check-ignore", "-z", "--stdin"],
         cwd=repo_root,
         input=payload,
         capture_output=True,
-        text=True,
         check=False,
     )
     if result.returncode not in (0, 1):
         return set()
 
-    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+    return {os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
 
 
 def _sorted_children(path: Path) -> list[Path]:
-    """Return deterministic children (dirs first, then files)."""
+    """Return deterministic children (real directories first, then files and symlinks)."""
     items = sorted(path.iterdir(), key=lambda p: p.name.lower())
-    return sorted(items, key=lambda p: (not p.is_dir(), p.name.lower()))
+    return sorted(items, key=lambda p: (not is_real_dir(p), p.name.lower()))
 
 
 def _render_ascii_tree(entries: list[TreeEntry]) -> str:
@@ -454,6 +488,131 @@ def render_tree_content(
             return GLYPHS.tree.render(entries), None
 
 
+def _flatten_lock_paths(entries: list[TreeEntry], prefix: str = "") -> list[str]:
+    """Flatten *entries* to root-relative POSIX paths; directories end with ``/``."""
+    flat: list[str] = []
+    for name, is_dir, children in entries:
+        rel = f"{prefix}{name}"
+        if is_dir:
+            flat.append(f"{rel}/")
+            flat.extend(_flatten_lock_paths(children or [], f"{rel}/"))
+        else:
+            flat.append(rel)
+    return flat
+
+
+def _tracked_directories(tracked: set[str]) -> set[str]:
+    """Return every ancestor directory of the *tracked* paths (no trailing slash)."""
+    directories: set[str] = set()
+    for item in tracked:
+        parent = item.rpartition("/")[0]
+        while parent and parent not in directories:
+            directories.add(parent)
+            parent = parent.rpartition("/")[0]
+    return directories
+
+
+def _encodable_paths(paths: list[str], warnings: list[str] | None) -> list[str]:
+    """Drop *paths* that cannot be encoded as UTF-8, recording the skipped count in *warnings*."""
+    kept: list[str] = []
+    for path in paths:
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError:
+            continue
+        kept.append(path)
+    skipped = len(paths) - len(kept)
+    if skipped and warnings is not None:
+        warnings.append(
+            f"Skipped {skipped} path(s) with non-UTF-8 names; "
+            "they cannot be stored in the tree lock."
+        )
+    return kept
+
+
+def _filter_tracked(
+    flat: list[str], *, root: Path, repo_root: Path, tracked: set[str]
+) -> list[str]:
+    """Keep the *flat* paths that are tracked, or directories holding a tracked path.
+
+    Returns *flat* unchanged when *root* lies outside *repo_root*.
+    """
+    try:
+        base = root.relative_to(repo_root).as_posix()
+    except ValueError:
+        return flat
+    base_prefix = "" if base in ("", ".") else f"{base}/"
+    tracked_dirs = _tracked_directories(tracked)
+
+    def keep(path: str) -> bool:
+        if path.endswith("/"):
+            repo_rel = f"{base_prefix}{path[:-1]}"
+            return repo_rel in tracked or repo_rel in tracked_dirs
+        return f"{base_prefix}{path}" in tracked
+
+    return [path for path in flat if keep(path)]
+
+
+def _lock_paths(
+    entries: list[TreeEntry],
+    *,
+    root: Path,
+    repo_root: Path | None,
+    tracked: set[str] | None,
+    warnings: list[str] | None = None,
+) -> list[str]:
+    """Flatten the walk to the root-relative path list stored in the tree lock.
+
+    Paths are POSIX-style and directories end with ``/``. With *tracked* given,
+    a file is kept only when its repository-relative path is tracked, and a
+    directory only when it is itself tracked (a gitlink) or contains a tracked
+    path, so untracked and ignored files never reach the lock. Without
+    *tracked* (no git, or git failed) every walked entry is kept. Paths that
+    cannot be encoded as UTF-8 (non-UTF-8 file names) are always dropped,
+    because they cannot be written to a TOML lock. The survivors are reduced to
+    leaves by :func:`~repo_release_tools.state.tree_lock_leaves`, so ancestor
+    directories are implied and never listed.
+
+    Args:
+        entries: The walked tree model.
+        root: The traversal root the paths are relative to.
+        repo_root: Git work-tree root, or ``None`` outside git.
+        tracked: Repository-relative tracked paths from the git index, or ``None``.
+        warnings: Collects one message naming how many non-UTF-8 paths were skipped.
+
+    Returns:
+        The kept leaves in path order.
+    """
+    flat = _flatten_lock_paths(entries)
+    if tracked is not None and repo_root is not None:
+        flat = _filter_tracked(flat, root=root, repo_root=repo_root, tracked=tracked)
+    return tree_lock_leaves(_encodable_paths(flat, warnings))
+
+
+def _collect_lock_paths(
+    entries: list[TreeEntry], root: Path, repo_root: Path | None, warnings: list[str]
+) -> list[str]:
+    """Read the git index and return the lock paths for a snapshot or a check.
+
+    The index is read here and only here, so plain rendering and ``--inject``
+    never pay for it.
+
+    Args:
+        entries: The walked tree model.
+        root: The traversal root.
+        repo_root: Git work-tree root, or ``None`` outside git.
+        warnings: Receives a message when ``git ls-files`` failed and, through
+            :func:`_lock_paths`, one for skipped non-UTF-8 names.
+
+    Returns:
+        The leaf paths stored in the tree lock.
+    """
+    tracked = git.tracked_paths(repo_root) if repo_root is not None else None
+    if repo_root is not None and tracked is None:
+        warnings.append(_GIT_LS_FILES_FAILED)
+    return _lock_paths(entries, root=root, repo_root=repo_root, tracked=tracked, warnings=warnings)
+
+
 def _entry_count(entries: list[TreeEntry]) -> int:
     """Count all rendered entries recursively."""
     total = 0
@@ -527,14 +686,13 @@ def _build_entries(
         if rel_text is not None and ignore_cache.get(rel_text, False):
             continue
 
-        is_dir = child.is_dir()
-        is_symlink = child.is_symlink()
+        is_dir = is_real_dir(child)
 
         if dirs_only and not is_dir:
             continue
 
         child_nodes: list[TreeEntry] | None = None
-        if is_dir and not is_symlink and (max_depth is None or depth < max_depth):
+        if is_dir and (max_depth is None or depth < max_depth):
             child_nodes = _build_entries(
                 child,
                 root=root,
@@ -882,18 +1040,50 @@ def _report_tree_check_result(
     *,
     drifted: list[str],
     strict: bool,
+    fix: CheckFix,
+    as_json: bool,
+    json_out: IO[str],
 ) -> int:
-    """Print tree drift messages and return the appropriate exit code."""
+    """Print tree drift messages, the fix hint or JSON object, and return the exit code."""
     for msg in drifted:
         printer.warn(f"  {msg}")
     if strict:
         printer.line("Tree structure drift detected (--strict mode).", ok=False, stream=sys.stderr)
-        printer.line(
-            "Run `rrt tree --snapshot` to update the snapshot.", ok=False, stream=sys.stderr
-        )
-        return 1
-    printer.warn("Tree structure drift detected (advisory). Use --strict to block.")
-    return 0
+    else:
+        printer.warn("Tree structure drift detected (advisory). Use --strict to block.")
+    emit_check_failure(
+        printer, check="tree", problems=drifted, fix=fix, as_json=as_json, json_out=json_out
+    )
+    return 1 if strict else 0
+
+
+def _tree_error(printer: DryRunPrinter, message: str, *, as_json: bool, json_out: IO[str]) -> int:
+    """Print ``message`` as an error, mirror it as JSON when asked, and return exit code 1."""
+    printer.line(message, ok=False, stream=sys.stderr)
+    emit_check_error(printer, check="tree", message=message, as_json=as_json, json_out=json_out)
+    return 1
+
+
+def _tree_check_fix(
+    opts: Options, *, root_input: str, root: Path, repo_root: Path | None
+) -> CheckFix:
+    """Build the repair for a failing ``rrt tree --check``.
+
+    The lock lists exactly the paths the scan options select, so the command
+    repeats every option that changes the scan; otherwise ``--snapshot`` would
+    write a different lock than the one ``--check`` compares against.
+    """
+    parts = ["rrt tree --snapshot"]
+    if root_input != ".":
+        parts.append(f"--root {shlex.quote(root_input)}")
+    if opts.max_depth is not None:
+        parts.append(f"--max-depth {opts.max_depth}")
+    if opts.dirs_only:
+        parts.append("--dirs-only")
+    if opts.show_hidden:
+        parts.append("--show-hidden")
+    lock = repo_relative(tree_lock_path(root), repo_root if repo_root is not None else root)
+    return CheckFix(command=" ".join(parts), touches=(lock,))
 
 
 def _inject_rendered_tree(
@@ -962,6 +1152,7 @@ class Options:
     manifest: bool
     compressed: bool
     output: str | None
+    json: bool
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> Options:
@@ -1013,12 +1204,25 @@ class Options:
             manifest=getattr(args, "manifest", False),
             compressed=getattr(args, "compressed", False),
             output=getattr(args, "output", None),
+            json=getattr(args, "json", False),
         )
 
 
 def cmd_tree(args: argparse.Namespace) -> int:
-    """Render a project tree from the selected root."""
+    """Render a project tree from the selected root.
+
+    With ``--check --json`` every human line goes to stderr and stdout carries
+    exactly one JSON object; ``--json`` has no effect in any other mode.
+    """
+    as_json = bool(getattr(args, "json", False) and getattr(args, "check", False))
+    with json_stdout_guard(as_json) as json_out:
+        return _cmd_tree(args, json_out)
+
+
+def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
+    """Run :func:`cmd_tree`; ``json_out`` receives the ``--check --json`` object."""
     opts = Options.from_args(args)
+    as_json = opts.json and opts.check
     verbose: int = opts.verbose
     p = DryRunPrinter(opts.dry_run, verbose=verbose)
 
@@ -1026,26 +1230,25 @@ def cmd_tree(args: argparse.Namespace) -> int:
     anchor_id: str | None = opts.anchor
 
     if bool(inject_file) != bool(anchor_id):
-        p.line(
-            "--inject and --anchor must be used together.",
-            ok=False,
-            stream=sys.stderr,
+        return _tree_error(
+            p, "--inject and --anchor must be used together.", as_json=as_json, json_out=json_out
         )
-        return 1
 
     # The positional `path` argument, when given, takes precedence over `--root`.
     positional_path: str | None = opts.path
     root_input = positional_path if positional_path else opts.root
     root = Path(root_input).resolve()
     if not root.exists():
-        p.line(f"Root path does not exist: {root}", ok=False, stream=sys.stderr)
-        return 1
+        return _tree_error(
+            p, f"Root path does not exist: {root}", as_json=as_json, json_out=json_out
+        )
     if not root.is_dir():
-        p.line(f"Root path is not a directory: {root}", ok=False, stream=sys.stderr)
-        return 1
+        return _tree_error(
+            p, f"Root path is not a directory: {root}", as_json=as_json, json_out=json_out
+        )
 
     p.verbose_line(f"tree: {root}", level=1)
-    repo_root = _resolve_git_root(root)
+    repo_root = git.repository_root(root)
     ignore_cache: dict[str, bool] = {}
     warnings: list[str] = []
 
@@ -1068,7 +1271,7 @@ def cmd_tree(args: argparse.Namespace) -> int:
     if do_fix_empty_dirs:
         from repo_release_tools.commands._tree_fix import fix_empty_dirs
 
-        return fix_empty_dirs(
+        rc = fix_empty_dirs(
             root,
             phantom_empty_dirs,
             printer=p,
@@ -1076,6 +1279,17 @@ def cmd_tree(args: argparse.Namespace) -> int:
             assume_yes=opts.yes,
             auto_resolve=opts.auto_resolve,
         )
+        if rc == 0:
+            emit_check_ok(p, check="tree", as_json=as_json, json_out=json_out)
+        else:
+            emit_check_error(
+                p,
+                check="tree",
+                message=f"--fix-empty-dirs exited with status {rc}.",
+                as_json=as_json,
+                json_out=json_out,
+            )
+        return rc
 
     fmt = opts.format
     absolute_paths: bool = opts.absolute
@@ -1084,12 +1298,16 @@ def cmd_tree(args: argparse.Namespace) -> int:
         p.warn(render_warning)
 
     entry_count = _entry_count(entries)
-    ignored_count = sum(ignore_cache.values())
+    do_snapshot: bool = opts.snapshot
+    do_check: bool = opts.check
+    lock_warnings: list[str] = []
+    lock_paths: list[str] = []
+    if do_snapshot or do_check:
+        lock_paths = _collect_lock_paths(entries, root, repo_root, lock_warnings)
     tree_meta = {
         "entry_count": entry_count,
         "tree_hash": hash_content(_canonical_entry_repr(entries)),
-        "ignored_count": ignored_count,
-        "phantom_empty_dirs": [str(d) for d in phantom_empty_dirs],
+        "paths": lock_paths,
     }
 
     strict_empty: bool = opts.strict_empty_dirs
@@ -1101,10 +1319,16 @@ def cmd_tree(args: argparse.Namespace) -> int:
             "or remove the directories.",
             ok=False,
         )
+        emit_check_error(
+            p,
+            check="tree",
+            message="Phantom empty directories (untrackable by git): "
+            + ", ".join(f"{path}/" for path in phantom_empty_dirs),
+            as_json=as_json,
+            json_out=json_out,
+        )
         return 1
 
-    do_snapshot: bool = opts.snapshot
-    do_check: bool = opts.check
     strict: bool = opts.strict
     do_manifest: bool = opts.manifest
     do_compressed: bool = opts.compressed
@@ -1123,21 +1347,55 @@ def cmd_tree(args: argparse.Namespace) -> int:
         if not do_snapshot and not do_check:
             return 0
 
+    if do_snapshot or do_check:
+        for message in lock_warnings:
+            p.warn(message)
+
     if do_snapshot:
-        lock_data = build_tree_lock(tree_meta)
-        write_lock(tree_lock_path(root), lock_data)
-        p.ok(f"Tree snapshot written to .rrt/tree.lock.toml ({entry_count} entries)")
+        wrote = write_tree_lock(tree_lock_path(root), lock_paths)
+        count = len(lock_paths)
+        if wrote:
+            p.ok(f"Tree snapshot written to .rrt/tree.lock.toml ({count} entries)")
+        else:
+            p.ok(f"Tree snapshot already up to date ({count} entries)")
+        emit_check_ok(p, check="tree", as_json=as_json, json_out=json_out)
         return 0
 
     if do_check:
-        current, drifted = tree_lock_is_current(tree_lock_path(root), tree_meta)
+        lock_file = tree_lock_path(root)
+        fix = _tree_check_fix(opts, root_input=root_input, root=root, repo_root=repo_root)
+        try:
+            legacy = tree_lock_is_legacy(read_lock(lock_file))
+            current, drifted = tree_lock_is_current(lock_file, tree_meta)
+        except LOCK_UNREADABLE_ERRORS as exc:
+            return report_unreadable_lock(
+                p,
+                check="tree",
+                fix=fix,
+                strict=strict,
+                as_json=as_json,
+                error=exc,
+                json_out=json_out,
+            )
         if current:
             p.ok("No tree structure drift detected.")
+            if legacy:
+                p.line(_LEGACY_LOCK_HINT)
+            emit_check_ok(p, check="tree", as_json=as_json, json_out=json_out)
             return 0
 
-        _append_manifest_diff_summary(drifted, root, entries, warnings)
+        if legacy:
+            _append_manifest_diff_summary(drifted, root, entries, warnings)
+            p.line(_LEGACY_LOCK_HINT)
 
-        return _report_tree_check_result(p, drifted=drifted, strict=strict)
+        return _report_tree_check_result(
+            p,
+            drifted=drifted,
+            strict=strict,
+            fix=fix,
+            as_json=as_json,
+            json_out=json_out,
+        )
 
     # --- inject mode: replace anchored block in a target file ---
     if inject_file and anchor_id:
@@ -1273,6 +1531,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         default=False,
         help="Compare current tree against .rrt/tree.lock.toml and report structural drift.",
     )
+    add_json_flag(parser)
     parser.add_argument(
         "--manifest",
         action="store_true",

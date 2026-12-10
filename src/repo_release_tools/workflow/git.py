@@ -115,10 +115,11 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 from __future__ import annotations
 
 import datetime as dt
+import os
 import posixpath
 import re
 import subprocess
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -229,6 +230,98 @@ def capture_checked(cmd: list[str], cwd: Path) -> str:
         detail = f": {detail_text}" if detail_text else ""
         raise RuntimeError(f"{label} failed (exit {result.returncode}){detail}")
     return result.stdout.strip()
+
+
+def _ls_files_z(repo_root: Path, pathspecs: Sequence[str] = ()) -> list[str]:
+    """Run ``git ls-files -z --cached`` in *repo_root* and return the names it prints.
+
+    Names are decoded with the filesystem encoding and ``surrogateescape``, so
+    they compare equal to the names a directory walk yields, even when a name
+    is not valid UTF-8. *pathspecs*, when given, limit the listing.
+
+    Raises:
+        RuntimeError: When git is unavailable or ``git ls-files`` fails.
+    """
+    cmd = ["git", "ls-files", "-z", "--cached"]
+    if pathspecs:
+        cmd += ["--", *pathspecs]
+    try:
+        result = subprocess.run(cmd, cwd=repo_root, capture_output=True, check=False)
+    except OSError as exc:
+        raise RuntimeError(f"git ls-files could not run: {exc}") from exc
+    if result.returncode != 0:
+        detail = os.fsdecode(result.stderr).strip()
+        raise RuntimeError(f"git ls-files failed: {detail}")
+    return [os.fsdecode(item) for item in result.stdout.split(b"\0") if item]
+
+
+def tracked_paths(repo_root: Path) -> set[str] | None:
+    """Return every path in the git index, relative to *repo_root* with ``/`` separators.
+
+    Reads ``git ls-files -z --cached``, so staged new files count as tracked
+    while untracked and ignored files do not. Submodules appear as a single
+    path (the gitlink). Names are decoded with the filesystem encoding and
+    ``surrogateescape``, so they compare equal to the names a directory walk
+    yields, even when a name is not valid UTF-8.
+
+    Args:
+        repo_root: Repository root to run git in.
+
+    Returns:
+        The set of indexed paths, or ``None`` when git is unavailable or the
+        command fails (for example outside a work tree).
+    """
+    try:
+        return set(_ls_files_z(repo_root))
+    except RuntimeError:
+        return None
+
+
+def tracked_paths_matching(repo_root: Path, patterns: Iterable[str]) -> list[str]:
+    """Return the indexed paths matched by ``[tool.rrt.git].generated`` *patterns*.
+
+    Runs ``git ls-files -z --cached`` with the pathspecs from
+    :func:`generated_pathspecs`, so a pattern matches here exactly as it does
+    for ``check-dirty-tree``. Untracked and ignored files never appear. An
+    empty *patterns* list returns ``[]`` without running git, because an empty
+    pathspec list would otherwise match every tracked file.
+
+    Args:
+        repo_root: Repository root to run git in.
+        patterns: Git glob patterns, anchored at the repository root.
+
+    Returns:
+        Sorted repo-relative paths with ``/`` separators.
+
+    Raises:
+        RuntimeError: When git is unavailable or ``git ls-files`` fails.
+    """
+    specs = generated_pathspecs(patterns)
+    if not specs:
+        return []
+    return sorted(set(_ls_files_z(repo_root, specs)))
+
+
+def repository_root(cwd: Path) -> Path | None:
+    """Return the work-tree root that contains *cwd*, or ``None`` outside a work tree.
+
+    Uses ``git rev-parse --show-toplevel`` so commands run from a subdirectory
+    still read the repository's own config and state. Also ``None`` when git
+    cannot run.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=cwd,
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    raw = os.fsdecode(result.stdout).strip()
+    if result.returncode != 0 or not raw:
+        return None
+    return Path(raw)
 
 
 def list_tags(cwd: Path) -> list[str]:

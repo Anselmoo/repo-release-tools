@@ -266,3 +266,6 @@ Temporary Items
 .mcp-ai-agent-guidelines/
 .superpowers/
 .claude/agent-memory/
+
+# Atomic-write temp files left behind only after a SIGKILL
+.rrt/.*.tmp

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from repo_release_tools.tools.inject import extract_anchored_block, replace_anchored_block
+from repo_release_tools.tools.inject import (
+    extract_anchored_block,
+    remove_anchored_block,
+    replace_anchored_block,
+)
 
 MD_DOC = (
     "# Title\n"
@@ -104,3 +108,25 @@ def test_extract_then_replace_round_trip() -> None:
     assert body is not None
     updated = replace_anchored_block(MD_DOC, anchor_id="demo", content=body, fmt="md")
     assert updated == MD_DOC
+
+
+@pytest.mark.parametrize(
+    ("doc", "fmt"),
+    [(MD_DOC, "md"), (MDX_DOC, "mdx"), (RST_DOC, "rst")],
+)
+def test_remove_anchored_block_drops_markers_and_body(doc: str, fmt: str) -> None:
+    result = remove_anchored_block(doc, anchor_id="demo", fmt=fmt)
+    assert result is not None
+    assert "old body" not in result
+    assert "rrt:auto" not in result
+    assert result.startswith(doc.splitlines()[0])
+    assert result.endswith("trailing text\n")
+
+
+def test_remove_anchored_block_missing_start_returns_none() -> None:
+    assert remove_anchored_block("just some text\n", anchor_id="demo") is None
+
+
+def test_remove_anchored_block_missing_end_raises() -> None:
+    with pytest.raises(ValueError, match="Missing end anchor"):
+        remove_anchored_block("<!-- rrt:auto:start:demo -->\nbody\n", anchor_id="demo")

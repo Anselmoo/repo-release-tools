@@ -539,7 +539,20 @@ VALID_MAP_PROMPTS = frozenset({"self-check", "auto-update"})
 
 @dataclass(frozen=True)
 class MapConfig:
-    """Per-directory purpose-doc generator under [tool.rrt.docs.map]."""
+    """Per-directory purpose-doc generator under [tool.rrt.docs.map].
+
+    Attributes:
+        root: Directory searched for target directories, relative to the repo root.
+        file_name: Name of the purpose file written in each target directory.
+        on_conflict: ``merge``, ``skip`` or ``error``; what to do with an existing file.
+        tree_max_depth: Depth of the generated tree; ``0`` omits the tree entries.
+        prompts: Optional prompt blocks appended to each generated block.
+        purpose: Purpose text per repo-relative directory.
+        include: Glob patterns a target directory must match; empty means all.
+        exclude: Glob patterns that remove a directory from the targets.
+        lock_file: Deprecated and ignored. Still parsed and validated so existing
+            configs load. ``rrt docs map`` warns when the file is still present.
+    """
 
     root: str = "src"
     file_name: str = "README.md"

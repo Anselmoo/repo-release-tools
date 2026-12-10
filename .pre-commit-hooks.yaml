@@ -123,7 +123,7 @@
   name: repo-release-tools docs map update
   description: >-
     Regenerate per-directory purpose docs (README.md or configured file name)
-    via `rrt docs map` and refresh the lockfile at .rrt/docs_map.lock.toml.
+    via `rrt docs map`. Prose outside the generated anchors is preserved.
   entry: rrt-hooks docs-map-update
   language: python
   pass_filenames: false
@@ -134,8 +134,9 @@
 - id: rrt-docs-map-check
   name: repo-release-tools docs map check
   description: >-
-    Fail in CI when any per-directory purpose doc disagrees with
-    .rrt/docs_map.lock.toml. Run `rrt docs map` locally to refresh.
+    Fail in CI when any per-directory purpose doc no longer matches what
+    `rrt docs map` generates from its directory. Run `rrt docs map` locally
+    to refresh.
   entry: rrt-hooks docs-map-check
   language: python
   pass_filenames: false
@@ -201,6 +202,18 @@
   pass_filenames: false
   always_run: true
   stages: [pre-push]
+  minimum_pre_commit_version: "3.2.0"
+
+- id: rrt-tree-update
+  name: repo-release-tools tree snapshot update
+  description: >-
+    Refresh .rrt/tree.lock.toml from git-tracked paths. Writes only when the
+    tracked structure changed, so unchanged trees never produce a diff.
+  entry: rrt-hooks tree-update
+  language: python
+  stages: [pre-commit]
+  pass_filenames: false
+  always_run: true
   minimum_pre_commit_version: "3.2.0"
 
 - id: rrt-arch-check
