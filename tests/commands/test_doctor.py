@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import pytest
@@ -865,6 +866,7 @@ def test_options_from_args_sparse_namespace_uses_defaults() -> None:
         check=False,
         strict=False,
         verbose=0,
+        json=False,
     )
 
 
@@ -877,6 +879,7 @@ def test_options_from_args_reads_explicit_values() -> None:
         check=True,
         strict=True,
         verbose=2,
+        json=True,
     )
 
     opts = doctor.Options.from_args(args)
@@ -888,6 +891,7 @@ def test_options_from_args_reads_explicit_values() -> None:
         check=True,
         strict=True,
         verbose=2,
+        json=True,
     )
 
 
@@ -1422,3 +1426,86 @@ def test_doctor_artifact_protection_stale_entry_warns_doctor(
     out = capsys.readouterr().out
     assert "ghost-job" in out
     assert "matching no scanned CI fetch" in out
+
+
+# ---------------------------------------------------------------------------
+# --check: fix hints and --json
+# ---------------------------------------------------------------------------
+
+_HEALTH_FIX = "Fix: rrt doctor --snapshot (rewrites: .rrt/health.lock.toml)"
+
+
+def _regressed_health(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Write a health baseline that is better than the real state, so --check regresses."""
+    from repo_release_tools.state import build_health_lock, write_lock
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(doctor, "load_or_autodetect_config", lambda _: _make_config(tmp_path))
+    lock_path = tmp_path / ".rrt" / "health.lock.toml"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    names = ("pre_commit", "lefthook", "husky", "workflows", "artifact_protection")
+    write_lock(lock_path, build_health_lock([{"name": n, "status": "ok"} for n in names]))
+
+
+def _json_args(**overrides: object) -> argparse.Namespace:
+    return argparse.Namespace(check=True, json=True, **overrides)
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_doctor_check_text_failure_prints_fix_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    _regressed_health(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert doctor.cmd_doctor(_args_snapshot(check=True, strict=strict)) == rc
+
+    err = capsys.readouterr().err
+    assert err.count("Fix:") == 1
+    assert _HEALTH_FIX in err
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_doctor_check_json_failure_is_one_object_and_keeps_exit_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    _regressed_health(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert doctor.cmd_doctor(_json_args(strict=strict)) == rc
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "health"
+    assert payload["ok"] is False
+    assert payload["problems"]
+    assert all("Health regression" in problem for problem in payload["problems"])
+    assert payload["fix"] == {
+        "command": "rrt doctor --snapshot",
+        "touches": [".rrt/health.lock.toml"],
+    }
+
+
+def test_doctor_check_json_pass_reports_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(doctor, "load_or_autodetect_config", lambda _: _make_config(tmp_path))
+    doctor.cmd_doctor(_args_snapshot(snapshot=True))
+    capsys.readouterr()
+
+    assert doctor.cmd_doctor(_json_args()) == 0
+
+    assert json.loads(capsys.readouterr().out) == {
+        "check": "health",
+        "ok": True,
+        "problems": [],
+        "fix": None,
+    }

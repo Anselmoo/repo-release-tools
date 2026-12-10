@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import shlex
 from argparse import Namespace
 from pathlib import Path
 
@@ -62,7 +64,7 @@ def test_cmd_check_reports_stale_lock(tmp_path: Path, capsys: pytest.CaptureFixt
     captured = capsys.readouterr()
     assert result == 1
     assert "drift lockfile is stale" in captured.err
-    assert "Run 'rrt drift generate --dry-run'" in captured.err
+    assert "Fix: rrt drift generate" in captured.err
 
 
 def test_cmd_check_accepts_current_lock(tmp_path: Path) -> None:
@@ -109,3 +111,82 @@ def test_collect_drift_sources_skips_dirs_and_dedupes(monkeypatch: pytest.Monkey
             "lang": "text",
         },
     ]
+
+
+_DRIFT_FIX = "Fix: rrt drift generate (rewrites: .rrt/drift.lock.toml)"
+
+
+def test_cmd_check_text_failure_prints_fix_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _touch(tmp_path / ".claude" / "settings.json", '{"hooks": {}}\n')
+
+    assert cmd_check(Namespace(root=".", lock_file="drift.lock.toml")) == 1
+
+    err = capsys.readouterr().err
+    assert err.count("Fix:") == 1
+    assert _DRIFT_FIX in err
+
+
+def test_cmd_check_json_failure_is_one_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _touch(tmp_path / ".claude" / "settings.json", '{"hooks": {}}\n')
+
+    rc = cmd_check(Namespace(root=".", lock_file="drift.lock.toml", json=True))
+
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert payload["check"] == "drift"
+    assert payload["ok"] is False
+    assert payload["problems"]
+    assert payload["fix"] == {
+        "command": "rrt drift generate",
+        "touches": [".rrt/drift.lock.toml"],
+    }
+
+
+def test_cmd_check_json_pass_reports_ok(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _touch(tmp_path / ".claude" / "settings.json", '{"hooks": {}}\n')
+    cmd_generate(Namespace(root=str(tmp_path), lock_file="drift.lock.toml", dry_run=False))
+    capsys.readouterr()
+
+    rc = cmd_check(Namespace(root=str(tmp_path), lock_file="drift.lock.toml", json=True))
+
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "check": "drift",
+        "ok": True,
+        "problems": [],
+        "fix": None,
+    }
+
+
+def test_cmd_check_fix_command_names_a_custom_lock_file_and_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _touch(tmp_path / ".claude" / "settings.json", '{"hooks": {}}\n')
+
+    rc = cmd_check(Namespace(root=str(tmp_path), lock_file="custom.lock.toml", json=True))
+
+    fix = json.loads(capsys.readouterr().out)["fix"]
+    assert rc == 1
+    assert fix == {
+        "command": f"rrt drift generate --root {shlex.quote(str(tmp_path))} --lock-file custom.lock.toml",
+        "touches": [".rrt/custom.lock.toml"],
+    }
+
+
+def test_cmd_check_fix_touches_absolute_lock_outside_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    _touch(repo / ".claude" / "settings.json", '{"hooks": {}}\n')
+    lock = tmp_path / "elsewhere.lock.toml"
+
+    cmd_check(Namespace(root=str(repo), lock_file=str(lock), json=True))
+
+    touches = json.loads(capsys.readouterr().out)["fix"]["touches"]
+    assert touches == [lock.as_posix()]

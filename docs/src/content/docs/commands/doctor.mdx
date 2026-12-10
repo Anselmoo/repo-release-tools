@@ -233,6 +233,7 @@ main report so you can tell that rrt did not use an explicitly selected file.
 
 ```bash
 rrt doctor
+rrt doctor --check --json
 ```
 
 ## Caveats
@@ -242,6 +243,8 @@ rrt doctor
 - Feature-specific checks belong to their own surfaces: `rrt release check`,
     `rrt docs check`, and `rrt eol`.
 - A warning does not fail the command; only error-level findings do.
+- On a regression, `--check` prints a `Fix:` line naming the repair command and
+    the files it rewrites. With `--json`, stdout carries one JSON object instead.
 
 ## Related docs
 

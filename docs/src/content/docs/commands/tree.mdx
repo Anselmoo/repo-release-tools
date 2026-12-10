@@ -62,6 +62,7 @@ rrt tree --format markdown --max-depth 3
 rrt tree --root src/repo_release_tools --dirs-only
 rrt tree --format markdown --inject README.md --anchor project-tree
 rrt tree --format markdown --inject README.md --anchor project-tree --dry-run
+rrt tree --check --strict --json
 ```
 
 ## Embedding a tree into a Markdown file
@@ -120,6 +121,8 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     Without that git config, git falls back to its normal text merge.
 - `rrt docs map` no longer uses `.rrt/docs_map.lock.toml`. Delete a leftover
     copy with `git rm`.
+- On drift, `--check` prints a `Fix:` line naming the repair command and the
+    files it rewrites. With `--json`, stdout carries one JSON object instead.
 
 ## Related docs
 

@@ -332,6 +332,7 @@ description = "Banner PNG renders"
 rrt artifacts --snapshot
 rrt artifacts --check
 rrt artifacts --check --strict
+rrt artifacts --check --json
 rrt artifacts --list
 ```
 
@@ -351,6 +352,9 @@ the snapshot is rewritten. `--dry-run` only affects `--regenerate`; it is
 rejected alongside `--check`, `--snapshot`, or `--list`.
 
 `--snapshot`, `--check`, `--list`, and `--regenerate` are mutually exclusive.
+
+On drift, `--check` prints a `Fix:` line naming the repair command and the
+files it rewrites. With `--json`, stdout carries one JSON object instead.
 
 ### Related docs
 
@@ -378,6 +382,7 @@ Options
   --regenerate  Run each target's command to regenerate outputs, then re-snapshot.
   --dry-run     Show what --regenerate would do without running commands or writing the lock.
   --strict      With --check: exit 1 on any hash mismatch (for CI gates).
+  --json        Emit one JSON object with the result and the fix command (for agents and CI).
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Examples
@@ -1035,6 +1040,7 @@ main report so you can tell that rrt did not use an explicitly selected file.
 
 ```bash
 rrt doctor
+rrt doctor --check --json
 ```
 
 ### Caveats
@@ -1044,6 +1050,8 @@ rrt doctor
 - Feature-specific checks belong to their own surfaces: `rrt release check`,
     `rrt docs check`, and `rrt eol`.
 - A warning does not fail the command; only error-level findings do.
+- On a regression, `--check` prints a `Fix:` line naming the repair command and
+    the files it rewrites. With `--json`, stdout carries one JSON object instead.
 
 ### Related docs
 
@@ -1073,6 +1081,7 @@ Options
   --snapshot     Write current health check results to .rrt/health.lock.toml as a baseline.
   --check        Compare current health against .rrt/health.lock.toml and report regressions.
   --strict       With --check: exit 1 on any regression (default: advisory, exit 0).
+  --json         Emit one JSON object with the result and the fix command (for agents and CI).
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Examples
@@ -1132,6 +1141,7 @@ The command tracks a variety of sensitive agentic surfaces, including:
 - `rrt drift generate --dry-run`
 - `rrt drift check`
 - `rrt drift check --root ./some-other-repo`
+- `rrt drift check --json`
 
 ### Caveats
 
@@ -1140,6 +1150,8 @@ The command tracks a variety of sensitive agentic surfaces, including:
 - Changes to agent surfaces must be accompanied by a `rrt drift generate`
   call to update the lock.
 - Only files matching the predefined surface patterns are tracked.
+- On drift, `check` prints a `Fix:` line naming the repair command and the
+  files it rewrites. With `--json`, stdout carries one JSON object instead.
 
 ### Related docs
 
@@ -1213,6 +1225,7 @@ Options
   -h, --help        Show this message and exit.
   --root PATH       Repository root to scan. Defaults to the current directory.
   --lock-file PATH  Lock file path relative to .rrt/ (default: drift.lock.toml).
+  --json            Emit one JSON object with the result and the fix command (for agents and CI).
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Examples
@@ -1937,6 +1950,7 @@ rrt tree --format markdown --max-depth 3
 rrt tree --root src/repo_release_tools --dirs-only
 rrt tree --format markdown --inject README.md --anchor project-tree
 rrt tree --format markdown --inject README.md --anchor project-tree --dry-run
+rrt tree --check --strict --json
 ```
 
 ### Embedding a tree into a Markdown file
@@ -1995,6 +2009,8 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     Without that git config, git falls back to its normal text merge.
 - `rrt docs map` no longer uses `.rrt/docs_map.lock.toml`. Delete a leftover
     copy with `git rm`.
+- On drift, `--check` prints a `Fix:` line naming the repair command and the
+    files it rewrites. With `--json`, stdout carries one JSON object instead.
 
 ### Related docs
 
@@ -2028,6 +2044,7 @@ Options
   --dry-run              Print planned actions instead of writing (with --inject or --fix-empty-dirs).
   --snapshot             Write a tree structure snapshot to .rrt/tree.lock.toml as a baseline.
   --check                Compare current tree against .rrt/tree.lock.toml and report structural drift.
+  --json                 Emit one JSON object with the result and the fix command (for agents and CI).
   --manifest             Write a machine-readable manifest to .rrt/tree.manifest.json containing per-file metadata (size, mtime, sha256, mode, uid, gid, symlink_target). This enables deterministic, atomic manifest generation and implies hashing of file contents.
   --compressed           Write the manifest as a compressed gzip file (.rrt/tree.manifest.json.gz). Implied: --manifest.
   --strict               With --check: exit 1 on structural drift (default: advisory, exit 0).

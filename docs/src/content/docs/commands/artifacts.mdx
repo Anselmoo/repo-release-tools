@@ -46,6 +46,7 @@ description = "Banner PNG renders"
 rrt artifacts --snapshot
 rrt artifacts --check
 rrt artifacts --check --strict
+rrt artifacts --check --json
 rrt artifacts --list
 ```
 
@@ -65,6 +66,9 @@ the snapshot is rewritten. `--dry-run` only affects `--regenerate`; it is
 rejected alongside `--check`, `--snapshot`, or `--list`.
 
 `--snapshot`, `--check`, `--list`, and `--regenerate` are mutually exclusive.
+
+On drift, `--check` prints a `Fix:` line naming the repair command and the
+files it rewrites. With `--json`, stdout carries one JSON object instead.
 
 ## Related docs
 

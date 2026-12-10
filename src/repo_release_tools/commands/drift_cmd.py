@@ -46,6 +46,7 @@ The command tracks a variety of sensitive agentic surfaces, including:
 - `rrt drift generate --dry-run`
 - `rrt drift check`
 - `rrt drift check --root ./some-other-repo`
+- `rrt drift check --json`
 
 ## Caveats
 
@@ -54,6 +55,8 @@ The command tracks a variety of sensitive agentic surfaces, including:
 - Changes to agent surfaces must be accompanied by a `rrt drift generate`
   call to update the lock.
 - Only files matching the predefined surface patterns are tracked.
+- On drift, `check` prints a `Fix:` line naming the repair command and the
+  files it rewrites. With `--json`, stdout carries one JSON object instead.
 
 ## Related docs
 
@@ -65,10 +68,19 @@ The command tracks a variety of sensitive agentic surfaces, including:
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
 
+from repo_release_tools.commands._check_fix import (
+    CheckFix,
+    add_json_flag,
+    emit_check_failure,
+    emit_check_ok,
+    json_stdout_guard,
+    repo_relative,
+)
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.state import (
@@ -162,29 +174,49 @@ def cmd_generate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _drift_fix(args: argparse.Namespace, lock_path: Path) -> CheckFix:
+    """Build the repair for a stale drift lock, repeating non-default ``--root``/``--lock-file``."""
+    parts = ["rrt drift generate"]
+    if args.root != ".":
+        parts.append(f"--root {shlex.quote(args.root)}")
+    if args.lock_file != DRIFT_LOCK_FILE:
+        parts.append(f"--lock-file {shlex.quote(args.lock_file)}")
+    return CheckFix(command=" ".join(parts), touches=(repo_relative(lock_path, Path(args.root)),))
+
+
 def cmd_check(args: argparse.Namespace) -> int:
-    """Verify the drift lockfile is current."""
-    root = Path(args.root)
-    sources = _collect_drift_sources(root)
-    lock_path = _lock_path(root, args.lock_file)
-    verbose: int = getattr(args, "verbose", 0) or 0
+    """Verify the drift lockfile is current.
 
-    p = VerbosePrinter(verbose=verbose)
-    p.verbose_line(f"drift check: {root}", level=1)
-    is_current, messages = lock_is_current(lock_path, sources)
-    if is_current:
-        p.ok("drift lockfile is current")
-        return 0
+    With ``--json`` stdout carries exactly one JSON object and every human line
+    goes to stderr.
+    """
+    as_json = bool(getattr(args, "json", False))
+    with json_stdout_guard(as_json) as json_out:
+        root = Path(args.root)
+        sources = _collect_drift_sources(root)
+        lock_path = _lock_path(root, args.lock_file)
+        verbose: int = getattr(args, "verbose", 0) or 0
 
-    p.line("drift lockfile is stale:", ok=False, stream=sys.stderr)
-    for message in messages:
-        p.warn(message, stream=sys.stderr)
-    p.line(
-        "Run 'rrt drift generate --dry-run' to preview regeneration.",
-        ok=False,
-        stream=sys.stderr,
-    )
-    return 1
+        p = VerbosePrinter(verbose=verbose)
+        p.verbose_line(f"drift check: {root}", level=1)
+        is_current, messages = lock_is_current(lock_path, sources)
+        if is_current:
+            p.ok("drift lockfile is current")
+            emit_check_ok(p, check="drift", as_json=as_json, json_out=json_out)
+            return 0
+
+        p.line("drift lockfile is stale:", ok=False, stream=sys.stderr)
+        for message in messages:
+            p.warn(message, stream=sys.stderr)
+        emit_check_failure(
+            p,
+            check="drift",
+            problems=messages,
+            fix=_drift_fix(args, lock_path),
+            as_json=as_json,
+            json_out=json_out,
+        )
+        return 1
 
 
 @register_command(name="drift", category=CommandCategory.WRITE, group=CommandGroup.REPO_HEALTH)
@@ -220,4 +252,5 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         epilog=DRIFT_LOCK_EXAMPLES,
     )
     _add_drift_lock_arguments(check_parser)
+    add_json_flag(check_parser)
     check_parser.set_defaults(handler=cmd_check)

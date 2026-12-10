@@ -55,6 +55,7 @@ rrt tree --format markdown --max-depth 3
 rrt tree --root src/repo_release_tools --dirs-only
 rrt tree --format markdown --inject README.md --anchor project-tree
 rrt tree --format markdown --inject README.md --anchor project-tree --dry-run
+rrt tree --check --strict --json
 ```
 
 ## Embedding a tree into a Markdown file
@@ -113,6 +114,8 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     Without that git config, git falls back to its normal text merge.
 - `rrt docs map` no longer uses `.rrt/docs_map.lock.toml`. Delete a leftover
     copy with `git rm`.
+- On drift, `--check` prints a `Fix:` line naming the repair command and the
+    files it rewrites. With `--json`, stdout carries one JSON object instead.
 
 ## Related docs
 
@@ -128,13 +131,22 @@ import gzip
 import importlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeAlias
+from typing import IO, Any, TypeAlias
 
+from repo_release_tools.commands._check_fix import (
+    CheckFix,
+    add_json_flag,
+    emit_check_failure,
+    emit_check_ok,
+    json_stdout_guard,
+    repo_relative,
+)
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.state import (
@@ -1004,18 +1016,43 @@ def _report_tree_check_result(
     *,
     drifted: list[str],
     strict: bool,
+    fix: CheckFix,
+    as_json: bool,
+    json_out: IO[str],
 ) -> int:
-    """Print tree drift messages and return the appropriate exit code."""
+    """Print tree drift messages, the fix hint or JSON object, and return the exit code."""
     for msg in drifted:
         printer.warn(f"  {msg}")
     if strict:
         printer.line("Tree structure drift detected (--strict mode).", ok=False, stream=sys.stderr)
-        printer.line(
-            "Run `rrt tree --snapshot` to update the snapshot.", ok=False, stream=sys.stderr
-        )
-        return 1
-    printer.warn("Tree structure drift detected (advisory). Use --strict to block.")
-    return 0
+    else:
+        printer.warn("Tree structure drift detected (advisory). Use --strict to block.")
+    emit_check_failure(
+        printer, check="tree", problems=drifted, fix=fix, as_json=as_json, json_out=json_out
+    )
+    return 1 if strict else 0
+
+
+def _tree_check_fix(
+    opts: Options, *, root_input: str, root: Path, repo_root: Path | None
+) -> CheckFix:
+    """Build the repair for a failing ``rrt tree --check``.
+
+    The lock lists exactly the paths the scan options select, so the command
+    repeats every option that changes the scan; otherwise ``--snapshot`` would
+    write a different lock than the one ``--check`` compares against.
+    """
+    parts = ["rrt tree --snapshot"]
+    if root_input != ".":
+        parts.append(f"--root {shlex.quote(root_input)}")
+    if opts.max_depth is not None:
+        parts.append(f"--max-depth {opts.max_depth}")
+    if opts.dirs_only:
+        parts.append("--dirs-only")
+    if opts.show_hidden:
+        parts.append("--show-hidden")
+    lock = repo_relative(tree_lock_path(root), repo_root if repo_root is not None else root)
+    return CheckFix(command=" ".join(parts), touches=(lock,))
 
 
 def _inject_rendered_tree(
@@ -1084,6 +1121,7 @@ class Options:
     manifest: bool
     compressed: bool
     output: str | None
+    json: bool
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> Options:
@@ -1135,12 +1173,25 @@ class Options:
             manifest=getattr(args, "manifest", False),
             compressed=getattr(args, "compressed", False),
             output=getattr(args, "output", None),
+            json=getattr(args, "json", False),
         )
 
 
 def cmd_tree(args: argparse.Namespace) -> int:
-    """Render a project tree from the selected root."""
+    """Render a project tree from the selected root.
+
+    With ``--check --json`` every human line goes to stderr and stdout carries
+    exactly one JSON object; ``--json`` has no effect in any other mode.
+    """
+    as_json = bool(getattr(args, "json", False) and getattr(args, "check", False))
+    with json_stdout_guard(as_json) as json_out:
+        return _cmd_tree(args, json_out)
+
+
+def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
+    """Run :func:`cmd_tree`; ``json_out`` receives the ``--check --json`` object."""
     opts = Options.from_args(args)
+    as_json = opts.json and opts.check
     verbose: int = opts.verbose
     p = DryRunPrinter(opts.dry_run, verbose=verbose)
 
@@ -1269,12 +1320,20 @@ def cmd_tree(args: argparse.Namespace) -> int:
             p.ok("No tree structure drift detected.")
             if legacy:
                 p.line(_LEGACY_LOCK_HINT)
+            emit_check_ok(p, check="tree", as_json=as_json, json_out=json_out)
             return 0
 
         if legacy:
             _append_manifest_diff_summary(drifted, root, entries, warnings)
 
-        return _report_tree_check_result(p, drifted=drifted, strict=strict)
+        return _report_tree_check_result(
+            p,
+            drifted=drifted,
+            strict=strict,
+            fix=_tree_check_fix(opts, root_input=root_input, root=root, repo_root=repo_root),
+            as_json=as_json,
+            json_out=json_out,
+        )
 
     # --- inject mode: replace anchored block in a target file ---
     if inject_file and anchor_id:
@@ -1410,6 +1469,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         default=False,
         help="Compare current tree against .rrt/tree.lock.toml and report structural drift.",
     )
+    add_json_flag(parser)
     parser.add_argument(
         "--manifest",
         action="store_true",

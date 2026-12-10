@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import tomllib
@@ -357,3 +358,149 @@ def test_snapshot_survives_tracked_non_utf8_name(
     assert _lock_paths(tmp_path) == ["a.py"]
     assert "Skipped 1 path(s) with non-UTF-8 names" in capsys.readouterr().out
     assert tree.cmd_tree(_args(check=True, strict=True)) == 0
+
+
+_TREE_FIX = "Fix: rrt tree --snapshot (rewrites: .rrt/tree.lock.toml)"
+
+
+def _drifted_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    tree.cmd_tree(_args(snapshot=True))
+    _write(tmp_path, "added.py")
+    _git(tmp_path, "add", "added.py")
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_check_json_failure_is_one_object_and_keeps_exit_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    _drifted_repo(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=strict, json=True)) == rc
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "tree"
+    assert payload["ok"] is False
+    assert any("added.py" in problem for problem in payload["problems"])
+    assert payload["fix"] == {
+        "command": "rrt tree --snapshot",
+        "touches": [".rrt/tree.lock.toml"],
+    }
+
+
+def test_check_json_pass_reports_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    tree.cmd_tree(_args(snapshot=True))
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=True, json=True)) == 0
+
+    assert json.loads(capsys.readouterr().out) == {
+        "check": "tree",
+        "ok": True,
+        "problems": [],
+        "fix": None,
+    }
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_check_text_failure_prints_fix_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    _drifted_repo(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=strict)) == rc
+
+    err = capsys.readouterr().err
+    assert err.count("Fix:") == 1
+    assert _TREE_FIX in err
+
+
+def test_check_fix_command_repeats_path_and_scope_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["pkg/a.py", "pkg/sub/b.py"])
+    monkeypatch.chdir(tmp_path)
+    scoped = {"root": "pkg", "max_depth": 2, "dirs_only": True, "show_hidden": True}
+    tree.cmd_tree(_args(snapshot=True, **scoped))
+    _write(tmp_path, "pkg/other/c.py")
+    _git(tmp_path, "add", "pkg/other/c.py")
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=True, json=True, **scoped)) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["fix"]["command"] == (
+        "rrt tree --snapshot --root pkg --max-depth 2 --dirs-only --show-hidden"
+    )
+    assert payload["fix"]["touches"] == ["pkg/.rrt/tree.lock.toml"]
+
+
+def test_check_fix_command_quotes_path_with_spaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["my dir/a.py"])
+    monkeypatch.chdir(tmp_path)
+    tree.cmd_tree(_args(snapshot=True, root="my dir"))
+    _write(tmp_path, "my dir/b.py")
+    _git(tmp_path, "add", "my dir/b.py")
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=True, json=True, root="my dir")) == 1
+
+    command = json.loads(capsys.readouterr().out)["fix"]["command"]
+    assert command == "rrt tree --snapshot --root 'my dir'"
+
+
+def test_check_positional_path_is_used_in_fix_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["pkg/a.py"])
+    monkeypatch.chdir(tmp_path)
+    tree.cmd_tree(_args(snapshot=True, path="pkg"))
+    _write(tmp_path, "pkg/b.py")
+    _git(tmp_path, "add", "pkg/b.py")
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=True, json=True, path="pkg")) == 1
+
+    command = json.loads(capsys.readouterr().out)["fix"]["command"]
+    assert command == "rrt tree --snapshot --root pkg"
+
+
+def test_json_without_check_is_inert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(snapshot=True, json=True)) == 0
+
+    assert "Tree snapshot written" in capsys.readouterr().out
+
+
+def test_hook_tree_check_namespace_without_json_prints_fix_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from repo_release_tools.workflow.hooks import main as hooks_main
+
+    _drifted_repo(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert hooks_main(["tree-check"]) == 1
+
+    assert _TREE_FIX in capsys.readouterr().err

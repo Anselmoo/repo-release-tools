@@ -39,6 +39,7 @@ description = "Banner PNG renders"
 rrt artifacts --snapshot
 rrt artifacts --check
 rrt artifacts --check --strict
+rrt artifacts --check --json
 rrt artifacts --list
 ```
 
@@ -59,6 +60,9 @@ rejected alongside `--check`, `--snapshot`, or `--list`.
 
 `--snapshot`, `--check`, `--list`, and `--regenerate` are mutually exclusive.
 
+On drift, `--check` prints a `Fix:` line naming the repair command and the
+files it rewrites. With `--json`, stdout carries one JSON object instead.
+
 ## Related docs
 
 - [Repo health](/repo-release-tools/commands/repo-health/)
@@ -72,8 +76,16 @@ import argparse
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
+from repo_release_tools.commands._check_fix import (
+    CheckFix,
+    add_json_flag,
+    emit_check_failure,
+    emit_check_ok,
+    json_stdout_guard,
+    repo_relative,
+)
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._common import describe_config_load_error
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
@@ -98,6 +110,7 @@ from repo_release_tools.ui import (
 from repo_release_tools.workflow import git
 
 SOURCE_OWNED_TOPIC_DOCS: tuple[tuple[str, str], ...] = (("artifacts", __doc__ or ""),)
+ARTIFACT_INPUTS_CHANGED_PREFIX = "Input files changed since last snapshot"
 ARTIFACTS_EPILOG = (
     "  $ rrt artifacts --snapshot\n  $ rrt artifacts --check --strict\n  $ rrt artifacts --list"
 )
@@ -132,6 +145,7 @@ class Options:
     regenerate: bool
     dry_run: bool
     strict: bool
+    json: bool
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> Options:
@@ -156,7 +170,26 @@ class Options:
             regenerate=getattr(args, "regenerate", False),
             dry_run=getattr(args, "dry_run", False),
             strict=getattr(args, "strict", False),
+            json=getattr(args, "json", False),
         )
+
+
+def _artifacts_check_fix(
+    drift_msgs: list[str], targets: list[dict[str, Any]], root: Path, lock_path: Path
+) -> CheckFix:
+    """Choose the repair for artifact drift.
+
+    ``--regenerate`` only helps when an input file changed and some target has
+    a ``command`` to rebuild its outputs; otherwise it would do nothing, so
+    ``--snapshot`` is suggested. A regenerate also rewrites every
+    command-backed target, so those globs are listed as touched.
+    """
+    lock = repo_relative(lock_path, root)
+    commanded = [str(t["path"]) for t in targets if t.get("command")]
+    inputs_changed = any(msg.startswith(ARTIFACT_INPUTS_CHANGED_PREFIX) for msg in drift_msgs)
+    if inputs_changed and commanded:
+        return CheckFix(command="rrt artifacts --regenerate", touches=(lock, *commanded))
+    return CheckFix(command="rrt artifacts --snapshot", touches=(lock,))
 
 
 def _run_artifacts_check(
@@ -166,15 +199,19 @@ def _run_artifacts_check(
     root: Path,
     *,
     strict: bool,
+    as_json: bool,
+    json_out: IO[str],
 ) -> int:
     """Verify artifact hashes against the lockfile and report drift.
 
     Advisory by default (exits 0 on mismatch, warns); ``--strict`` makes any
-    drift an error (exit 1), for CI gates.
+    drift an error (exit 1), for CI gates. Drift in either mode ends with the
+    shared fix hint, or with one JSON object when ``as_json`` is set.
     """
     is_current, drift_msgs = artifacts_lock_is_current(lock_path, targets, root)
     if is_current:
         p.line("All artifact hashes verified — no drift detected.", ok=True)
+        emit_check_ok(p, check="artifacts", as_json=as_json, json_out=json_out)
         return 0
     for msg in drift_msgs:
         if strict:
@@ -183,14 +220,22 @@ def _run_artifacts_check(
             p.warn(msg)
     if strict:
         p.line(
-            f"{len(drift_msgs)} artifact integrity issue(s) found. Run --snapshot to update.",
+            f"{len(drift_msgs)} artifact integrity issue(s) found.",
             ok=False,
             stream=sys.stderr,
         )
-        return 1
-    p.blank_line()
-    p.warn("⊙ [advisory] Artifact drift detected — run rrt artifacts --snapshot to update.")
-    return 0
+    else:
+        p.blank_line()
+        p.warn("⊙ [advisory] Artifact drift detected.")
+    emit_check_failure(
+        p,
+        check="artifacts",
+        problems=drift_msgs,
+        fix=_artifacts_check_fix(drift_msgs, targets, root, lock_path),
+        as_json=as_json,
+        json_out=json_out,
+    )
+    return 1 if strict else 0
 
 
 def _run_artifacts_regenerate(
@@ -246,7 +291,18 @@ def _run_artifacts_regenerate(
 
 
 def cmd_artifacts(args: argparse.Namespace) -> int:
-    """Run artifact integrity check, snapshot, or list."""
+    """Run artifact integrity check, snapshot, or list.
+
+    With ``--check --json`` every human line goes to stderr and stdout carries
+    exactly one JSON object; ``--json`` has no effect in any other mode.
+    """
+    as_json = bool(getattr(args, "json", False) and getattr(args, "check", False))
+    with json_stdout_guard(as_json) as json_out:
+        return _cmd_artifacts(args, json_out)
+
+
+def _cmd_artifacts(args: argparse.Namespace, json_out: IO[str]) -> int:
+    """Run :func:`cmd_artifacts`; ``json_out`` receives the ``--check --json`` object."""
     opts = Options.from_args(args)
     verbose: int = opts.verbose
     do_snapshot: bool = opts.snapshot
@@ -255,6 +311,7 @@ def cmd_artifacts(args: argparse.Namespace) -> int:
     do_regenerate: bool = opts.regenerate
     dry_run: bool = opts.dry_run
     strict: bool = opts.strict
+    as_json = opts.json and do_check
 
     p = VerbosePrinter(verbose=verbose)
 
@@ -280,6 +337,7 @@ def cmd_artifacts(args: argparse.Namespace) -> int:
 
     if not targets:
         p.warn("No artifact_targets configured in [tool.rrt]. Nothing to track.")
+        emit_check_ok(p, check="artifacts", as_json=as_json, json_out=json_out)
         return 0
 
     if do_snapshot:
@@ -293,7 +351,9 @@ def cmd_artifacts(args: argparse.Namespace) -> int:
         return 0
 
     if do_check:
-        return _run_artifacts_check(p, lock_path, targets, root, strict=strict)
+        return _run_artifacts_check(
+            p, lock_path, targets, root, strict=strict, as_json=as_json, json_out=json_out
+        )
 
     if do_list:
         _print_artifact_list(targets, root, lock_path)
@@ -431,4 +491,5 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[ty
         help_text="Show what --regenerate would do without running commands or writing the lock.",
     )
     _add_artifacts_strict_argument(parser, default=False)
+    add_json_flag(parser)
     parser.set_defaults(handler=cmd_artifacts)
