@@ -16,7 +16,10 @@ A passing check in JSON mode prints the same object with ``"ok": true``, an
 empty ``problems`` list and ``"fix": null``. An early error exit (bad flags,
 missing root, unreadable configuration) prints ``"ok": false`` with the error
 as the only problem and ``"fix": null``, so every exit path leaves exactly one
-parseable object on stdout. Exit codes are never changed here.
+parseable object on stdout. A lock the operating system refuses to read (a
+permission error, a directory in its place) is a failed check with ``"fix": null``,
+because rewriting cannot help while it stays unreadable. Exit codes are never
+changed here.
 
 Commands read the flag with ``getattr(args, "json", False)`` so namespaces
 built by hand (for example by ``rrt-hooks``) without the attribute keep working.
@@ -34,12 +37,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
+from repo_release_tools.state import LockReadError
 from repo_release_tools.ui import DryRunPrinter, VerbosePrinter
 
 Printer = DryRunPrinter | VerbosePrinter
 
-LOCK_UNREADABLE_ERRORS = (tomllib.TOMLDecodeError, UnicodeDecodeError)
-"""Errors a lock file raises when it cannot be parsed, for example after merge conflict markers."""
+LOCK_UNREADABLE_ERRORS = (tomllib.TOMLDecodeError, UnicodeDecodeError, LockReadError)
+"""Errors a lock file raises when it cannot be parsed or opened.
+
+A parse failure usually means merge conflict markers. A ``LockReadError`` means
+the operating system refused to read the file, for example a permission error.
+"""
 
 JSON_FLAG_HELP = "Emit one JSON object with the result and the fix command (for agents and CI)."
 
@@ -126,7 +134,7 @@ def emit_check_failure(
     *,
     check: str,
     problems: list[str],
-    fix: CheckFix,
+    fix: CheckFix | None,
     as_json: bool,
     stream: IO[str] | None = None,
     json_out: IO[str] | None = None,
@@ -137,7 +145,9 @@ def emit_check_failure(
         printer: Printer used for the text-mode ``Fix:`` line.
         check: Short check name, for example ``"tree"``.
         problems: The drift or regression messages the command already built.
-        fix: Repair command and the files it rewrites.
+        fix: Repair command and the files it rewrites, or ``None`` when no
+            command repairs the failure. Text mode then prints no ``Fix:`` line
+            and JSON mode reports ``"fix": null``.
         as_json: Print the JSON object instead of the ``Fix:`` line.
         stream: Text-mode destination; ``sys.stderr`` resolved at call time
             when ``None``.
@@ -149,12 +159,15 @@ def emit_check_failure(
                 "check": check,
                 "ok": False,
                 "problems": problems,
-                "fix": {"command": fix.command, "touches": list(fix.touches)},
+                "fix": None
+                if fix is None
+                else {"command": fix.command, "touches": list(fix.touches)},
             },
             json_out,
         )
         return
-    printer.action(_fix_line(fix), stream=stream if stream is not None else sys.stderr)
+    if fix is not None:
+        printer.action(_fix_line(fix), stream=stream if stream is not None else sys.stderr)
 
 
 def emit_check_error(
@@ -192,13 +205,19 @@ def report_unreadable_lock(
     fix: CheckFix,
     strict: bool,
     as_json: bool,
+    error: BaseException | None = None,
     json_out: IO[str] | None = None,
 ) -> int:
-    """Report a lock file that cannot be parsed as a failed check with a usable fix.
+    """Report a lock file that cannot be read as a failed check.
 
     A lock left with merge conflict markers fails to parse. That is a failed
     check, not a crash: the error line is printed on stderr, followed by the
     same fix the command offers for ordinary drift (or the JSON object).
+
+    A lock the operating system refuses to open (a ``LockReadError``) is
+    reported the same way but with the reason and no fix. Rewriting cannot
+    help while the file stays unreadable, so the text mode prints no ``Fix:``
+    line and the JSON object carries ``"fix": null``.
 
     Args:
         printer: Printer for the error line and the text-mode ``Fix:`` line.
@@ -206,16 +225,23 @@ def report_unreadable_lock(
         fix: The command's normal repair; ``touches[0]`` names the lock.
         strict: Whether the command exits 1 on a failed check.
         as_json: Print the JSON object instead of the ``Fix:`` line.
+        error: The exception that was caught; selects the message and the fix.
         json_out: JSON-mode destination; ``sys.stdout`` when ``None``.
 
     Returns:
         The exit code the command uses for a failed check: 1 when ``strict``,
         otherwise 0.
     """
-    message = f"Lock file {fix.touches[0]} is unreadable (merge conflict markers?)"
+    lock = fix.touches[0]
+    repair: CheckFix | None = fix
+    if isinstance(error, LockReadError):
+        message = f"Lock file {lock} cannot be read: {error.strerror or error}"
+        repair = None
+    else:
+        message = f"Lock file {lock} is unreadable (merge conflict markers?)"
     printer.line(message, ok=False, stream=sys.stderr)
     emit_check_failure(
-        printer, check=check, problems=[message], fix=fix, as_json=as_json, json_out=json_out
+        printer, check=check, problems=[message], fix=repair, as_json=as_json, json_out=json_out
     )
     return 1 if strict else 0
 

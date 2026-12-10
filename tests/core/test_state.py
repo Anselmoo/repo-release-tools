@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from repo_release_tools.state import (
+    LockReadError,
     _dict_to_toml,
     _toml_value,
     artifacts_lock_is_current,
@@ -164,6 +165,16 @@ class TestReadWriteLock:
         """Should return empty dict when file does not exist."""
         result = read_lock(tmp_path / "nonexistent.toml")
         assert result == {}
+
+    def test_read_lock_wraps_an_os_refusal_with_the_cause(self, tmp_path: Path) -> None:
+        """A directory in the lock's place raises LockReadError, not a bare OSError."""
+        lock = tmp_path / "a.toml"
+        lock.mkdir()
+        with pytest.raises(LockReadError) as excinfo:
+            read_lock(lock)
+        assert isinstance(excinfo.value.__cause__, IsADirectoryError)
+        assert excinfo.value.strerror == "Is a directory"
+        assert str(lock) in str(excinfo.value)
 
     def test_write_then_read_lock(self, tmp_path: Path) -> None:
         """Should round-trip data through write then read."""

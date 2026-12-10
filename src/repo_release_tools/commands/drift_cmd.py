@@ -231,13 +231,14 @@ def cmd_check(args: argparse.Namespace) -> int:
         p.verbose_line(f"drift check: {root}", level=1)
         try:
             is_current, messages = lock_is_current(lock_path, sources)
-        except LOCK_UNREADABLE_ERRORS:
+        except LOCK_UNREADABLE_ERRORS as exc:
             return report_unreadable_lock(
                 p,
                 check="drift",
                 fix=_drift_fix(args, lock_path),
                 strict=True,
                 as_json=as_json,
+                error=exc,
                 json_out=json_out,
             )
         if is_current:

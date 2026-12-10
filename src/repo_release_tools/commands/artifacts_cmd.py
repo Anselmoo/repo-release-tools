@@ -218,13 +218,14 @@ def _run_artifacts_check(
     """
     try:
         is_current, drift_msgs = artifacts_lock_is_current(lock_path, targets, root)
-    except LOCK_UNREADABLE_ERRORS:
+    except LOCK_UNREADABLE_ERRORS as exc:
         return report_unreadable_lock(
             p,
             check="artifacts",
             fix=_artifacts_check_fix([], targets, root, lock_path),
             strict=strict,
             as_json=as_json,
+            error=exc,
             json_out=json_out,
         )
     if is_current:

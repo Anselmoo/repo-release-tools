@@ -732,9 +732,15 @@ def _run_health_check(
     fix = CheckFix(command="rrt doctor --snapshot", touches=(repo_relative(lock_path, root),))
     try:
         current, regressions = health_lock_is_current(lock_path, check_results)
-    except LOCK_UNREADABLE_ERRORS:
+    except LOCK_UNREADABLE_ERRORS as exc:
         return report_unreadable_lock(
-            p, check="health", fix=fix, strict=strict, as_json=as_json, json_out=json_out
+            p,
+            check="health",
+            fix=fix,
+            strict=strict,
+            as_json=as_json,
+            error=exc,
+            json_out=json_out,
         )
     if current:
         p.ok("No health regressions detected.")

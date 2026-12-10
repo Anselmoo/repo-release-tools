@@ -152,12 +152,31 @@ def _short_hash(h: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+class LockReadError(OSError):
+    """A lock file that exists could not be opened or read.
+
+    Raised by :func:`read_lock` for a permission error, a directory in the
+    lock's place or any other operating-system refusal. Callers can tell a
+    lock they cannot read from an ``OSError`` raised elsewhere, such as while
+    hashing a target file. The original error is the ``__cause__``.
+    """
+
+
 def read_lock(lock_path: Path) -> dict[str, Any]:
-    """Read and parse a TOML lockfile; return an empty dict if missing."""
-    if not lock_path.exists():
-        return {}
-    with lock_path.open("rb") as fh:
-        return tomllib.load(fh)
+    """Read and parse a TOML lockfile; return an empty dict if missing.
+
+    Raises:
+        LockReadError: When the file exists but the operating system refuses to read it.
+        tomllib.TOMLDecodeError: When the content is not valid TOML.
+        UnicodeDecodeError: When the content is not valid UTF-8.
+    """
+    try:
+        if not lock_path.exists():
+            return {}
+        raw = lock_path.read_bytes()
+    except OSError as exc:
+        raise LockReadError(exc.errno, exc.strerror, str(lock_path)) from exc
+    return tomllib.loads(raw.decode("utf-8"))
 
 
 def write_lock(lock_path: Path, data: dict[str, Any]) -> None:

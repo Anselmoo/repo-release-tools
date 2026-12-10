@@ -967,3 +967,40 @@ def test_snapshot_repairs_conflicted_lock(tmp_path: Path, monkeypatch: pytest.Mo
 
     assert _run(config, snapshot=True) == 0
     assert _run(config, check=True, strict=True) == 0
+
+
+def test_check_lock_that_cannot_be_opened_is_one_json_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _conflicted_artifacts_lock(tmp_path, monkeypatch)
+    lock = tmp_path / ".rrt" / "artifacts.lock.toml"
+    lock.unlink()
+    lock.mkdir()
+    capsys.readouterr()
+
+    assert _run(config, check=True, strict=True, json=True) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "artifacts"
+    assert payload["fix"] is None
+    assert payload["problems"][0].startswith("Lock file .rrt/artifacts.lock.toml cannot be read:")
+
+
+def test_check_unreadable_artifact_file_is_never_reported_as_a_lock_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _make_config(targets=[{"path": "badges/*.svg"}])
+    monkeypatch.chdir(tmp_path)
+    _write_svg(tmp_path / "badges" / "github.svg")
+    _run(config, snapshot=True)
+    capsys.readouterr()
+
+    def _boom(*_args: object, **_kwargs: object) -> str:
+        raise PermissionError(13, "Permission denied", "badges/github.svg")
+
+    monkeypatch.setattr("repo_release_tools.state.hash_file", _boom)
+
+    with pytest.raises(PermissionError, match="badges/github.svg"):
+        _run(config, check=True, strict=True, json=True)
+
+    assert "Lock file" not in capsys.readouterr().out

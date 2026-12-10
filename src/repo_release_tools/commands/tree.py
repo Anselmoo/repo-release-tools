@@ -1371,9 +1371,15 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
         try:
             legacy = tree_lock_is_legacy(read_lock(lock_file))
             current, drifted = tree_lock_is_current(lock_file, tree_meta)
-        except LOCK_UNREADABLE_ERRORS:
+        except LOCK_UNREADABLE_ERRORS as exc:
             return report_unreadable_lock(
-                p, check="tree", fix=fix, strict=strict, as_json=as_json, json_out=json_out
+                p,
+                check="tree",
+                fix=fix,
+                strict=strict,
+                as_json=as_json,
+                error=exc,
+                json_out=json_out,
             )
         if current:
             p.ok("No tree structure drift detected.")

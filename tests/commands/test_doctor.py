@@ -1614,3 +1614,20 @@ def test_doctor_snapshot_repairs_conflicted_lock(
 
     assert doctor.cmd_doctor(_args_snapshot(snapshot=True)) == 0
     assert doctor.cmd_doctor(_args_snapshot(check=True, strict=True)) == 0
+
+
+def test_doctor_check_lock_that_cannot_be_opened_is_one_json_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _conflicted_health_lock(tmp_path, monkeypatch)
+    lock = tmp_path / ".rrt" / "health.lock.toml"
+    lock.unlink()
+    lock.mkdir()
+    capsys.readouterr()
+
+    assert doctor.cmd_doctor(_json_args(strict=True)) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "health"
+    assert payload["fix"] is None
+    assert payload["problems"][0].startswith("Lock file .rrt/health.lock.toml cannot be read:")

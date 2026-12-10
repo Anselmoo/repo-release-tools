@@ -854,3 +854,61 @@ def test_tracked_symlink_is_a_leaf_whether_or_not_its_target_exists(
     else:
         (tmp_path / "shared").mkdir()
     assert tree.cmd_tree(_args(check=True, strict=True)) == 0
+
+
+def _lock_made_a_directory(lock: Path) -> None:
+    lock.unlink()
+    lock.mkdir()
+
+
+def test_check_lock_that_cannot_be_opened_is_one_json_failure_without_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _lock_made_a_directory(_conflicted_tree_lock(tmp_path, monkeypatch))
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=True, json=True)) == 1
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["check"] == "tree"
+    assert payload["ok"] is False
+    assert payload["fix"] is None
+    assert len(payload["problems"]) == 1
+    assert payload["problems"][0].startswith("Lock file .rrt/tree.lock.toml cannot be read:")
+    assert "Fix:" not in captured.err
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="chmod 000 does not block this user",
+)
+def test_check_permission_denied_lock_is_one_json_failure_without_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lock = _conflicted_tree_lock(tmp_path, monkeypatch)
+    lock.chmod(0)
+    capsys.readouterr()
+
+    try:
+        assert tree.cmd_tree(_args(check=True, strict=False, json=True)) == 0
+    finally:
+        lock.chmod(0o644)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["fix"] is None
+    assert "Permission denied" in payload["problems"][0]
+
+
+def test_check_text_for_a_lock_that_cannot_be_opened_prints_no_fix_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _lock_made_a_directory(_conflicted_tree_lock(tmp_path, monkeypatch))
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=True)) == 1
+
+    err = capsys.readouterr().err
+    assert "Lock file .rrt/tree.lock.toml cannot be read:" in err
+    assert "Fix:" not in err

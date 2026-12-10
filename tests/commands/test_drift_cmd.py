@@ -300,3 +300,17 @@ def test_cmd_check_text_source_failure_names_the_file(
     assert captured.out == ""
     assert "Cannot read drift surface" in captured.err
     assert ".claude/settings.json" in captured.err
+
+
+def test_cmd_check_lock_that_cannot_be_opened_is_one_json_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".rrt" / "drift.lock.toml").mkdir(parents=True)
+
+    assert cmd_check(Namespace(root=".", lock_file="drift.lock.toml", json=True)) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["check"] == "drift"
+    assert payload["fix"] is None
+    assert payload["problems"][0].startswith("Lock file .rrt/drift.lock.toml cannot be read:")
