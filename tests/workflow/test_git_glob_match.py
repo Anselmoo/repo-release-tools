@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -37,6 +38,8 @@ _FILES = (
     "star*/lit.txt",
     "note1.md",
     "9lives.md",
+    "caf\u00e9.txt",
+    "cafe.txt",
     "notex.md",
     "back\\slash.txt",
 )
@@ -75,6 +78,11 @@ _PATTERNS = (
     "back[\\\\]slash.txt",
     "src/a**c.py",
     "[]a]*/x.py",
+    "caf?.txt",
+    "caf??.txt",
+    "caf[\u00e9].txt",
+    "caf[^a].txt",
+    "caf\u00e9.txt",
     "NOTES.m\\",
     "tests/unit/",
     "docs/*/README.md",
@@ -119,3 +127,9 @@ def test_glob_match_documented_semantics() -> None:
     assert git.glob_match("docs/a.md", "docs") and git.glob_match("docs/a.md", "docs/")
     assert not git.glob_match("docs2/a.md", "docs")
     assert git.glob_match("new\nline/x.py", "new?line/*.py")
+
+
+def test_glob_match_handles_names_that_are_not_valid_utf8() -> None:
+    name = os.fsdecode(b"dir/caf\xe9.txt")
+    assert git.glob_match(name, "dir/caf?.txt")
+    assert git.glob_match(name, "dir/*")

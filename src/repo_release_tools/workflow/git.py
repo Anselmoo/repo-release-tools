@@ -1100,6 +1100,16 @@ def _compiled_glob(pattern: str) -> re.Pattern[str]:
         return re.compile(_NEVER_MATCHES)
 
 
+def _as_bytes_text(text: str) -> str:
+    """Return *text* with one character per byte of its filesystem encoding.
+
+    Git matches ``?`` and ``[...]`` against single bytes, so ``caf?`` does not
+    match ``café``. Decoding the bytes as Latin-1 keeps that behaviour and also
+    keeps names that are not valid UTF-8 (surrogate escapes) matchable.
+    """
+    return os.fsencode(text).decode("latin-1")
+
+
 def glob_match(path: str, pattern: str) -> bool:
     """Return whether *path* matches *pattern* as ``git ls-files ':(top,glob)<pattern>'`` would.
 
@@ -1109,6 +1119,7 @@ def glob_match(path: str, pattern: str) -> bool:
     that equals a leading directory of *path* also matches (``docs`` and
     ``docs/`` match ``docs/a.md``), but a pattern with wildcards does not
     reach below the segments it spells out (``src/*`` skips ``src/a/b.py``).
+    ``?`` and ``[...]`` match one byte, as in git.
 
     Args:
         path: Repository-relative POSIX path.
@@ -1117,6 +1128,7 @@ def glob_match(path: str, pattern: str) -> bool:
     Returns:
         ``True`` when git would list *path* for that pathspec.
     """
+    path, pattern = _as_bytes_text(path), _as_bytes_text(pattern)
     if path == pattern or path.startswith(pattern.rstrip("/") + "/"):
         return True
     return _compiled_glob(pattern).fullmatch(path) is not None
