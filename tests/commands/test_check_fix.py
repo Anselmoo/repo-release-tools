@@ -6,9 +6,11 @@ import argparse
 import io
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
+from repo_release_tools import cli
 from repo_release_tools.commands._check_fix import (
     CheckFix,
     add_json_flag,
@@ -120,3 +122,38 @@ def test_add_json_flag_defaults_false_and_sets_true() -> None:
     assert parser.parse_args(["--json"]).json is True
     help_text = parser.format_help()
     assert "Emit one JSON object" in help_text
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["tree", "--check", "--json"],
+        ["artifacts", "--check", "--json"],
+        ["drift", "check", "--json"],
+        ["doctor", "--check", "--json"],
+    ],
+)
+def test_real_parser_accepts_json_on_every_wired_check(argv: list[str]) -> None:
+    args = cli.build_parser().parse_args(argv)
+
+    assert args.json is True
+    assert cli.build_parser().parse_args(argv[:-1]).json is False
+
+
+def test_main_entrypoint_keeps_stdout_to_one_json_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    surface = tmp_path / ".claude" / "settings.json"
+    surface.parent.mkdir(parents=True)
+    surface.write_text("{}\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["rrt", "drift", "check", "--json"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+
+    captured = capsys.readouterr()
+    assert excinfo.value.code == 1
+    payload = json.loads(captured.out)
+    assert payload["fix"]["command"] == "rrt drift generate"
+    assert "drift lockfile is stale" in captured.err
