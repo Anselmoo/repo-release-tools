@@ -304,10 +304,19 @@ def _batch_ignored_by_git(paths_from_repo_root: list[str], *, repo_root: Path) -
     return {os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
 
 
+def _is_real_dir(path: Path) -> bool:
+    """Return whether *path* is a directory itself, not a symlink to one.
+
+    A symlink is a leaf whether or not its target exists, so the walk, the
+    lock and the sort order never depend on untracked target state.
+    """
+    return not path.is_symlink() and path.is_dir()
+
+
 def _sorted_children(path: Path) -> list[Path]:
-    """Return deterministic children (dirs first, then files)."""
+    """Return deterministic children (real directories first, then files and symlinks)."""
     items = sorted(path.iterdir(), key=lambda p: p.name.lower())
-    return sorted(items, key=lambda p: (not p.is_dir(), p.name.lower()))
+    return sorted(items, key=lambda p: (not _is_real_dir(p), p.name.lower()))
 
 
 def _render_ascii_tree(entries: list[TreeEntry]) -> str:
@@ -681,14 +690,13 @@ def _build_entries(
         if rel_text is not None and ignore_cache.get(rel_text, False):
             continue
 
-        is_dir = child.is_dir()
-        is_symlink = child.is_symlink()
+        is_dir = _is_real_dir(child)
 
         if dirs_only and not is_dir:
             continue
 
         child_nodes: list[TreeEntry] | None = None
-        if is_dir and not is_symlink and (max_depth is None or depth < max_depth):
+        if is_dir and (max_depth is None or depth < max_depth):
             child_nodes = _build_entries(
                 child,
                 root=root,

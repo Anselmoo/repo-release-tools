@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -659,3 +660,44 @@ def test_clean_orphan_skips_a_file_that_is_not_utf8(tmp_path: Path) -> None:
 
     assert result.status == "skipped"
     assert orphan.read_bytes() == data
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("target_at_generate", [True, False])
+def test_tracked_symlink_is_a_leaf_whatever_its_target_does(
+    tmp_path: Path, target_at_generate: bool
+) -> None:
+    repo = _git_repo(
+        tmp_path, {"src/a/m.py": "", "src/a/pkg/x.py": "", "src/a/zz.py": ""}, track=("src/a",)
+    )
+    os.symlink("elsewhere", repo / "src" / "a" / "link")
+    _git(repo, "add", "src/a/link")
+    if target_at_generate:
+        (repo / "src" / "a" / "elsewhere").mkdir()
+    cfg = MapConfig(root="src")
+
+    generate(cfg, repo)
+    lines = _tree_body(repo / "src" / "a" / "README.md").splitlines()
+    names = [line.split("── ", 1)[1] for line in lines if "── " in line]
+    assert names == ["pkg/", "README.md", "x.py", "README.md", "link", "m.py", "zz.py"]
+
+    target = repo / "src" / "a" / "elsewhere"
+    if target_at_generate:
+        target.rmdir()
+    else:
+        target.mkdir()
+    assert detect_drift(cfg, repo) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_filesystem_fallback_shows_a_symlink_to_a_directory_as_a_file(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, {"src/a/m.py": "", "src/a/real/x.py": ""})
+    os.symlink("real", repo / "src" / "a" / "link")
+
+    generate(MapConfig(root="src"), repo)
+
+    lines = _tree_body(repo / "src" / "a" / "README.md").splitlines()
+    names = [line.split("── ", 1)[1] for line in lines if "── " in line]
+    assert "link" in names
+    assert "link/" not in names
+    assert names.count("x.py") == 1

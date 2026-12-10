@@ -223,6 +223,15 @@ def build_tree_section(
     )
 
 
+def _is_real_dir(path: Path) -> bool:
+    """Return whether *path* is a directory itself, not a symlink to one.
+
+    A symlink is a leaf whether or not its target exists, so a README tree
+    never changes with untracked or ignored target state.
+    """
+    return not path.is_symlink() and path.is_dir()
+
+
 def _render_directory_tree(
     directory: Path, *, max_depth: int, ignored: frozenset[str]
 ) -> list[str]:
@@ -238,7 +247,7 @@ def _render_directory_tree(
                     for c in current.iterdir()
                     if c.name not in ignored and not c.name.startswith(".")
                 ),
-                key=lambda c: (not c.is_dir(), c.name),
+                key=lambda c: (not _is_real_dir(c), c.name),
             )
         except OSError:
             return []
@@ -246,9 +255,9 @@ def _render_directory_tree(
         for idx, child in enumerate(children):
             last = idx == len(children) - 1
             connector = "└── " if last else "├── "
-            suffix = "/" if child.is_dir() else ""
-            out.append(f"{prefix}{connector}{child.name}{suffix}")
-            if child.is_dir():
+            is_dir = _is_real_dir(child)
+            out.append(f"{prefix}{connector}{child.name}{'/' if is_dir else ''}")
+            if is_dir:
                 next_prefix = prefix + ("    " if last else "│   ")
                 out.extend(_walk(child, next_prefix, depth + 1))
         return out
@@ -263,7 +272,8 @@ def _render_tracked_tree(
 
     A tracked path that no longer exists on disk is left out, so a file
     deleted but not yet removed from the index does not appear. A tracked
-    path that is a directory on disk, such as a submodule, is shown as one.
+    path that is a directory on disk, such as a submodule, is shown as one. A
+    symlink is always shown as a file, whether or not its target exists.
     """
 
     def _walk(node: dict[str, Any], current: Path, prefix: str, depth: int) -> list[str]:
@@ -277,13 +287,13 @@ def _render_tracked_tree(
                 and not name.startswith(".")
                 and os.path.lexists(current / name)
             ),
-            key=lambda item: (not item[1].is_dir(), item[0]),
+            key=lambda item: (not _is_real_dir(item[1]), item[0]),
         )
         out: list[str] = []
         for idx, (name, path, child) in enumerate(children):
             last = idx == len(children) - 1
             connector = "└── " if last else "├── "
-            is_dir = path.is_dir()
+            is_dir = _is_real_dir(path)
             out.append(f"{prefix}{connector}{name}{'/' if is_dir else ''}")
             if is_dir:
                 next_prefix = prefix + ("    " if last else "│   ")

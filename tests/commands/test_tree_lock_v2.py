@@ -831,3 +831,26 @@ def test_snapshot_and_check_read_the_git_index_once(
     assert tree.cmd_tree(_args(**{flag: True})) == 0
 
     assert len(calls) == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("snapshot_with_target", [True, False])
+def test_tracked_symlink_is_a_leaf_whether_or_not_its_target_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, snapshot_with_target: bool
+) -> None:
+    _repo(tmp_path, ["a.py", "keep/b.py"])
+    os.symlink("shared", tmp_path / "link")
+    if snapshot_with_target:
+        (tmp_path / "shared").mkdir()
+    _git(tmp_path, "add", "link")
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(snapshot=True)) == 0
+    assert "link" in _lock_paths(tmp_path)
+    assert "link/" not in _lock_paths(tmp_path)
+
+    if snapshot_with_target:
+        (tmp_path / "shared").rmdir()
+    else:
+        (tmp_path / "shared").mkdir()
+    assert tree.cmd_tree(_args(check=True, strict=True)) == 0
