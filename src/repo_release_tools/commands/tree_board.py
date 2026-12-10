@@ -284,22 +284,30 @@ def _board_for(
 
     The base comes from the policy's primary remote. An unreachable base is
     never replaced by another one: the board then has no rows. A git failure
-    after the base is resolved gives an error board that keeps the base and head.
+    after the base is resolved, whether a git error, an unreadable file or a bad
+    value, gives an error board that keeps the base, the head and the untracked paths.
     """
     base = resolve_base(repo_root, flag=base_flag, env=env, remote=policy.primary_remote)
     head = git.resolve_commit(repo_root, "HEAD")
     entries: list[DiffEntry] = []
     new_dirs: frozenset[str] = frozenset()
+    untracked: list[str] = []
     try:
         untracked = sorted(entry.path for entry in git.dirty_entries(repo_root) if entry.untracked)
         if base.sha is not None:
             entries = _diff_entries(repo_root, base.sha, staged=staged)
             new_dirs = _new_directories(repo_root, base.sha, entries)
-    except RuntimeError as exc:
-        return Board(base, head, (), (), strict, str(exc))
-    return build_board(
-        entries, policy, base=base, head=head, new_dirs=new_dirs, untracked=untracked, strict=strict
-    )
+        return build_board(
+            entries,
+            policy,
+            base=base,
+            head=head,
+            new_dirs=new_dirs,
+            untracked=untracked,
+            strict=strict,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        return Board(base, head, (), tuple(untracked), strict, str(exc))
 
 
 def run_board(
@@ -375,7 +383,7 @@ def _print_board_text(
                 printer.list_item(oneline(path), indent=2)
 
 
-def _failure_text(board: Board) -> str | None:
+def failure_text(board: Board) -> str | None:
     """Return the message of an error or an unreachable base, else ``None``."""
     return board.error or (board.base.error if not board.base.reachable else None)
 
@@ -420,7 +428,7 @@ def cmd_tree_board(args: argparse.Namespace) -> int:
                 strict=args.strict,
             )
         code = board_exit_code(board, allow_unreachable_base=args.allow_unreachable_base)
-        failure = _failure_text(board)
+        failure = failure_text(board)
         if args.json:
             payload = board_to_json(board)
             payload["exit_code"] = code

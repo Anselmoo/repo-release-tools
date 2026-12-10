@@ -590,6 +590,28 @@ def test_new_source_directory_without_a_purpose_fails(
     assert reasons["src/acme/extra/"] == "purpose-missing"
 
 
+def test_docs_map_alone_still_reports_a_missing_purpose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path.resolve() / "mapped"
+    config = (
+        '[project]\nname = "example"\nversion = "0.1.0"\n\n[tool.rrt]\n\n'
+        '[[tool.rrt.version_targets]]\npath = "pyproject.toml"\nkind = "pep621"\n\n'
+        '[tool.rrt.docs.map]\nroot = "src"\n'
+    )
+    fork = _make_repo(root, config)
+    monkeypatch.chdir(root)
+    _write(root, "src/acme/extra/__init__.py")
+    _commit_all(root, "extra")
+
+    assert _run("--base", fork, "--json") == 0
+    payload = _json(capsys)
+
+    reasons = {row["path"]: row["reason"] for row in _rows(payload)}
+    assert reasons["src/acme/extra/"] == "purpose-missing"
+    assert payload["hint"].startswith("No gates configured; only root files are checked.")
+
+
 # ---------------------------------------------------------------------------
 # Determinism and error paths of the shared core
 # ---------------------------------------------------------------------------
@@ -657,6 +679,31 @@ def test_run_board_turns_a_git_failure_into_an_error_board(
 
     assert board.status == "error"
     assert board.error is not None and "boom" in board.error
+
+
+@pytest.mark.parametrize(
+    "error", [OSError("disk gone"), RuntimeError("git failed"), ValueError("bad entry")]
+)
+@pytest.mark.parametrize("failing", ["diff_name_status", "existing_directories"])
+def test_failure_after_the_base_resolves_keeps_base_head_and_untracked(
+    repo: Path, base: str, monkeypatch: pytest.MonkeyPatch, failing: str, error: Exception
+) -> None:
+    _write(repo, "tests/test_a.py")
+    _commit_all(repo, "a")
+    _write(repo, "scratch.md")
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(tree_board.git, failing, boom)
+
+    board = run_board(repo, base_flag=base, env={}, staged=False, strict=None)
+
+    assert board.status == "error"
+    assert board.error == str(error)
+    assert board.base.sha == base
+    assert board.head == _git(repo, "rev-parse", "HEAD")
+    assert board.untracked == ("scratch.md",)
 
 
 def test_run_board_survives_git_missing(
