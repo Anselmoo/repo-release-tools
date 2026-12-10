@@ -2,9 +2,8 @@
 
 `rrt docs map --check` compares each freshly generated block with the anchored
 block that is actually stored in the target file. No lock file is read or
-written, so the check cannot disagree with the files and leaves nothing behind
-that could conflict on merge. The module keeps its historical name because
-other code imports it.
+written. The check therefore cannot disagree with the files. Nothing is left
+behind that could conflict on merge.
 
 ## Overview
 
@@ -36,8 +35,9 @@ to rewrite the block and clear the drift.
 Text outside the anchors is never compared, so prose around the block is free
 to change. Line endings are normalised, so a CRLF checkout does not drift.
 
-With `on_conflict = "skip"` the check never reports `missing-anchor`. That
-mode leaves existing files alone, so it cannot fix a stale block either.
+With `on_conflict = "skip"` the check reports only `missing-file`. That mode
+never rewrites an existing file, so a stale block or missing anchor there
+could not be fixed.
 
 Orphans are found among git-tracked files when git is available. Otherwise
 every purpose file under the map root is inspected, skipping hidden and
@@ -137,7 +137,8 @@ def _check_target(directory: Path, config: MapConfig, repo_root: Path) -> DriftI
         repo_root: Repository root used to name the directory.
 
     Returns:
-        The drift found, or ``None`` when the file already holds the generated block.
+        The drift found, or ``None`` when the file already holds the generated block
+        or ``on_conflict`` is ``"skip"`` and the file exists.
     """
     rel = directory.relative_to(repo_root).as_posix()
     expected = build_full_block(directory, config, repo_root)
@@ -145,13 +146,13 @@ def _check_target(directory: Path, config: MapConfig, repo_root: Path) -> DriftI
     path = directory / config.file_name
     if not path.is_file():
         return DriftItem("missing-file", rel, expected_hash, None)
+    if config.on_conflict == "skip":
+        return None
     try:
         actual = _anchored_body(_read_text(path))
     except ValueError:
         return DriftItem("stale", rel, expected_hash, None)
     if actual is None:
-        if config.on_conflict == "skip":
-            return None
         return DriftItem("missing-anchor", rel, expected_hash, None)
     if actual == expected:
         return None
@@ -220,8 +221,9 @@ def detect_drift(config: MapConfig, repo_root: Path) -> list[DriftItem]:
 
     Returns:
         Drift items sorted by ``(kind, directory)``; empty when ``rrt docs map``
-        would leave every file unchanged. ``missing-anchor`` is omitted when
-        ``config.on_conflict`` is ``"skip"``.
+        would leave every file unchanged. When ``config.on_conflict`` is ``"skip"``
+        existing files are not compared, so only ``missing-file`` and
+        ``orphan-block`` items can appear.
     """
     directories = iter_target_directories(config, repo_root)
     drift = [

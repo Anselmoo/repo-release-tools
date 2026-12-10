@@ -269,6 +269,10 @@ def generate(config: MapConfig, repo_root: Path, *, dry_run: bool = False) -> li
     `rrt docs map --check`) finds all files up to date. Files created in the
     first pass report ``created``; an ``uptodate`` file the second pass had to
     rewrite reports ``updated``.
+
+    A dry run writes nothing, so it cannot settle: its statuses describe the
+    first pass only and may report ``uptodate`` for a parent file that a real
+    run would rewrite as ``updated``.
     """
     results: list[MapResult] = []
     for directory in iter_target_directories(config, repo_root):

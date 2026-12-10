@@ -382,3 +382,14 @@ def test_generate_second_pass_keeps_skip_mode_for_existing_files(tmp_path: Path)
     assert statuses == {"a": "skipped", "b": "created"}
     assert (repo / "src" / "a" / "README.md").read_text(encoding="utf-8") == "hand written\n"
     assert {r.status for r in generate(cfg, repo)} == {"skipped"}
+
+
+def test_generate_dry_run_reports_first_pass_statuses_only(tmp_path: Path) -> None:
+    """A dry run cannot settle, so a parent reads uptodate while a real run rewrites it."""
+    repo = _make_repo(tmp_path, {"src/a/m.py": "", "src/a/sub/m.py": ""})
+    generate(MapConfig(root="src", include=("src/a",)), repo)
+    cfg = MapConfig(root="src")
+    dry = {r.directory.name: r.status for r in generate(cfg, repo, dry_run=True)}
+    assert dry == {"a": "uptodate", "sub": "created"}
+    real = {r.directory.name: r.status for r in generate(cfg, repo)}
+    assert real == {"a": "updated", "sub": "created"}

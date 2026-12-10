@@ -190,21 +190,36 @@ def test_detect_drift_skip_mode_suppresses_missing_anchor(tmp_path: Path) -> Non
     assert detect_drift(cfg, repo) == []
 
 
-def test_detect_drift_skip_mode_still_reports_missing_file_and_stale(tmp_path: Path) -> None:
-    """Skip mode creates absent files and compares anchored blocks, so both still drift."""
+def test_detect_drift_skip_mode_reports_only_missing_file(tmp_path: Path) -> None:
+    """Skip mode never rewrites existing files, so only a missing file can drift."""
     cfg = MapConfig(root="src", on_conflict="skip")
     repo, _ = _generated_repo(tmp_path, cfg)
     (repo / "src" / "b" / "README.md").unlink()
     readme = repo / "src" / "a" / "README.md"
     readme.write_text(readme.read_text().replace("## Purpose", "## Edited"), encoding="utf-8")
-    kinds = {(d.kind, d.directory) for d in detect_drift(cfg, repo)}
-    assert kinds == {("missing-file", "src/b"), ("stale", "src/a")}
+    assert [(d.kind, d.directory) for d in detect_drift(cfg, repo)] == [("missing-file", "src/b")]
+
+
+def test_detect_drift_skip_mode_ignores_stale_block(tmp_path: Path) -> None:
+    """A hand-edited block under skip is not drift, since generate cannot fix it."""
+    cfg = MapConfig(root="src", on_conflict="skip")
+    repo, _ = _generated_repo(tmp_path, cfg)
+    readme = repo / "src" / "a" / "README.md"
+    readme.write_text(readme.read_text().replace("## Purpose", "## Edited"), encoding="utf-8")
+    assert detect_drift(cfg, repo) == []
+
+
+def test_detect_drift_unterminated_anchor_under_skip_is_not_drift(tmp_path: Path) -> None:
+    """An unterminated anchor under skip is left alone, like any existing file."""
+    cfg = MapConfig(root="src", on_conflict="skip")
+    repo, _ = _generated_repo(tmp_path, cfg)
+    (repo / "src" / "a" / "README.md").write_text(f"{_START}\nbody\n", encoding="utf-8")
+    assert detect_drift(cfg, repo) == []
 
 
 def test_detect_drift_flags_unterminated_anchor_as_stale(tmp_path: Path) -> None:
     """A start marker without its end marker cannot be a valid block."""
-    cfg = MapConfig(root="src", on_conflict="skip")
-    repo, _ = _generated_repo(tmp_path, cfg)
+    repo, cfg = _generated_repo(tmp_path)
     (repo / "src" / "a" / "README.md").write_text(f"{_START}\nbody\n", encoding="utf-8")
     drift = detect_drift(cfg, repo)
     assert [(d.kind, d.directory) for d in drift] == [("stale", "src/a")]
