@@ -18,6 +18,7 @@ from repo_release_tools.commands._check_fix import (
     emit_check_failure,
     emit_check_ok,
     json_stdout_guard,
+    report_unreadable_lock,
 )
 from repo_release_tools.ui import DryRunPrinter
 
@@ -184,3 +185,31 @@ def test_error_honours_explicit_json_out() -> None:
         DryRunPrinter(dry_run=False), check="x", message="m", as_json=True, json_out=buffer
     )
     assert json.loads(buffer.getvalue())["problems"] == ["m"]
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_report_unreadable_lock_text_and_exit_code(
+    capsys: pytest.CaptureFixture[str], strict: bool, rc: int
+) -> None:
+    result = report_unreadable_lock(
+        DryRunPrinter(dry_run=False), check="tree", fix=_FIX, strict=strict, as_json=False
+    )
+
+    err = capsys.readouterr().err
+    assert result == rc
+    assert "Lock file .rrt/tree.lock.toml is unreadable (merge conflict markers?)" in err
+    assert err.count("Fix: rrt tree --snapshot (rewrites: .rrt/tree.lock.toml)") == 1
+
+
+def test_report_unreadable_lock_json(capsys: pytest.CaptureFixture[str]) -> None:
+    report_unreadable_lock(
+        DryRunPrinter(dry_run=False), check="tree", fix=_FIX, strict=True, as_json=True
+    )
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "check": "tree",
+        "ok": False,
+        "problems": ["Lock file .rrt/tree.lock.toml is unreadable (merge conflict markers?)"],
+        "fix": {"command": "rrt tree --snapshot", "touches": [".rrt/tree.lock.toml"]},
+    }

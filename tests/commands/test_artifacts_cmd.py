@@ -913,3 +913,57 @@ def test_snapshot_with_check_and_json_emits_ok_object(
         "fix": None,
     }
     assert "Artifact snapshot written" in captured.err
+
+
+_CONFLICTED = "<<<<<<< HEAD\n[meta]\nschema = 2\n=======\n[meta]\nschema = 1\n>>>>>>> branch\n"
+
+
+def _conflicted_artifacts_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RrtConfig:
+    monkeypatch.chdir(tmp_path)
+    _write_svg(tmp_path / "badges" / "github.svg")
+    config = _make_config(targets=[{"path": "badges/*.svg"}])
+    _run(config, snapshot=True)
+    (tmp_path / ".rrt" / "artifacts.lock.toml").write_text(_CONFLICTED, encoding="utf-8")
+    return config
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_check_unreadable_lock_text_reports_fix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    config = _conflicted_artifacts_lock(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert _run(config, check=True, strict=strict) == rc
+
+    err = capsys.readouterr().err
+    assert "Lock file .rrt/artifacts.lock.toml is unreadable (merge conflict markers?)" in err
+    assert err.count("Fix:") == 1
+    assert _ARTIFACTS_FIX in err
+
+
+def test_check_unreadable_lock_json_reports_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _conflicted_artifacts_lock(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert _run(config, check=True, strict=True, json=True) == 1
+
+    assert json.loads(capsys.readouterr().out) == {
+        "check": "artifacts",
+        "ok": False,
+        "problems": ["Lock file .rrt/artifacts.lock.toml is unreadable (merge conflict markers?)"],
+        "fix": {"command": "rrt artifacts --snapshot", "touches": [".rrt/artifacts.lock.toml"]},
+    }
+
+
+def test_snapshot_repairs_conflicted_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _conflicted_artifacts_lock(tmp_path, monkeypatch)
+
+    assert _run(config, snapshot=True) == 0
+    assert _run(config, check=True, strict=True) == 0

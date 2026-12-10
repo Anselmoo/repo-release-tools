@@ -140,6 +140,7 @@ from pathlib import Path
 from typing import IO, Any, TypeAlias
 
 from repo_release_tools.commands._check_fix import (
+    LOCK_UNREADABLE_ERRORS,
     CheckFix,
     add_json_flag,
     emit_check_error,
@@ -147,6 +148,7 @@ from repo_release_tools.commands._check_fix import (
     emit_check_ok,
     json_stdout_guard,
     repo_relative,
+    report_unreadable_lock,
 )
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
@@ -1341,8 +1343,14 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
 
     if do_check:
         lock_file = tree_lock_path(root)
-        legacy = tree_lock_is_legacy(read_lock(lock_file))
-        current, drifted = tree_lock_is_current(lock_file, tree_meta)
+        fix = _tree_check_fix(opts, root_input=root_input, root=root, repo_root=repo_root)
+        try:
+            legacy = tree_lock_is_legacy(read_lock(lock_file))
+            current, drifted = tree_lock_is_current(lock_file, tree_meta)
+        except LOCK_UNREADABLE_ERRORS:
+            return report_unreadable_lock(
+                p, check="tree", fix=fix, strict=strict, as_json=as_json, json_out=json_out
+            )
         if current:
             p.ok("No tree structure drift detected.")
             if legacy:
@@ -1357,7 +1365,7 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
             p,
             drifted=drifted,
             strict=strict,
-            fix=_tree_check_fix(opts, root_input=root_input, root=root, repo_root=repo_root),
+            fix=fix,
             as_json=as_json,
             json_out=json_out,
         )

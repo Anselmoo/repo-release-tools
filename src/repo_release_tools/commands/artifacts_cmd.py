@@ -79,6 +79,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from repo_release_tools.commands._check_fix import (
+    LOCK_UNREADABLE_ERRORS,
     CheckFix,
     add_json_flag,
     emit_check_error,
@@ -86,6 +87,7 @@ from repo_release_tools.commands._check_fix import (
     emit_check_ok,
     json_stdout_guard,
     repo_relative,
+    report_unreadable_lock,
 )
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._common import describe_config_load_error
@@ -214,7 +216,17 @@ def _run_artifacts_check(
     drift an error (exit 1), for CI gates. Drift in either mode ends with the
     shared fix hint, or with one JSON object when ``as_json`` is set.
     """
-    is_current, drift_msgs = artifacts_lock_is_current(lock_path, targets, root)
+    try:
+        is_current, drift_msgs = artifacts_lock_is_current(lock_path, targets, root)
+    except LOCK_UNREADABLE_ERRORS:
+        return report_unreadable_lock(
+            p,
+            check="artifacts",
+            fix=_artifacts_check_fix([], targets, root, lock_path),
+            strict=strict,
+            as_json=as_json,
+            json_out=json_out,
+        )
     if is_current:
         p.line("All artifact hashes verified — no drift detected.", ok=True)
         emit_check_ok(p, check="artifacts", as_json=as_json, json_out=json_out)

@@ -74,12 +74,14 @@ from pathlib import Path
 from typing import Any
 
 from repo_release_tools.commands._check_fix import (
+    LOCK_UNREADABLE_ERRORS,
     CheckFix,
     add_json_flag,
     emit_check_failure,
     emit_check_ok,
     json_stdout_guard,
     repo_relative,
+    report_unreadable_lock,
 )
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
@@ -199,7 +201,17 @@ def cmd_check(args: argparse.Namespace) -> int:
 
         p = VerbosePrinter(verbose=verbose)
         p.verbose_line(f"drift check: {root}", level=1)
-        is_current, messages = lock_is_current(lock_path, sources)
+        try:
+            is_current, messages = lock_is_current(lock_path, sources)
+        except LOCK_UNREADABLE_ERRORS:
+            return report_unreadable_lock(
+                p,
+                check="drift",
+                fix=_drift_fix(args, lock_path),
+                strict=True,
+                as_json=as_json,
+                json_out=json_out,
+            )
         if is_current:
             p.ok("drift lockfile is current")
             emit_check_ok(p, check="drift", as_json=as_json, json_out=json_out)

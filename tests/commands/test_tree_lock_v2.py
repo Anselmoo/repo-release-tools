@@ -596,3 +596,77 @@ def test_snapshot_with_check_and_json_emits_ok_object(
     captured = capsys.readouterr()
     assert json.loads(captured.out) == {"check": "tree", "ok": True, "problems": [], "fix": None}
     assert "Tree snapshot written" in captured.err
+
+
+_CONFLICTED = "<<<<<<< HEAD\n[meta]\nschema = 2\n=======\n[meta]\nschema = 1\n>>>>>>> branch\n"
+
+
+def _conflicted_tree_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    _repo(tmp_path, ["a.py"])
+    monkeypatch.chdir(tmp_path)
+    tree.cmd_tree(_args(snapshot=True))
+    lock = tmp_path / LOCK_REL
+    lock.write_text(_CONFLICTED, encoding="utf-8")
+    return lock
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_check_unreadable_lock_text_reports_fix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    _conflicted_tree_lock(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=strict)) == rc
+
+    err = capsys.readouterr().err
+    assert "Lock file .rrt/tree.lock.toml is unreadable (merge conflict markers?)" in err
+    assert err.count("Fix:") == 1
+    assert _TREE_FIX in err
+
+
+def test_check_unreadable_lock_json_reports_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _conflicted_tree_lock(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=True, json=True)) == 1
+
+    assert json.loads(capsys.readouterr().out) == {
+        "check": "tree",
+        "ok": False,
+        "problems": ["Lock file .rrt/tree.lock.toml is unreadable (merge conflict markers?)"],
+        "fix": {"command": "rrt tree --snapshot", "touches": [".rrt/tree.lock.toml"]},
+    }
+
+
+def test_check_non_utf8_lock_is_reported_as_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lock = _conflicted_tree_lock(tmp_path, monkeypatch)
+    lock.write_bytes(b"\xff\xfe\x00 not utf-8")
+    capsys.readouterr()
+
+    assert tree.cmd_tree(_args(check=True, strict=True, json=True)) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert "is unreadable" in payload["problems"][0]
+
+
+def test_snapshot_repairs_conflicted_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lock = _conflicted_tree_lock(tmp_path, monkeypatch)
+
+    assert tree.cmd_tree(_args(snapshot=True)) == 0
+
+    assert "<<<<<<<" not in lock.read_text(encoding="utf-8")
+    assert _lock_paths(tmp_path) == ["a.py"]
+    capsys.readouterr()
+    assert tree.cmd_tree(_args(check=True, strict=True)) == 0

@@ -27,6 +27,7 @@ import argparse
 import contextlib
 import json
 import sys
+import tomllib
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,9 @@ from typing import IO, Any
 from repo_release_tools.ui import DryRunPrinter, VerbosePrinter
 
 Printer = DryRunPrinter | VerbosePrinter
+
+LOCK_UNREADABLE_ERRORS = (tomllib.TOMLDecodeError, UnicodeDecodeError)
+"""Errors a lock file raises when it cannot be parsed, for example after merge conflict markers."""
 
 JSON_FLAG_HELP = "Emit one JSON object with the result and the fix command (for agents and CI)."
 
@@ -178,6 +182,41 @@ def emit_check_error(
     del printer
     if as_json:
         _dump({"check": check, "ok": False, "problems": [message], "fix": None}, json_out)
+
+
+def report_unreadable_lock(
+    printer: Printer,
+    *,
+    check: str,
+    fix: CheckFix,
+    strict: bool,
+    as_json: bool,
+    json_out: IO[str] | None = None,
+) -> int:
+    """Report a lock file that cannot be parsed as a failed check with a usable fix.
+
+    A lock left with merge conflict markers fails to parse. That is a failed
+    check, not a crash: the error line is printed on stderr, followed by the
+    same fix the command offers for ordinary drift (or the JSON object).
+
+    Args:
+        printer: Printer for the error line and the text-mode ``Fix:`` line.
+        check: Short check name, for example ``"tree"``.
+        fix: The command's normal repair; ``touches[0]`` names the lock.
+        strict: Whether the command exits 1 on a failed check.
+        as_json: Print the JSON object instead of the ``Fix:`` line.
+        json_out: JSON-mode destination; ``sys.stdout`` when ``None``.
+
+    Returns:
+        The exit code the command uses for a failed check: 1 when ``strict``,
+        otherwise 0.
+    """
+    message = f"Lock file {fix.touches[0]} is unreadable (merge conflict markers?)"
+    printer.line(message, ok=False, stream=sys.stderr)
+    emit_check_failure(
+        printer, check=check, problems=[message], fix=fix, as_json=as_json, json_out=json_out
+    )
+    return 1 if strict else 0
 
 
 def emit_check_ok(

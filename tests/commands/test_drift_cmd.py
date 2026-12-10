@@ -190,3 +190,49 @@ def test_cmd_check_fix_touches_absolute_lock_outside_root(
 
     touches = json.loads(capsys.readouterr().out)["fix"]["touches"]
     assert touches == [lock.as_posix()]
+
+
+_CONFLICTED = "<<<<<<< HEAD\n[meta]\nschema = 2\n=======\n[meta]\nschema = 1\n>>>>>>> branch\n"
+
+
+def _conflicted_drift_lock(root: Path) -> None:
+    _touch(root / ".claude" / "settings.json", '{"hooks": {}}\n')
+    _touch(root / ".rrt" / "drift.lock.toml", _CONFLICTED)
+
+
+def test_cmd_check_unreadable_lock_text_reports_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _conflicted_drift_lock(tmp_path)
+
+    assert cmd_check(Namespace(root=".", lock_file="drift.lock.toml")) == 1
+
+    err = capsys.readouterr().err
+    assert "Lock file .rrt/drift.lock.toml is unreadable (merge conflict markers?)" in err
+    assert err.count("Fix:") == 1
+    assert _DRIFT_FIX in err
+
+
+def test_cmd_check_unreadable_lock_json_reports_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _conflicted_drift_lock(tmp_path)
+
+    assert cmd_check(Namespace(root=".", lock_file="drift.lock.toml", json=True)) == 1
+
+    assert json.loads(capsys.readouterr().out) == {
+        "check": "drift",
+        "ok": False,
+        "problems": ["Lock file .rrt/drift.lock.toml is unreadable (merge conflict markers?)"],
+        "fix": {"command": "rrt drift generate", "touches": [".rrt/drift.lock.toml"]},
+    }
+
+
+def test_generate_repairs_conflicted_lock(tmp_path: Path) -> None:
+    _conflicted_drift_lock(tmp_path)
+    ns = {"root": str(tmp_path), "lock_file": "drift.lock.toml"}
+
+    assert cmd_generate(Namespace(dry_run=False, **ns)) == 0
+    assert cmd_check(Namespace(**ns)) == 0

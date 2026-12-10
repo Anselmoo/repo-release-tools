@@ -1559,3 +1559,58 @@ def test_doctor_snapshot_with_check_and_json_emits_ok_object(
         "fix": None,
     }
     assert "Health snapshot written" in captured.err
+
+
+_CONFLICTED = "<<<<<<< HEAD\n[meta]\nschema = 2\n=======\n[meta]\nschema = 1\n>>>>>>> branch\n"
+
+
+def _conflicted_health_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(doctor, "load_or_autodetect_config", lambda _: _make_config(tmp_path))
+    lock_path = tmp_path / ".rrt" / "health.lock.toml"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text(_CONFLICTED, encoding="utf-8")
+
+
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_doctor_check_unreadable_lock_text_reports_fix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
+) -> None:
+    _conflicted_health_lock(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert doctor.cmd_doctor(_args_snapshot(check=True, strict=strict)) == rc
+
+    err = capsys.readouterr().err
+    assert "Lock file .rrt/health.lock.toml is unreadable (merge conflict markers?)" in err
+    assert err.count("Fix:") == 1
+    assert _HEALTH_FIX in err
+
+
+def test_doctor_check_unreadable_lock_json_reports_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _conflicted_health_lock(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    assert doctor.cmd_doctor(_json_args(strict=True)) == 1
+
+    assert json.loads(capsys.readouterr().out) == {
+        "check": "health",
+        "ok": False,
+        "problems": ["Lock file .rrt/health.lock.toml is unreadable (merge conflict markers?)"],
+        "fix": {"command": "rrt doctor --snapshot", "touches": [".rrt/health.lock.toml"]},
+    }
+
+
+def test_doctor_snapshot_repairs_conflicted_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _conflicted_health_lock(tmp_path, monkeypatch)
+
+    assert doctor.cmd_doctor(_args_snapshot(snapshot=True)) == 0
+    assert doctor.cmd_doctor(_args_snapshot(check=True, strict=True)) == 0

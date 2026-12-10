@@ -264,6 +264,7 @@ from repo_release_tools.changelog import (
     has_unreleased_section,
 )
 from repo_release_tools.commands._check_fix import (
+    LOCK_UNREADABLE_ERRORS,
     CheckFix,
     add_json_flag,
     emit_check_error,
@@ -271,6 +272,7 @@ from repo_release_tools.commands._check_fix import (
     emit_check_ok,
     json_stdout_guard,
     repo_relative,
+    report_unreadable_lock,
 )
 from repo_release_tools.commands._common import describe_config_load_error
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
@@ -727,7 +729,13 @@ def _run_health_check(
     object when ``as_json`` is set.
     """
     lock_path = health_lock_path(root)
-    current, regressions = health_lock_is_current(lock_path, check_results)
+    fix = CheckFix(command="rrt doctor --snapshot", touches=(repo_relative(lock_path, root),))
+    try:
+        current, regressions = health_lock_is_current(lock_path, check_results)
+    except LOCK_UNREADABLE_ERRORS:
+        return report_unreadable_lock(
+            p, check="health", fix=fix, strict=strict, as_json=as_json, json_out=json_out
+        )
     if current:
         p.ok("No health regressions detected.")
         emit_check_ok(p, check="health", as_json=as_json, json_out=json_out)
@@ -742,7 +750,7 @@ def _run_health_check(
         p,
         check="health",
         problems=regressions,
-        fix=CheckFix(command="rrt doctor --snapshot", touches=(repo_relative(lock_path, root),)),
+        fix=fix,
         as_json=as_json,
         json_out=json_out,
     )
