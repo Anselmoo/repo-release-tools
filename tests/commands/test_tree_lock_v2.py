@@ -912,3 +912,19 @@ def test_check_text_for_a_lock_that_cannot_be_opened_prints_no_fix_line(
     err = capsys.readouterr().err
     assert "Lock file .rrt/tree.lock.toml cannot be read:" in err
     assert "Fix:" not in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_dirs_only_leaves_a_symlink_to_a_directory_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["pkg/a.py"])
+    (tmp_path / "shared").mkdir()
+    os.symlink("shared", tmp_path / "link")
+    monkeypatch.chdir(tmp_path)
+
+    assert tree.cmd_tree(_args(dirs_only=True, format="flat")) == 0
+
+    out = capsys.readouterr().out
+    assert "pkg" in out
+    assert "link" not in out

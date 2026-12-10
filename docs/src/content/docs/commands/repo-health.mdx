@@ -355,6 +355,8 @@ rejected alongside `--check`, `--snapshot`, or `--list`.
 
 On drift, `--check` prints a `Fix:` line naming the repair command and the
 files it rewrites. With `--json`, stdout carries one JSON object instead.
+An artifact file that cannot be read is an error, not drift. The object then
+carries `ok: false` and `fix: null`.
 
 ### Related docs
 
@@ -1153,8 +1155,8 @@ The command tracks a variety of sensitive agentic surfaces, including:
 - Only files matching the predefined surface patterns are tracked.
 - On drift, `check` prints a `Fix:` line naming the repair command and the
   files it rewrites. With `--json`, stdout carries one JSON object instead.
-- A surface file that cannot be read or decoded fails `check` with exit 1.
-  With `--json` the object carries `ok: false` and `fix: null`.
+- A surface file that cannot be read or decoded fails `check` and `generate`
+  with exit 1. With `check --json` the object carries `ok: false` and `fix: null`.
 
 ### Related docs
 
@@ -1992,7 +1994,11 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
 
 ### Caveats
 
-- Symlinked directories are listed but not recursively traversed.
+- A symlink is a leaf, whether or not its target exists. A tracked link to a
+    directory is listed as `link`, not `link/`, and is never traversed.
+    `--dirs-only` leaves symlinks to directories out.
+- A repo with a tracked symlink to a directory and a legacy hash lock shows
+    drift once. Run `rrt tree --snapshot` to clear it.
 - The root itself is not printed as a tree node; output begins with its
     children.
 - Rich formatting is optional and never required for baseline output.

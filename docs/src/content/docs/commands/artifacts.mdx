@@ -69,6 +69,8 @@ rejected alongside `--check`, `--snapshot`, or `--list`.
 
 On drift, `--check` prints a `Fix:` line naming the repair command and the
 files it rewrites. With `--json`, stdout carries one JSON object instead.
+An artifact file that cannot be read is an error, not drift. The object then
+carries `ok: false` and `fix: null`.
 
 ## Related docs
 

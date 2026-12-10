@@ -94,7 +94,11 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
 
 ## Caveats
 
-- Symlinked directories are listed but not recursively traversed.
+- A symlink is a leaf, whether or not its target exists. A tracked link to a
+    directory is listed as `link`, not `link/`, and is never traversed.
+    `--dirs-only` leaves symlinks to directories out.
+- A repo with a tracked symlink to a directory and a legacy hash lock shows
+    drift once. Run `rrt tree --snapshot` to clear it.
 - The root itself is not printed as a tree node; output begins with its
     children.
 - Rich formatting is optional and never required for baseline output.
@@ -171,6 +175,7 @@ from repo_release_tools.state import (
     tree_manifest_path,
     write_tree_lock,
 )
+from repo_release_tools.tools.fs import is_real_dir
 from repo_release_tools.tools.inject import (
     ANCHOR_END_TOKEN,
     ANCHOR_START_TOKEN,
@@ -304,19 +309,10 @@ def _batch_ignored_by_git(paths_from_repo_root: list[str], *, repo_root: Path) -
     return {os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
 
 
-def _is_real_dir(path: Path) -> bool:
-    """Return whether *path* is a directory itself, not a symlink to one.
-
-    A symlink is a leaf whether or not its target exists, so the walk, the
-    lock and the sort order never depend on untracked target state.
-    """
-    return not path.is_symlink() and path.is_dir()
-
-
 def _sorted_children(path: Path) -> list[Path]:
     """Return deterministic children (real directories first, then files and symlinks)."""
     items = sorted(path.iterdir(), key=lambda p: p.name.lower())
-    return sorted(items, key=lambda p: (not _is_real_dir(p), p.name.lower()))
+    return sorted(items, key=lambda p: (not is_real_dir(p), p.name.lower()))
 
 
 def _render_ascii_tree(entries: list[TreeEntry]) -> str:
@@ -690,7 +686,7 @@ def _build_entries(
         if rel_text is not None and ignore_cache.get(rel_text, False):
             continue
 
-        is_dir = _is_real_dir(child)
+        is_dir = is_real_dir(child)
 
         if dirs_only and not is_dir:
             continue

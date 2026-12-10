@@ -188,9 +188,9 @@ def detect_drift(config: MapConfig, repo_root: Path) -> list[DriftItem]:
     Returns:
         Drift items sorted by ``(kind, directory)``; empty when ``rrt docs map``
         would leave every file unchanged. A ``malformed-anchor`` item is the
-        exception: ``rrt docs map`` skips that file, so it is not a repair target. When ``config.on_conflict`` is ``"skip"``
-        existing files are not compared, so only ``missing-file`` items can
-        appear.
+        exception: ``rrt docs map`` skips that file, so it is not a repair
+        target. When ``config.on_conflict`` is ``"skip"`` existing files are
+        not compared, so only ``missing-file`` items can appear.
     """
     directories = iter_target_directories(config, repo_root)
     tracked = tracked_paths(repo_root)

@@ -314,3 +314,16 @@ def test_cmd_check_lock_that_cannot_be_opened_is_one_json_failure(
     assert payload["check"] == "drift"
     assert payload["fix"] is None
     assert payload["problems"][0].startswith("Lock file .rrt/drift.lock.toml cannot be read:")
+
+
+def test_cmd_generate_reports_an_undecodable_surface_without_a_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _unreadable_surface(tmp_path, "undecodable")
+
+    result = cmd_generate(Namespace(root=str(tmp_path), lock_file="drift.lock.toml", dry_run=False))
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert captured.err.count("Cannot read drift surface .claude/settings.json") == 1
+    assert not (tmp_path / ".rrt" / "drift.lock.toml").exists()

@@ -4,6 +4,7 @@
 - **tree**: migrate by running `rrt tree --snapshot` on the default branch and merging it into open branches, then `git rm .rrt/docs_map.lock.toml` and optionally register the `rrt-tree-lock` merge driver
 
 ### Fixed
+- **tree**: list a symlink as a leaf and report unreadable drift and artifact files as errors
 - **tree**: keep tracked names that are not valid UTF-8 from breaking the tree lock
 - **cli**: report a lock file with merge conflict markers as a failed check with a fix instead of a traceback
 - **docs**: settle nested docs map files in one run and stop reporting drift that `on_conflict = "skip"` cannot fix

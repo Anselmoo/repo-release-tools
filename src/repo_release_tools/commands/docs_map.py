@@ -31,6 +31,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from repo_release_tools.config import ignore_dir_names
+from repo_release_tools.tools.fs import is_real_dir
 from repo_release_tools.tools.inject import (
     extract_anchored_block,
     insert_anchor_stub_str,
@@ -228,15 +229,6 @@ def build_tree_section(
     )
 
 
-def _is_real_dir(path: Path) -> bool:
-    """Return whether *path* is a directory itself, not a symlink to one.
-
-    A symlink is a leaf whether or not its target exists, so a README tree
-    never changes with untracked or ignored target state.
-    """
-    return not path.is_symlink() and path.is_dir()
-
-
 def _render_directory_tree(
     directory: Path, *, max_depth: int, ignored: frozenset[str]
 ) -> list[str]:
@@ -252,7 +244,7 @@ def _render_directory_tree(
                     for c in current.iterdir()
                     if c.name not in ignored and not c.name.startswith(".")
                 ),
-                key=lambda c: (not _is_real_dir(c), c.name),
+                key=lambda c: (not is_real_dir(c), c.name),
             )
         except OSError:
             return []
@@ -260,7 +252,7 @@ def _render_directory_tree(
         for idx, child in enumerate(children):
             last = idx == len(children) - 1
             connector = "└── " if last else "├── "
-            is_dir = _is_real_dir(child)
+            is_dir = is_real_dir(child)
             out.append(f"{prefix}{connector}{child.name}{'/' if is_dir else ''}")
             if is_dir:
                 next_prefix = prefix + ("    " if last else "│   ")
@@ -297,13 +289,13 @@ def _render_tracked_tree(
                 and not name.startswith(".")
                 and _is_present(listing, current / name)
             ),
-            key=lambda item: (not _is_real_dir(item[1]), item[0]),
+            key=lambda item: (not is_real_dir(item[1]), item[0]),
         )
         out: list[str] = []
         for idx, (name, path, child) in enumerate(children):
             last = idx == len(children) - 1
             connector = "└── " if last else "├── "
-            is_dir = _is_real_dir(path)
+            is_dir = is_real_dir(path)
             out.append(f"{prefix}{connector}{name}{'/' if is_dir else ''}")
             if is_dir:
                 next_prefix = prefix + ("    " if last else "│   ")

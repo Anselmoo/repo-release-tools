@@ -57,8 +57,8 @@ The command tracks a variety of sensitive agentic surfaces, including:
 - Only files matching the predefined surface patterns are tracked.
 - On drift, `check` prints a `Fix:` line naming the repair command and the
   files it rewrites. With `--json`, stdout carries one JSON object instead.
-- A surface file that cannot be read or decoded fails `check` with exit 1.
-  With `--json` the object carries `ok: false` and `fix: null`.
+- A surface file that cannot be read or decoded fails `check` and `generate`
+  with exit 1. With `check --json` the object carries `ok: false` and `fix: null`.
 
 ## Related docs
 
@@ -179,12 +179,15 @@ def _add_drift_lock_arguments(parser: argparse.ArgumentParser) -> None:
 def cmd_generate(args: argparse.Namespace) -> int:
     """Write the drift lockfile for agent-facing surfaces."""
     root = Path(args.root)
-    sources = _collect_drift_sources(root)
+    verbose: int = getattr(args, "verbose", 0) or 0
+    p = DryRunPrinter(args.dry_run, verbose=verbose)
+    try:
+        sources = _collect_drift_sources(root)
+    except DriftSourceError as exc:
+        p.line(str(exc), ok=False, stream=sys.stderr)
+        return 1
     lock_data = build_lock(sources)
     lock_path = _lock_path(root, args.lock_file)
-    verbose: int = getattr(args, "verbose", 0) or 0
-
-    p = DryRunPrinter(args.dry_run, verbose=verbose)
     p.blank_line()
     p.header("Drift lock", Lock=str(lock_path), Surfaces=str(len(sources)))
     p.verbose_line(f"drift generate: {root}", level=1)

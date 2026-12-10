@@ -101,7 +101,11 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
 
 ## Caveats
 
-- Symlinked directories are listed but not recursively traversed.
+- A symlink is a leaf, whether or not its target exists. A tracked link to a
+    directory is listed as `link`, not `link/`, and is never traversed.
+    `--dirs-only` leaves symlinks to directories out.
+- A repo with a tracked symlink to a directory and a legacy hash lock shows
+    drift once. Run `rrt tree --snapshot` to clear it.
 - The root itself is not printed as a tree node; output begins with its
     children.
 - Rich formatting is optional and never required for baseline output.

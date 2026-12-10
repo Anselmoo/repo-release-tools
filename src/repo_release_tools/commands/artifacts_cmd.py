@@ -62,6 +62,8 @@ rejected alongside `--check`, `--snapshot`, or `--list`.
 
 On drift, `--check` prints a `Fix:` line naming the repair command and the
 files it rewrites. With `--json`, stdout carries one JSON object instead.
+An artifact file that cannot be read is an error, not drift. The object then
+carries `ok: false` and `fix: null`.
 
 ## Related docs
 
@@ -228,6 +230,11 @@ def _run_artifacts_check(
             error=exc,
             json_out=json_out,
         )
+    except OSError as exc:
+        message = f"Cannot read artifact {exc.filename or '?'}: {exc.strerror or exc}"
+        p.line(message, ok=False, stream=sys.stderr)
+        emit_check_error(p, check="artifacts", message=message, as_json=as_json, json_out=json_out)
+        return 1 if strict else 0
     if is_current:
         p.line("All artifact hashes verified — no drift detected.", ok=True)
         emit_check_ok(p, check="artifacts", as_json=as_json, json_out=json_out)

@@ -986,8 +986,13 @@ def test_check_lock_that_cannot_be_opened_is_one_json_failure(
     assert payload["problems"][0].startswith("Lock file .rrt/artifacts.lock.toml cannot be read:")
 
 
-def test_check_unreadable_artifact_file_is_never_reported_as_a_lock_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(("strict", "rc"), [(True, 1), (False, 0)])
+def test_check_unreadable_artifact_file_is_a_json_error_not_a_lock_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    rc: int,
 ) -> None:
     config = _make_config(targets=[{"path": "badges/*.svg"}])
     monkeypatch.chdir(tmp_path)
@@ -1000,7 +1005,13 @@ def test_check_unreadable_artifact_file_is_never_reported_as_a_lock_error(
 
     monkeypatch.setattr("repo_release_tools.state.hash_file", _boom)
 
-    with pytest.raises(PermissionError, match="badges/github.svg"):
-        _run(config, check=True, strict=True, json=True)
+    assert _run(config, check=True, strict=strict, json=True) == rc
 
-    assert "Lock file" not in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "check": "artifacts",
+        "ok": False,
+        "problems": ["Cannot read artifact badges/github.svg: Permission denied"],
+        "fix": None,
+    }
+    assert "Lock file" not in captured.out + captured.err
