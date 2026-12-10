@@ -927,7 +927,7 @@ def test_batch_ignored_returns_nonempty_set_from_stdout(
     import subprocess as _sp
 
     def fake_run(cmd: object, **kw: object) -> SimpleNamespace:
-        return SimpleNamespace(returncode=0, stdout="dist/\nbuild/\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout=b"dist/\0build/\0", stderr=b"")
 
     monkeypatch.setattr(_sp, "run", fake_run)
     result = tree._batch_ignored_by_git(["dist/", "build/"], repo_root=tmp_path)
@@ -967,7 +967,7 @@ def test_build_entries_rel_text_set_to_none_when_equal_repo_root(
     import subprocess as _sp
 
     def fake_run(cmd: object, **kw: object) -> SimpleNamespace:
-        return SimpleNamespace(returncode=1, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(_sp, "run", fake_run)
 

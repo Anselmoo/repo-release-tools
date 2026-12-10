@@ -770,3 +770,14 @@ def test_tree_docs_tell_users_to_migrate_on_the_default_branch_first() -> None:
     doc = tree.__doc__ or ""
     assert "Migrate on the default branch first, then merge it into open branches." in doc
     assert "uvx --from repo-release-tools rrt-hooks lock-merge %O %A %B %P" in doc
+
+
+def test_batch_ignored_matches_byte_and_non_ascii_names_in_a_real_repo(tmp_path: Path) -> None:
+    init_git_repo(tmp_path)
+    _write(tmp_path, ".gitignore", "*.txt\n")
+    byte_name = os.fsdecode(b"caf\xe9.txt")
+    names = [byte_name, "café.txt", "plain.txt", "keep.py", "has space.txt"]
+
+    ignored = tree._batch_ignored_by_git(names, repo_root=tmp_path)
+
+    assert ignored == {byte_name, "café.txt", "plain.txt", "has space.txt"}

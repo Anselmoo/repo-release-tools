@@ -280,30 +280,28 @@ def _is_ignored_by_git(path_from_repo_root: str, *, repo_root: Path) -> bool:
 def _batch_ignored_by_git(paths_from_repo_root: list[str], *, repo_root: Path) -> set[str]:
     """Return ignored paths for *paths_from_repo_root* via one git invocation.
 
-    Uses ``git check-ignore --stdin`` to avoid one subprocess per file.
-    Returns an empty set when no paths are ignored or when git reports no
-    matches. Other non-zero return codes are treated conservatively as
-    "no ignored paths" for this pass.
+    Uses ``git check-ignore -z --stdin`` to avoid one subprocess per file. Names
+    travel as NUL-separated bytes (``os.fsencode`` in, ``os.fsdecode`` out), so
+    a non-UTF-8 name reaches git intact and git never C-quotes a non-ASCII name
+    in its answer. Returns an empty set when no paths are ignored or when git
+    reports no matches. Other non-zero return codes are treated conservatively
+    as "no ignored paths" for this pass.
     """
     if not paths_from_repo_root:
         return set()
 
-    payload = "\n".join(paths_from_repo_root)
-    if payload:
-        payload += "\n"
-
+    payload = b"".join(os.fsencode(path) + b"\0" for path in paths_from_repo_root)
     result = subprocess.run(
-        ["git", "check-ignore", "--stdin"],
+        ["git", "check-ignore", "-z", "--stdin"],
         cwd=repo_root,
         input=payload,
         capture_output=True,
-        text=True,
         check=False,
     )
     if result.returncode not in (0, 1):
         return set()
 
-    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+    return {os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
 
 
 def _sorted_children(path: Path) -> list[Path]:
