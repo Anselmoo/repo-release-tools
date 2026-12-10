@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
+from repo_fixtures import init_git_repo
 
 from repo_release_tools.commands.docs_cmd import _cmd_map, cmd_docs
 
@@ -556,3 +558,85 @@ def test_cmd_map_dry_run_reports_a_missing_end_marker_instead_of_a_write(
     captured = capsys.readouterr()
     assert "has no end marker" in captured.err
     assert "would write" not in captured.out.lower()
+
+
+def _set_map_config(repo: Path, extra: str) -> None:
+    text = (repo / "pyproject.toml").read_text(encoding="utf-8")
+    head = text.split("[tool.rrt.docs.map]")[0]
+    (repo / "pyproject.toml").write_text(
+        f'{head}[tool.rrt.docs.map]\nroot = "src"\n{extra}', encoding="utf-8"
+    )
+
+
+def _file_bytes(repo: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(repo).as_posix(): path.read_bytes()
+        for path in repo.rglob("*")
+        if path.is_file() and ".git" not in path.relative_to(repo).parts
+    }
+
+
+def _real_run_writes(repo: Path) -> set[str]:
+    before = _file_bytes(repo)
+    assert _cmd_map(_check_args(repo, check=False)) == 0
+    after = _file_bytes(repo)
+    return {rel for rel, data in after.items() if before.get(rel) != data}
+
+
+def _repo_with_a_current_parent_and_a_missing_child(tmp_path: Path, *, git: bool) -> Path:
+    repo = _make_repo_with_map(tmp_path)
+    (repo / "src" / "a" / "sub").mkdir()
+    (repo / "src" / "a" / "sub" / "m.py").write_text("x = 1\n", encoding="utf-8")
+    if git:
+        init_git_repo(repo)
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    _set_map_config(repo, 'exclude = ["src/a/sub"]\n')
+    assert _cmd_map(_check_args(repo, check=False)) == 0
+    _set_map_config(repo, "")
+    return repo
+
+
+@pytest.mark.parametrize("git", [True, False])
+def test_check_touches_lists_the_parent_the_settling_pass_rewrites(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], git: bool
+) -> None:
+    repo = _repo_with_a_current_parent_and_a_missing_child(tmp_path, git=git)
+    capsys.readouterr()
+
+    assert _cmd_map(_check_args(repo, json=True)) == 1
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["problems"] == ["missing-file: src/a/sub"]
+    touches = set(payload["fix"]["touches"])
+
+    assert touches == _real_run_writes(repo)
+    assert touches == {"src/a/README.md", "src/a/sub/README.md"}
+    assert _cmd_map(_check_args(repo)) == 0
+
+
+def test_check_touches_leaves_an_existing_parent_alone_under_on_conflict_skip(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo_with_a_current_parent_and_a_missing_child(tmp_path, git=True)
+    _set_map_config(repo, 'on_conflict = "skip"\n')
+    capsys.readouterr()
+
+    assert _cmd_map(_check_args(repo, json=True)) == 1
+    touches = set(json.loads(capsys.readouterr().out)["fix"]["touches"])
+
+    assert touches == _real_run_writes(repo) == {"src/a/sub/README.md"}
+
+
+def test_check_touches_skips_a_malformed_parent_the_run_would_not_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo_with_a_current_parent_and_a_missing_child(tmp_path, git=True)
+    parent = repo / "src" / "a" / "README.md"
+    parent.write_text(_UNTERMINATED, encoding="utf-8")
+    capsys.readouterr()
+
+    assert _cmd_map(_check_args(repo, json=True)) == 1
+    touches = set(json.loads(capsys.readouterr().out)["fix"]["touches"])
+
+    assert touches == _real_run_writes(repo) == {"src/a/sub/README.md"}
+    assert parent.read_text(encoding="utf-8") == _UNTERMINATED

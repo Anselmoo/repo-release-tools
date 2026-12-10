@@ -48,6 +48,9 @@ A file whose end marker is missing is reported as `malformed-anchor`, whether it
 sits in a target directory or outside one. `rrt docs map` reports and skips it,
 because guessing which text belongs to the block could destroy prose.
 
+The files named by the `Fix:` line are those a real run writes. They include a
+parent whose own block is current, because a new child file changes its tree.
+
 Trees in the generated blocks list git-tracked paths. A new purpose file counts
 as present before it is staged, so generating and then staging does not drift.
 
@@ -64,6 +67,7 @@ leftover lock file so the command can ask the user to delete it.
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -77,6 +81,7 @@ from repo_release_tools.commands.docs_map import (
     orphan_purpose_files,
     read_purpose_text,
 )
+from repo_release_tools.config import ignore_dir_names
 from repo_release_tools.state import docs_map_lock_path
 from repo_release_tools.workflow.git import tracked_paths
 
@@ -198,6 +203,95 @@ def detect_drift(config: MapConfig, repo_root: Path) -> list[DriftItem]:
     drift.extend(_orphan_items(config, repo_root, directories, tracked))
     drift.sort(key=lambda d: (d.kind, d.directory))
     return drift
+
+
+def _filesystem_paths(repo_root: Path, directories: list[Path]) -> list[str]:
+    """Return every non-hidden path below the target *directories* as repo-relative POSIX text.
+
+    Used outside git, where the README trees list the filesystem. Hidden and
+    tool-owned directories are pruned, matching what the tree renderer shows.
+    """
+    ignored = ignore_dir_names()
+    paths: list[str] = []
+    for directory in directories:
+        for current, dirnames, filenames in os.walk(directory):
+            dirnames[:] = [d for d in dirnames if d not in ignored and not d.startswith(".")]
+            base = Path(current).relative_to(repo_root)
+            paths.extend((base / name).as_posix() for name in (*dirnames, *filenames))
+    return paths
+
+
+def _settled_listing(
+    config: MapConfig,
+    repo_root: Path,
+    directories: list[Path],
+    tracked: set[str] | None,
+    created: set[str],
+) -> TrackedListing:
+    """Return the listing a real run sees once it has created the files of *created*.
+
+    Args:
+        config: Map configuration.
+        repo_root: Repository root.
+        directories: Target directories.
+        tracked: Git-tracked paths, or ``None`` outside git.
+        created: Repo-relative directories whose purpose file does not exist yet.
+    """
+    listing = listing_from_index(config, repo_root, directories, tracked)
+    if listing is None:
+        listing = TrackedListing.from_paths(repo_root, _filesystem_paths(repo_root, directories))
+    for rel in sorted(created):
+        if listing.node(rel):
+            purpose = f"{rel}/{config.file_name}"
+            listing.add(purpose)
+            listing.pending.add(purpose)
+    return listing
+
+
+def repair_directories(config: MapConfig, repo_root: Path, drift: list[DriftItem]) -> list[str]:
+    """Return the directories whose purpose file a real ``rrt docs map`` run would write.
+
+    A run that creates a purpose file renders every target a second time,
+    because the new file shows up in the tree of its own directory and of every
+    ancestor within ``tree_max_depth``. A parent whose block is current today
+    is rewritten by that pass, so it is absent from *drift* yet still changes.
+    This replays the pass without writing: it adds the files a run would create
+    to the listing, then compares each target's block with the file on disk.
+
+    Args:
+        config: Map configuration.
+        repo_root: Repository root.
+        drift: Result of :func:`detect_drift`.
+
+    Returns:
+        Sorted repo-relative directories; ``malformed-anchor`` files are never
+        included because the run skips them.
+    """
+    repairable = [item for item in drift if item.kind != MALFORMED_ANCHOR]
+    created = {item.directory for item in repairable if item.kind == "missing-file"}
+    writes = {item.directory for item in repairable}
+    if not created or config.on_conflict == "skip":
+        return sorted(writes)
+    directories = iter_target_directories(config, repo_root)
+    listing = _settled_listing(config, repo_root, directories, tracked_paths(repo_root), created)
+    for directory in directories:
+        rel = directory.relative_to(repo_root).as_posix()
+        if rel not in writes and _differs(directory, config, repo_root, listing):
+            writes.add(rel)
+    return sorted(writes)
+
+
+def _differs(directory: Path, config: MapConfig, repo_root: Path, listing: TrackedListing) -> bool:
+    """Return whether *directory*'s purpose file would change when rendered from *listing*.
+
+    A malformed file never differs: the run skips it.
+    """
+    expected = build_full_block(directory, config, repo_root, listing)
+    try:
+        actual = anchored_body(read_purpose_text(directory / config.file_name))
+    except ValueError:
+        return False
+    return actual != expected
 
 
 def legacy_lockfile(config: MapConfig, repo_root: Path) -> Path | None:

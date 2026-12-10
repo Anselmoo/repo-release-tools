@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -120,10 +120,13 @@ class TrackedListing:
     Attributes:
         root: Repository root the paths are relative to.
         tree: Nested ``{name: subtree}`` mapping; a leaf has an empty subtree.
+        pending: Repository-relative paths drawn as present although they are
+            not on disk yet. A repair preview uses this for files a run would create.
     """
 
     root: Path
     tree: dict[str, Any]
+    pending: set[str] = field(default_factory=set)
 
     @classmethod
     def from_paths(cls, root: Path, paths: Iterable[str]) -> TrackedListing:
@@ -267,6 +270,11 @@ def _render_directory_tree(
     return _walk(directory, "", 0)
 
 
+def _is_present(listing: TrackedListing, path: Path) -> bool:
+    """Return whether *path* exists on disk or is a file the listing expects to be created."""
+    return os.path.lexists(path) or path.relative_to(listing.root).as_posix() in listing.pending
+
+
 def _render_tracked_tree(
     directory: Path, listing: TrackedListing, *, max_depth: int, ignored: frozenset[str]
 ) -> list[str]:
@@ -287,7 +295,7 @@ def _render_tracked_tree(
                 for name, child in node.items()
                 if name not in ignored
                 and not name.startswith(".")
-                and os.path.lexists(current / name)
+                and _is_present(listing, current / name)
             ),
             key=lambda item: (not _is_real_dir(item[1]), item[0]),
         )

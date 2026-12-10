@@ -1146,31 +1146,41 @@ def _warn_legacy_map_lock(p: DryRunPrinter, lock: Path | None, cwd: Path) -> Non
     p.warn(f"{shown} is no longer used by rrt docs map; delete it.", stream=sys.stderr)
 
 
-def _map_check_fix(opts: MapOptions, drift: list[DriftItem], file_name: str) -> CheckFix | None:
+def _map_check_fix(
+    opts: MapOptions, drift: list[DriftItem], map_cfg: MapConfig, repo_root: Path
+) -> CheckFix | None:
     """Build the repair for a failing ``rrt docs map --check``.
 
     A ``malformed-anchor`` item is not a repair target: ``rrt docs map`` skips
     that file, so only a person can fix it. When nothing else drifted there is
     no command to offer.
 
+    The files listed are those a real run writes, which can include a parent
+    whose own block is current: creating a child file changes the parent's tree.
+
     Args:
         opts: Parsed options; a non-default ``--root`` is repeated in the command.
         drift: The drift items found; each names a directory whose purpose file changes.
-        file_name: Purpose file name from the map configuration.
+        map_cfg: Map configuration; names the purpose file.
+        repo_root: Resolved repository root.
 
     Returns:
         ``rrt docs map`` and the purpose files it rewrites, relative to the root,
         or ``None`` when every item needs a manual repair.
     """
-    from repo_release_tools.commands.docs_map_lock import MALFORMED_ANCHOR  # noqa: PLC0415
+    from repo_release_tools.commands.docs_map_lock import (  # noqa: PLC0415
+        MALFORMED_ANCHOR,
+        repair_directories,
+    )
 
-    repairable = [item for item in drift if item.kind != MALFORMED_ANCHOR]
-    if not repairable:
+    if all(item.kind == MALFORMED_ANCHOR for item in drift):
         return None
     command = "rrt docs map"
     if opts.root != ".":
         command += f" --root {shlex.quote(opts.root)}"
-    touches = sorted({f"{item.directory}/{file_name}" for item in repairable})
+    touches = [
+        f"{rel}/{map_cfg.file_name}" for rel in repair_directories(map_cfg, repo_root, drift)
+    ]
     return CheckFix(command=command, touches=tuple(touches))
 
 
@@ -1207,7 +1217,7 @@ def _check_map(
         p,
         check="docs-map",
         problems=problems,
-        fix=_map_check_fix(opts, drift, map_cfg.file_name),
+        fix=_map_check_fix(opts, drift, map_cfg, cwd),
         as_json=opts.json,
         json_out=json_out,
     )
