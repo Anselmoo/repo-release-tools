@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import tomllib
 from collections import Counter
 from pathlib import Path
 
@@ -63,6 +64,12 @@ from repo_release_tools.conventions import (
     TypeRegistry,
     build_registry,
     format_type_lines,
+)
+from repo_release_tools.state import (
+    merge_tree_lock_paths,
+    read_lock,
+    tree_lock_is_legacy,
+    write_tree_lock,
 )
 from repo_release_tools.ui import VerbosePrinter
 from repo_release_tools.version.calver import CalVersion
@@ -794,6 +801,68 @@ def run_dirty_tree_check(
     )
 
 
+def _read_tree_lock_paths(path: Path, *, empty_ok: bool = False) -> set[str]:
+    """Return the ``snapshot.paths`` of the schema-2 tree lock at *path*.
+
+    Args:
+        path: Lock file to read.
+        empty_ok: Treat a missing or empty file as an empty path set. Only
+            the merge base may be empty, which is the add/add case.
+
+    Returns:
+        The locked paths.
+
+    Raises:
+        ValueError: The file is unreadable, not valid TOML, a legacy lock
+            without a schema, or its ``snapshot.paths`` is not a string list.
+    """
+    try:
+        data = read_lock(path)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"{path}: cannot be parsed ({exc})") from exc
+    if empty_ok and not data:
+        return set()
+    if tree_lock_is_legacy(data):
+        raise ValueError(f"{path}: not a schema-2 tree lock (missing or legacy format)")
+    snapshot = data.get("snapshot")
+    paths = snapshot.get("paths") if isinstance(snapshot, dict) else None
+    if not isinstance(paths, list) or not all(isinstance(item, str) for item in paths):
+        raise ValueError(f"{path}: snapshot.paths is not a list of strings")
+    return set(paths)
+
+
+def run_lock_merge(base: Path, ours: Path, theirs: Path, *, target: str = "") -> int:
+    """Run the tree-lock merge driver and write the result into *ours*.
+
+    Git calls the driver as ``lock-merge %O %A %B %P``. The merged lock is
+    the three-way set merge of the three path lists. A missing or empty
+    *base* is an empty set. Any other legacy or unparsable input leaves
+    *ours* untouched and returns 1, so git keeps its normal conflict.
+
+    Args:
+        base: Common ancestor lock (``%O``).
+        ours: Current branch lock (``%A``); receives the result.
+        theirs: Merged-in branch lock (``%B``).
+        target: Repository path being merged (``%P``), used in messages.
+
+    Returns:
+        ``0`` when *ours* holds the merged lock, ``1`` otherwise.
+    """
+    try:
+        merged = merge_tree_lock_paths(
+            _read_tree_lock_paths(base, empty_ok=True),
+            _read_tree_lock_paths(ours),
+            _read_tree_lock_paths(theirs),
+        )
+    except ValueError as exc:
+        return emit_failure(
+            f"lock-merge failed{f' for {target}' if target else ''}.",
+            [str(exc), "Left the file unchanged so git reports the conflict."],
+        )
+    write_tree_lock(ours, merged)
+    return 0
+
+
 def run_docs_check(cwd: Path, lock_file: str = ".rrt/docs.lock.toml", verbose: int = 0) -> int:
     """Fail if source-owned docs have drifted from the lockfile."""
     p = VerbosePrinter(verbose=verbose)
@@ -1395,6 +1464,20 @@ def main(argv: list[str] | None = None) -> int:
         "tree-check",
         help="Validate project tree structure against .rrt/tree.lock.toml (strict).",
     )
+    subparsers.add_parser(
+        "tree-update",
+        help="Refresh .rrt/tree.lock.toml from git-tracked paths (writes only on change).",
+    )
+    lock_merge_parser = subparsers.add_parser(
+        "lock-merge",
+        help="Git merge driver for .rrt/tree.lock.toml (three-way path-set merge).",
+    )
+    lock_merge_parser.add_argument("base", help="Common ancestor lock (%%O).")
+    lock_merge_parser.add_argument("ours", help="Current branch lock (%%A); receives the result.")
+    lock_merge_parser.add_argument("theirs", help="Merged-in branch lock (%%B).")
+    lock_merge_parser.add_argument(
+        "path", nargs="?", default="", help="Repository path being merged (%%P)."
+    )
     arch_check_parser = subparsers.add_parser(
         "arch-check",
         help="Check the declared architecture skeleton (rrt arch check --strict).",
@@ -1595,6 +1678,29 @@ def main(argv: list[str] | None = None) -> int:
                 format="classic",
             )
             return cmd_tree(tree_args)
+        case "tree-update":
+            tree_update_args = argparse.Namespace(
+                path=None,
+                root=".",
+                max_depth=None,
+                dirs_only=False,
+                show_hidden=False,
+                inject=None,
+                anchor=None,
+                fix_empty_dirs=False,
+                dry_run=False,
+                strict_empty_dirs=False,
+                snapshot=True,
+                check=False,
+                strict=False,
+                verbose=verbose,
+                format="classic",
+            )
+            return cmd_tree(tree_update_args)
+        case "lock-merge":
+            return run_lock_merge(
+                Path(parsed.base), Path(parsed.ours), Path(parsed.theirs), target=parsed.path
+            )
         case "arch-check":
             parsed.verbose = verbose
             return cmd_arch_hook(parsed)
@@ -1861,6 +1967,10 @@ changelog bullets from becoming one giant release footnote monster. Pair it with
 | `rrt-artifacts-check` | manual | Verify artifact hashes match the committed lock (strict by default) |
 | `rrt-artifacts-snapshot` | manual | Snapshot artifact hashes without running generation commands |
 | `rrt-tree-check` | pre-push | Validate project tree structure against the committed `.rrt/tree.lock.toml` |
+| `rrt-tree-update` | pre-commit | Refresh `.rrt/tree.lock.toml` from tracked paths; writes only when the structure changed |
+| `rrt-hooks lock-merge` | git merge driver | Merge `.rrt/tree.lock.toml` three-way by path set, so concurrent branches never conflict |
+| `rrt-docs-map-update` | pre-commit | Regenerate per-directory purpose docs with `rrt docs map` |
+| `rrt-docs-map-check` | manual | Fail when a per-directory purpose doc is stale against its source directory |
 | `rrt-arch-check` | pre-commit / pre-push | Check the tree against `[tool.rrt.architecture]` and its findings baseline |
 | `rrt-drift-check` | pre-push | Verify agent-facing surfaces match the committed `.rrt/drift.lock.toml` |
 | `rrt-changelog-postcorrect` | manual | Consolidate fragmented changelog entries after a squash merge |
@@ -1935,7 +2045,24 @@ repos:
         stages: [pre-push]
 ```
 
-Generate or refresh the lock with `rrt tree --lock`.
+Generate or refresh the lock with `rrt tree --snapshot`.
+
+### Tree update and merge driver
+
+`rrt-tree-update` runs `rrt tree --snapshot` and writes the lock only when
+the tracked structure changed. Stage it in `pre-commit` so the lock follows
+every commit. Lock lines are ordered by path hash, so neighbouring names rarely collide.
+
+When two branches still touch the lock, register `rrt-hooks lock-merge` as a
+git merge driver. It merges the three path sets and never conflicts:
+
+```bash
+git config merge.rrt-tree-lock.name "rrt tree lock"
+git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"
+echo ".rrt/tree.lock.toml merge=rrt-tree-lock" >> .gitattributes
+```
+
+A legacy or unparsable lock makes the driver exit 1, so git reports the usual conflict.
 
 ### Architecture check
 

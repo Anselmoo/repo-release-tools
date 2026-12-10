@@ -82,6 +82,7 @@ paths = [
     "src/repo_release_tools/commands/changelog_lint.py",
     "src/repo_release_tools/commands/_cli_shared.py",
     "tests/version/test_scheme.py",
+    "tests/workflow/test_hooks_tree.py",
     "tests/architecture/__init__.py",
     "docs/src/content/docs/commands/setup-tooling.mdx",
     "src/repo_release_tools/cli.py",

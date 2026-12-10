@@ -94,6 +94,10 @@ changelog bullets from becoming one giant release footnote monster. Pair it with
 | `rrt-artifacts-check` | manual | Verify artifact hashes match the committed lock (strict by default) |
 | `rrt-artifacts-snapshot` | manual | Snapshot artifact hashes without running generation commands |
 | `rrt-tree-check` | pre-push | Validate project tree structure against the committed `.rrt/tree.lock.toml` |
+| `rrt-tree-update` | pre-commit | Refresh `.rrt/tree.lock.toml` from tracked paths; writes only when the structure changed |
+| `rrt-hooks lock-merge` | git merge driver | Merge `.rrt/tree.lock.toml` three-way by path set, so concurrent branches never conflict |
+| `rrt-docs-map-update` | pre-commit | Regenerate per-directory purpose docs with `rrt docs map` |
+| `rrt-docs-map-check` | manual | Fail when a per-directory purpose doc is stale against its source directory |
 | `rrt-arch-check` | pre-commit / pre-push | Check the tree against `[tool.rrt.architecture]` and its findings baseline |
 | `rrt-drift-check` | pre-push | Verify agent-facing surfaces match the committed `.rrt/drift.lock.toml` |
 | `rrt-changelog-postcorrect` | manual | Consolidate fragmented changelog entries after a squash merge |
@@ -168,7 +172,24 @@ repos:
         stages: [pre-push]
 ```
 
-Generate or refresh the lock with `rrt tree --lock`.
+Generate or refresh the lock with `rrt tree --snapshot`.
+
+### Tree update and merge driver
+
+`rrt-tree-update` runs `rrt tree --snapshot` and writes the lock only when
+the tracked structure changed. Stage it in `pre-commit` so the lock follows
+every commit. Lock lines are ordered by path hash, so neighbouring names rarely collide.
+
+When two branches still touch the lock, register `rrt-hooks lock-merge` as a
+git merge driver. It merges the three path sets and never conflicts:
+
+```bash
+git config merge.rrt-tree-lock.name "rrt tree lock"
+git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"
+echo ".rrt/tree.lock.toml merge=rrt-tree-lock" >> .gitattributes
+```
+
+A legacy or unparsable lock makes the driver exit 1, so git reports the usual conflict.
 
 ### Architecture check
 

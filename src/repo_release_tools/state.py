@@ -367,6 +367,26 @@ def write_tree_lock(lock_path: Path, paths: Iterable[str]) -> bool:
     return True
 
 
+def merge_tree_lock_paths(base: set[str], ours: set[str], theirs: set[str]) -> list[str]:
+    """Three-way merge the path sets of a tree lock.
+
+    A path survives when every side still has it, or when either side added
+    it relative to the base. A path one side deleted therefore stays
+    deleted, and a path both sides added appears once. An add/add merge
+    passes an empty *base*.
+
+    Args:
+        base: Paths in the common ancestor lock.
+        ours: Paths in the current branch's lock.
+        theirs: Paths in the merged-in branch's lock.
+
+    Returns:
+        The merged paths, sorted and unique. Pass them to
+        :func:`render_tree_lock`, which applies the lock's own line order.
+    """
+    return sorted((base & ours & theirs) | (ours - base) | (theirs - base))
+
+
 def tree_lock_is_legacy(data: dict[str, Any]) -> bool:
     """Return whether parsed lock *data* predates schema 2 (``meta.schema`` missing or < 2)."""
     meta = data.get("meta")
