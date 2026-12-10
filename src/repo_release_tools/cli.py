@@ -499,6 +499,8 @@ def _generate_completion(shell: str, parser: argparse.ArgumentParser) -> str:
             opts: list[str] = []
             for action in cast("argparse.ArgumentParser", sub)._actions:
                 opts.extend(getattr(action, "option_strings", []))
+                if isinstance(action, argparse._SubParsersAction):
+                    opts.extend(action.choices)
             subcommand_opts[name] = opts
 
     if shell == "bash":

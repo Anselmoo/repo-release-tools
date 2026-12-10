@@ -63,6 +63,8 @@ rrt tree --root src/repo_release_tools --dirs-only
 rrt tree --format markdown --inject README.md --anchor project-tree
 rrt tree --format markdown --inject README.md --anchor project-tree --dry-run
 rrt tree --check --strict --json
+rrt tree declare NOTES.md "Maintainer notes"
+rrt tree declare scripts/ "Developer helper scripts" --dry-run
 ```
 
 ## Embedding a tree into a Markdown file
@@ -132,6 +134,13 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     copy with `git rm`.
 - On drift, `--check` prints a `Fix:` line naming the repair command and the
     files it rewrites. With `--json`, stdout carries one JSON object instead.
+- `rrt tree declare PATH PURPOSE` records one root file or folder in
+    `.rrt/gates.toml`. A folder ends in `/`. The file is hash-ordered, so two
+    branches that declare different paths merge cleanly.
+- `declare` refuses a path inside the architecture root. Declare units in
+    `[tool.rrt.architecture]` instead.
+- A first argument named `board` or `declare` is read as a verb. Write
+    `rrt tree ./board` to render a directory with that name.
 
 ## Related docs
 

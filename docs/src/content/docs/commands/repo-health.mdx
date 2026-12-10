@@ -126,6 +126,8 @@ description: "Generated command reference for the Repository Health command grou
   - [Embedding a tree into a Markdown file](#embedding-a-tree-into-a-markdown-file)
   - [Caveats](#caveats-12)
   - [Related docs](#related-docs-11)
+  - [`rrt tree board`](#rrt-tree-board)
+  - [`rrt tree declare`](#rrt-tree-declare)
 {/* rrt:auto:end:toc */}
 
 ## `rrt arch`
@@ -1956,6 +1958,8 @@ rrt tree --root src/repo_release_tools --dirs-only
 rrt tree --format markdown --inject README.md --anchor project-tree
 rrt tree --format markdown --inject README.md --anchor project-tree --dry-run
 rrt tree --check --strict --json
+rrt tree declare NOTES.md "Maintainer notes"
+rrt tree declare scripts/ "Developer helper scripts" --dry-run
 ```
 
 ### Embedding a tree into a Markdown file
@@ -2025,6 +2029,13 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     copy with `git rm`.
 - On drift, `--check` prints a `Fix:` line naming the repair command and the
     files it rewrites. With `--json`, stdout carries one JSON object instead.
+- `rrt tree declare PATH PURPOSE` records one root file or folder in
+    `.rrt/gates.toml`. A folder ends in `/`. The file is hash-ordered, so two
+    branches that declare different paths merge cleanly.
+- `declare` refuses a path inside the architecture root. Declare units in
+    `[tool.rrt.architecture]` instead.
+- A first argument named `board` or `declare` is read as a verb. Write
+    `rrt tree ./board` to render a directory with that name.
 
 ### Related docs
 
@@ -2033,7 +2044,7 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
 - [Hooks](/repo-release-tools/commands/hooks/) for the `rrt-tree-update` hook and merge driver setup
 
 ```text
-Usage:  rrt tree [OPTIONS] PATH
+Usage:  rrt tree [OPTIONS] PATH VERB
 
 Render a directory tree from the selected root while respecting gitignore rules.
 
@@ -2070,6 +2081,12 @@ Options
   --output PATH          Write the rendered tree to PATH instead of stdout. Honors --format. Ignored when --inject, --snapshot, --check, or --fix-empty-dirs is used (those have their own targets).
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Verbs
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  board                  Compare the working tree against a base.
+  declare                Declare a root file or folder in .rrt/gates.toml.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Examples
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   $ rrt tree
@@ -2077,4 +2094,37 @@ Examples
   $ rrt tree --format markdown --max-depth 3
   $ rrt tree --root src/repo_release_tools --dirs-only
   $ rrt tree --format markdown --inject README.md --anchor project-tree
+```
+
+### `rrt tree board`
+
+```text
+Usage:  rrt tree board [OPTIONS]
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help  Show this message and exit.
+```
+
+### `rrt tree declare`
+
+```text
+Usage:  rrt tree declare [OPTIONS] PATH PURPOSE
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  PATH        File or folder (end with / for a folder).
+  PURPOSE     One line saying why the path exists.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help  Show this message and exit.
+  --dry-run   Preview without writing the exceptions file.
 ```

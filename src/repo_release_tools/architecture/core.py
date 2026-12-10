@@ -13,7 +13,7 @@ import tomllib
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from repo_release_tools.config import ArchitectureConfig, ignore_dir_names
@@ -187,6 +187,16 @@ def unit_is_placed(config: ArchitectureConfig, unit: ArchUnit) -> bool:
     if not config.layers:
         return True
     return unit.name in {name for layer in config.parsed_layers() for name in layer.names}
+
+
+def arch_root_prefix(arch: ArchitectureConfig) -> tuple[str, str]:
+    """Return the architecture root as POSIX text and its path prefix.
+
+    The prefix is ``""`` for a root of ``.`` and ``"<root>/"`` otherwise, so a
+    sibling such as ``src/acme2`` is outside the root ``src/acme``.
+    """
+    root = PurePosixPath(arch.root).as_posix()
+    return root, "" if root == "." else f"{root}/"
 
 
 def classify_arch_entry(

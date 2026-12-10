@@ -18,6 +18,7 @@ the architecture root follows the architecture model, and a declaration never
 overrides it. Any other path is allowed by a declaration or by a gate glob from
 `[tool.rrt.tree]`, and is otherwise outside every gate. A repository without
 rrt config or without `[tool.rrt.architecture]` loads an empty policy.
+Declarations come from `.rrt/gates.toml` and apply even without rrt config.
 
 rrt:docs-exempt — published through the `rrt tree` topic doc in commands/tree.py.
 """
@@ -28,10 +29,10 @@ import json
 import posixpath
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Literal
 
-from repo_release_tools.architecture.core import classify_arch_entry
+from repo_release_tools.architecture.core import arch_root_prefix, classify_arch_entry
 from repo_release_tools.commands.git_inspect import collect_generated_paths
 from repo_release_tools.config import (
     ArchitectureConfig,
@@ -39,7 +40,12 @@ from repo_release_tools.config import (
     is_missing_tool_rrt_error,
     load_config,
 )
-from repo_release_tools.state import arch_baseline_path, read_arch_baseline
+from repo_release_tools.state import (
+    arch_baseline_path,
+    gates_path,
+    read_arch_baseline,
+    read_gates,
+)
 from repo_release_tools.workflow import git
 
 BaseSource = Literal["flag", "gitlab-mr", "github-pr", "merge-base"]
@@ -257,9 +263,22 @@ class GateVerdict:
     hint: str | None
 
 
-def _empty_policy() -> GatePolicy:
-    """Return the policy of a repository without rrt configuration."""
-    return GatePolicy(None, frozenset(), (), frozenset(), (), {}, None, False)
+def _empty_policy(exceptions: Mapping[str, str]) -> GatePolicy:
+    """Return the policy of a repository without rrt configuration.
+
+    The declared *exceptions* still apply, so a declaration written in such a
+    repository is honored.
+    """
+    return GatePolicy(None, frozenset(), (), frozenset(), (), exceptions, None, False)
+
+
+def _load_exceptions(repo_root: Path) -> dict[str, str]:
+    """Return the declared exceptions of *repo_root*; a missing file is empty."""
+    path = gates_path(repo_root)
+    try:
+        return read_gates(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Failed to read the exceptions file {path}: {exc}") from exc
 
 
 def _load_baseline(repo_root: Path) -> frozenset[str]:
@@ -279,20 +298,21 @@ def load_gate_policy(repo_root: Path) -> GatePolicy:
 
     Returns:
         The policy. A missing config file or a config without ``[tool.rrt]``
-        gives an empty policy. The declared exceptions stay empty until the
-        exceptions file reader exists.
+        gives an empty policy that still carries the declared exceptions.
 
     Raises:
-        ValueError: When the rrt config or the architecture baseline is
-            invalid, or git cannot list the generated paths.
+        ValueError: When the rrt config, the exceptions file or the
+            architecture baseline is invalid, or git cannot list the
+            generated paths.
     """
+    exceptions = _load_exceptions(repo_root)
     try:
         config = load_config(repo_root)
     except FileNotFoundError:
-        return _empty_policy()
+        return _empty_policy(exceptions)
     except ValueError as exc:
         if is_missing_tool_rrt_error(exc):
-            return _empty_policy()
+            return _empty_policy(exceptions)
         raise ValueError(f"Failed to load rrt configuration: {exc}") from exc
     try:
         patterns, owned = collect_generated_paths(repo_root)
@@ -304,7 +324,7 @@ def load_gate_policy(repo_root: Path) -> GatePolicy:
         gate_globs=config.tree.gates,
         generated=frozenset(path for path, _source in owned),
         generated_patterns=patterns,
-        exceptions={},
+        exceptions=exceptions,
         map_config=config.docs.map if config.docs is not None else None,
         board_strict=config.tree.board_strict,
     )
@@ -356,8 +376,7 @@ def _classify_arch(path: str, policy: GatePolicy) -> GateVerdict | None:
     arch = policy.arch
     if arch is None:
         return None
-    root = PurePosixPath(arch.root).as_posix()
-    prefix = "" if root == "." else f"{root}/"
+    root, prefix = arch_root_prefix(arch)
     if not path.startswith(prefix):
         return None
     entry = path[len(prefix) :].split("/", 1)[0]

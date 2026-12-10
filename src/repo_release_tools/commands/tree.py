@@ -56,6 +56,8 @@ rrt tree --root src/repo_release_tools --dirs-only
 rrt tree --format markdown --inject README.md --anchor project-tree
 rrt tree --format markdown --inject README.md --anchor project-tree --dry-run
 rrt tree --check --strict --json
+rrt tree declare NOTES.md "Maintainer notes"
+rrt tree declare scripts/ "Developer helper scripts" --dry-run
 ```
 
 ## Embedding a tree into a Markdown file
@@ -125,6 +127,13 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     copy with `git rm`.
 - On drift, `--check` prints a `Fix:` line naming the repair command and the
     files it rewrites. With `--json`, stdout carries one JSON object instead.
+- `rrt tree declare PATH PURPOSE` records one root file or folder in
+    `.rrt/gates.toml`. A folder ends in `/`. The file is hash-ordered, so two
+    branches that declare different paths merge cleanly.
+- `declare` refuses a path inside the architecture root. Declare units in
+    `[tool.rrt.architecture]` instead.
+- A first argument named `board` or `declare` is read as a verb. Write
+    `rrt tree ./board` to render a directory with that name.
 
 ## Related docs
 
@@ -161,6 +170,7 @@ from repo_release_tools.commands._check_fix import (
 )
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
+from repo_release_tools.commands.tree_board import install_tree_verbs
 from repo_release_tools.state import (
     hash_content,
     hash_file,
@@ -1440,20 +1450,12 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
     return 0
 
 
-@register_command(name="tree", category=CommandCategory.READ, group=CommandGroup.REPO_HEALTH)
-def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register the tree command."""
-    parser = subparsers.add_parser(
-        "tree",
-        help="Show a project tree with gitignore-aware filtering.",
-        description=(
-            "Render a directory tree from the selected root while respecting gitignore rules.\n\n"
-            "Formats: classic, ascii, markdown, rich, json, flat. Rich output falls back to "
-            "classic if the optional rich package is unavailable. json/flat emit machine-"
-            "consumable output (a nested document or one path per line, respectively)."
-        ),
-        epilog=TREE_EPILOG,
-    )
+def _add_tree_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add every `rrt tree` argument and the default handler to *parser*.
+
+    One function builds both the real parser and the verb-free twin that
+    parses `rrt tree PATH`, so the two never drift apart.
+    """
     parser.add_argument(
         "path",
         nargs="?",
@@ -1613,3 +1615,21 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         ),
     )
     parser.set_defaults(handler=cmd_tree)
+
+
+@register_command(name="tree", category=CommandCategory.READ, group=CommandGroup.REPO_HEALTH)
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Register the tree command."""
+    parser = subparsers.add_parser(
+        "tree",
+        help="Show a project tree with gitignore-aware filtering.",
+        description=(
+            "Render a directory tree from the selected root while respecting gitignore rules.\n\n"
+            "Formats: classic, ascii, markdown, rich, json, flat. Rich output falls back to "
+            "classic if the optional rich package is unavailable. json/flat emit machine-"
+            "consumable output (a nested document or one path per line, respectively)."
+        ),
+        epilog=TREE_EPILOG,
+    )
+    _add_tree_arguments(parser)
+    install_tree_verbs(parser, _add_tree_arguments)
