@@ -57,6 +57,8 @@ The command tracks a variety of sensitive agentic surfaces, including:
 - Only files matching the predefined surface patterns are tracked.
 - On drift, `check` prints a `Fix:` line naming the repair command and the
   files it rewrites. With `--json`, stdout carries one JSON object instead.
+- A surface file that cannot be read or decoded fails `check` with exit 1.
+  With `--json` the object carries `ok: false` and `fix: null`.
 
 ## Related docs
 
@@ -77,6 +79,7 @@ from repo_release_tools.commands._check_fix import (
     LOCK_UNREADABLE_ERRORS,
     CheckFix,
     add_json_flag,
+    emit_check_error,
     emit_check_failure,
     emit_check_ok,
     json_stdout_guard,
@@ -107,7 +110,28 @@ DRIFT_SURFACE_PATTERNS = (
 )
 
 
+class DriftSourceError(Exception):
+    """A scanned surface file could not be read or decoded."""
+
+
+def _surface_hash(path: Path, rel: str) -> str:
+    """Return the content hash of one surface file.
+
+    Raises:
+        DriftSourceError: When the file cannot be read or is not valid UTF-8.
+    """
+    try:
+        return hash_content(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DriftSourceError(f"Cannot read drift surface {rel}: {exc}") from exc
+
+
 def _collect_drift_sources(root: Path) -> list[dict[str, Any]]:
+    """Return one source record per agent-facing surface file under ``root``.
+
+    Raises:
+        DriftSourceError: When a surface file cannot be read or is not valid UTF-8.
+    """
     seen: set[str] = set()
     surface_paths: list[Path] = []
 
@@ -125,7 +149,7 @@ def _collect_drift_sources(root: Path) -> list[dict[str, Any]]:
     return [
         {
             "source_file": str(path.relative_to(root)),
-            "hash": hash_content(path.read_text(encoding="utf-8")),
+            "hash": _surface_hash(path, str(path.relative_to(root))),
             "symbols": [],
             "lang": "text",
         }
@@ -195,11 +219,15 @@ def cmd_check(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     with json_stdout_guard(as_json) as json_out:
         root = Path(args.root)
-        sources = _collect_drift_sources(root)
-        lock_path = _lock_path(root, args.lock_file)
         verbose: int = getattr(args, "verbose", 0) or 0
-
         p = VerbosePrinter(verbose=verbose)
+        try:
+            sources = _collect_drift_sources(root)
+        except DriftSourceError as exc:
+            p.line(str(exc), ok=False, stream=sys.stderr)
+            emit_check_error(p, check="drift", message=str(exc), as_json=as_json, json_out=json_out)
+            return 1
+        lock_path = _lock_path(root, args.lock_file)
         p.verbose_line(f"drift check: {root}", level=1)
         try:
             is_current, messages = lock_is_current(lock_path, sources)

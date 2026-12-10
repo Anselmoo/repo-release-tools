@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 from argparse import Namespace
 from pathlib import Path
@@ -236,3 +237,66 @@ def test_generate_repairs_conflicted_lock(tmp_path: Path) -> None:
 
     assert cmd_generate(Namespace(dry_run=False, **ns)) == 0
     assert cmd_check(Namespace(**ns)) == 0
+
+
+def _unreadable_surface(root: Path, kind: str) -> Path:
+    surface = root / ".claude" / "settings.json"
+    surface.parent.mkdir(parents=True)
+    if kind == "undecodable":
+        surface.write_bytes(b'{"x": "\xff\xfe"}\n')
+    else:
+        surface.write_text("{}\n", encoding="utf-8")
+        surface.chmod(0)
+    return surface
+
+
+_SOURCE_FAILURES = [
+    "undecodable",
+    pytest.param(
+        "unreadable",
+        marks=pytest.mark.skipif(
+            os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+            reason="chmod 000 does not block this user",
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("kind", _SOURCE_FAILURES)
+def test_cmd_check_json_source_failure_is_one_error_object(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    surface = _unreadable_surface(tmp_path, kind)
+
+    try:
+        result = cmd_check(Namespace(root=".", lock_file="drift.lock.toml", json=True))
+    finally:
+        surface.chmod(0o644)
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert result == 1
+    assert payload["check"] == "drift"
+    assert payload["ok"] is False
+    assert payload["fix"] is None
+    assert len(payload["problems"]) == 1
+    assert ".claude/settings.json" in payload["problems"][0]
+    assert payload["problems"][0] in captured.err
+
+
+def test_cmd_check_text_source_failure_names_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _unreadable_surface(tmp_path, "undecodable")
+
+    assert cmd_check(Namespace(root=".", lock_file="drift.lock.toml")) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Cannot read drift surface" in captured.err
+    assert ".claude/settings.json" in captured.err
