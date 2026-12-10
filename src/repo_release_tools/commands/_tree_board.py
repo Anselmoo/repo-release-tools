@@ -86,10 +86,12 @@ def _explicit_source(
     """Return ``(source, candidate, label)`` for the first explicit source set, else ``None``."""
     if flag:
         return "flag", flag, "--base"
-    if env.get(_GITLAB_VAR):
-        return "gitlab-mr", env[_GITLAB_VAR], _GITLAB_VAR
-    if env.get(_GITHUB_VAR):
-        return "github-pr", env[_GITHUB_VAR], _GITHUB_VAR
+    gitlab = env.get(_GITLAB_VAR, "").strip()
+    if gitlab:
+        return "gitlab-mr", gitlab, _GITLAB_VAR
+    github = env.get(_GITHUB_VAR, "").strip()
+    if github:
+        return "github-pr", github, _GITHUB_VAR
     event_path = env.get(_GITHUB_EVENT_VAR)
     event_sha = _event_base_sha(event_path) if event_path else None
     if event_sha:
@@ -124,8 +126,14 @@ def resolve_base(
     Returns:
         A ``BaseResolution``. The first set source wins; if it cannot be
         resolved to a merge-base with ``HEAD``, the result is unreachable and
-        names that source in ``error``.
+        names that source in ``error``. An option-like *remote* is unreachable
+        without running git. CI variable values are stripped of whitespace.
     """
+    try:
+        git._reject_option_like(remote)
+    except ValueError:
+        error = f"remote name must not start with '-': {remote!r}"
+        return BaseResolution(None, None, None, False, error)
     default = git.default_branch(repo_root, remote, branch_candidates)
     default_ref = f"{remote}/{default}" if default else None
     hint = _fetch_hint(remote, default)

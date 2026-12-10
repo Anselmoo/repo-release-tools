@@ -268,3 +268,36 @@ def test_custom_remote_name_and_candidates(scenario: Scenario) -> None:
 def test_base_resolution_reachable_property() -> None:
     assert BaseResolution("a" * 40, "flag", None, False, None).reachable is True
     assert BaseResolution(None, "flag", None, False, "boom").reachable is False
+
+
+def test_option_like_remote_is_unreachable_without_running_git(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _no_git(*args: object, **kwargs: object) -> object:
+        raise AssertionError(f"git must not run for an option-like remote: {args}")
+
+    monkeypatch.setattr(subprocess, "run", _no_git)
+
+    result = resolve_base(scenario.work, flag=None, env={}, remote="--output=x")
+
+    assert result.reachable is False
+    assert result.source is None
+    assert result.default_ref is None
+    assert result.default_moved is False
+    assert result.error is not None
+    assert "--output=x" in result.error
+
+
+@pytest.mark.parametrize("name", ["CI_MERGE_REQUEST_DIFF_BASE_SHA", "GITHUB_BASE_SHA"])
+def test_ci_variable_with_trailing_newline_is_stripped(scenario: Scenario, name: str) -> None:
+    result = resolve_base(scenario.work, flag=None, env={name: f"{scenario.fork_point}\n"})
+
+    assert result.sha == scenario.fork_point
+    assert result.source in {"gitlab-mr", "github-pr"}
+    assert result.error is None
+
+
+def test_whitespace_only_ci_variable_counts_as_unset(scenario: Scenario) -> None:
+    result = resolve_base(scenario.work, flag=None, env={"CI_MERGE_REQUEST_DIFF_BASE_SHA": " \n"})
+
+    assert result.source == "merge-base"
