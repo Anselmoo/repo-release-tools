@@ -84,15 +84,17 @@ def register(mcp: FastMCP) -> None:
         Reflects the last `rrt tree --snapshot`, not current state — this tool does
         NOT run `rrt tree --check` and cannot tell you whether the working tree still
         matches it. There is no MCP tool for that check; use the CLI. If your client
-        can read files directly, `Read .rrt/tree.lock.toml` is equivalent.
+        can read files directly, `Read .rrt/tree.lock.toml` is equivalent. The raw lock is
+        returned with an added `summary` key (schema, entry_count, tree_hash, paths) that
+        reads the same for schema 2 and legacy locks.
         """
-        from repo_release_tools.state import read_lock, tree_lock_path
+        from repo_release_tools.state import read_lock, tree_lock_path, tree_lock_summary
 
         root: Path = ctx.lifespan_context.get("root", Path.cwd())
         data = read_lock(tree_lock_path(root))
         if not data:
             return {"error": "No tree lock found. Run: rrt tree --snapshot"}
-        return data
+        return {**data, "summary": tree_lock_summary(data)}
 
     @mcp.tool(
         title="Last recorded artifact-integrity snapshot",

@@ -41,7 +41,7 @@ diagnostic message.  An overall badge summarises the worst severity across all c
 ### `rrt_tree_dashboard`
 
 Repository tree snapshot browser.  Displays:
-- Lock metadata: tree hash (truncated), entry count, and updated_at timestamp
+- Lock metadata: tree hash (truncated) and entry count
 - A live `git ls-files` listing of tracked files (up to 200 lines)
 - Falls back gracefully when git is unavailable or the snapshot lock is missing
 
@@ -150,6 +150,29 @@ def _healthy_status_count(severities: list[str]) -> int:
     return sum(1 for severity in severities if severity in {"ok", "obsolete"})
 
 
+def _tree_snapshot_fields(tree: dict[str, Any]) -> tuple[str, str] | None:
+    """Return ``(entry_count, tree_hash)`` display values for a parsed tree lock.
+
+    Reads through :func:`repo_release_tools.state.tree_lock_summary` so schema 2
+    locks (which store only paths) and legacy locks (which store the count and
+    hash) render identically.
+
+    Args:
+        tree: Result of ``read_lock`` for the tree lock.
+
+    Returns:
+        ``None`` when the lock has no snapshot; otherwise the entry count as
+        text (``"?"`` when unknown) and the full tree hash (``""`` when unknown).
+    """
+    from repo_release_tools.state import tree_lock_summary
+
+    if not tree.get("snapshot"):
+        return None
+    summary = tree_lock_summary(tree)
+    count = summary["entry_count"]
+    return ("?" if count is None else str(count)), str(summary["tree_hash"] or "")
+
+
 def _overall_badge(severities: list[str]) -> tuple[str, str]:
     if "error" in severities:
         return "Errors", "destructive"
@@ -227,16 +250,17 @@ def register_apps(mcp: FastMCP) -> None:
 
         tree = read_lock(tree_lock_path(root))
         snap = tree.get("snapshot", {})
+        tree_fields = _tree_snapshot_fields(tree)
         tc: dict[str, int] = {"ok": 0, "warning": 0, "error": 0}
-        if snap:
-            tree_hash = snap.get("tree_hash", "")
+        if tree_fields:
+            entry_count, tree_hash = tree_fields
             rows.append(
                 {
                     "lock": "tree",
                     "name": "snapshot",
                     "status": f"{_severity_icon('ok')} ok",
                     "severity": "ok",
-                    "message": f"{snap.get('entry_count', '?')} entries, hash {tree_hash[:16]}…",
+                    "message": f"{entry_count} entries, hash {tree_hash[:16]}…",
                     "updated_at": snap.get("updated_at", ""),
                 }
             )
@@ -513,6 +537,7 @@ def register_apps(mcp: FastMCP) -> None:
         root: Path = ctx.lifespan_context.get("root", Path.cwd())
         tree = read_lock(tree_lock_path(root))
         snap = tree.get("snapshot", {})
+        tree_fields = _tree_snapshot_fields(tree)
         chart_data: list[dict[str, Any]] = []
         dir_rows: list[dict[str, Any] | ExpandableRow] = []
         total = 0
@@ -537,9 +562,8 @@ def register_apps(mcp: FastMCP) -> None:
                 Heading("Repository File Tree")
                 Badge(f"{total} tracked files")
 
-            if snap:
-                tree_hash = str(snap.get("tree_hash", ""))
-                entry_count = snap.get("entry_count", "?")
+            if tree_fields:
+                entry_count, tree_hash = tree_fields
                 updated_at = str(snap.get("updated_at", ""))
                 with Grid(columns=3, gap=4):
                     with Card(css_class="p-4"):
@@ -547,9 +571,7 @@ def register_apps(mcp: FastMCP) -> None:
                     with Card(css_class="p-4"):
                         Metric(label="Directories", value=str(len(chart_data)))
                     with Card(css_class="p-4"):
-                        Metric(
-                            label="Snapshot", value=str(entry_count), delta=f"hash {tree_hash[:8]}…"
-                        )
+                        Metric(label="Snapshot", value=entry_count, delta=f"hash {tree_hash[:8]}…")
                         if updated_at:
                             Muted(updated_at[:10])
             else:
@@ -720,9 +742,9 @@ def register_apps(mcp: FastMCP) -> None:
 
         tree = read_lock(tree_lock_path(root))
         snap = tree.get("snapshot", {})
-        if snap:
-            tree_hash = str(snap.get("tree_hash", ""))
-            entry_count = snap.get("entry_count", "?")
+        tree_fields = _tree_snapshot_fields(tree)
+        if tree_fields:
+            entry_count, tree_hash = tree_fields
             rows.append(
                 {
                     "lock": "tree",
@@ -738,7 +760,7 @@ def register_apps(mcp: FastMCP) -> None:
                     "lock": "Tree",
                     "desc": f"{entry_count} entries tracked",
                     "severity": "ok",
-                    "value": str(entry_count),
+                    "value": entry_count,
                     "delta": f"hash {tree_hash[:8]}…",
                 }
             )
