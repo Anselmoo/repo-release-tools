@@ -566,14 +566,46 @@ def test_generate_strips_an_orphan_block_and_keeps_the_prose(tmp_path: Path) -> 
     assert detect_drift(cfg, repo) == []
 
 
-def test_generate_deletes_an_orphan_that_held_only_the_block(tmp_path: Path) -> None:
+def test_generate_empties_an_orphan_that_held_only_the_block(tmp_path: Path) -> None:
+    """The file stays, so the trees that list it do not change underneath a settled run."""
     repo, cfg, orphan = _orphan_repo(tmp_path, f"{_START}\nold\n{_END}\n")
 
     results = generate(cfg, repo)
 
     assert results[-1].status == "cleaned"
-    assert not orphan.exists()
+    assert orphan.read_text(encoding="utf-8").strip() == ""
     assert detect_drift(cfg, repo) == []
+
+
+def test_cleaning_an_orphan_under_a_live_target_settles_in_one_run(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, {"src/a/m.py": ""})
+    orphan = repo / "src" / "a" / "old" / "README.md"
+    orphan.parent.mkdir()
+    orphan.write_text(f"{_START}\nold\n{_END}\n", encoding="utf-8")
+    cfg = MapConfig(root="src")
+
+    generate(cfg, repo)
+
+    assert detect_drift(cfg, repo) == []
+    assert {r.status for r in generate(cfg, repo)} == {"uptodate"}
+
+
+def test_cleaning_an_orphan_under_a_live_target_stays_settled_after_staging(
+    tmp_path: Path,
+) -> None:
+    repo = _git_repo(tmp_path, {"src/a/m.py": ""}, track=("src/a/m.py",))
+    orphan = repo / "src" / "a" / "old" / "README.md"
+    orphan.parent.mkdir()
+    orphan.write_text(f"{_START}\nold\n{_END}\n", encoding="utf-8")
+    _git(repo, "add", "src/a/old/README.md")
+    cfg = MapConfig(root="src")
+
+    generate(cfg, repo)
+    assert detect_drift(cfg, repo) == []
+    _git(repo, "add", "-A")
+
+    assert detect_drift(cfg, repo) == []
+    assert {r.status for r in generate(cfg, repo)} == {"uptodate"}
 
 
 def test_generate_dry_run_reports_orphans_without_touching_them(tmp_path: Path) -> None:

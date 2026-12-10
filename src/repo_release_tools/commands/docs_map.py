@@ -413,11 +413,12 @@ def orphan_purpose_files(
 def clean_orphan(file_path: Path, *, dry_run: bool = False) -> MapResult:
     """Strip the anchored block from an orphan purpose file.
 
-    Text outside the anchors is kept. A file left with nothing but whitespace
-    held only the generated block, so it is deleted. A file whose end marker
-    is missing, or whose bytes are not valid UTF-8, is left alone and reported
-    as ``skipped``, because guessing which text belongs to the block could
-    destroy prose.
+    Text outside the anchors is kept. A file left empty stays on disk: a
+    parent directory's tree lists it, so deleting it would change that tree
+    after the targets were rendered and the run would not settle. A file whose
+    end marker is missing, or whose bytes are not valid UTF-8, is left alone
+    and reported as ``skipped``, because guessing which text belongs to the
+    block could destroy prose.
 
     Args:
         file_path: Orphan purpose file.
@@ -435,10 +436,7 @@ def clean_orphan(file_path: Path, *, dry_run: bool = False) -> MapResult:
     if stripped is None:
         return MapResult(directory, file_path, "skipped", "")
     if not dry_run:
-        if stripped.strip():
-            file_path.write_text(stripped, encoding="utf-8")
-        else:
-            file_path.unlink()
+        file_path.write_text(stripped, encoding="utf-8")
     return MapResult(directory, file_path, "cleaned", "")
 
 

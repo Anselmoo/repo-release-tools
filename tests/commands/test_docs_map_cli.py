@@ -445,3 +445,33 @@ def test_docs_map_check_hook_accepts_json(
     payload = json.loads(capsys.readouterr().out)
     assert payload["check"] == "docs-map"
     assert payload["fix"]["command"] == "rrt docs map"
+
+
+def test_cmd_map_check_json_when_the_config_cannot_be_loaded(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo_with_map(tmp_path)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "t"\nversion = "0.0.1"\n\n[tool.rrt]\n[tool.rrt.docs.map]\nroot = 5\n',
+        encoding="utf-8",
+    )
+
+    assert _cmd_map(_check_args(repo, json=True)) == 1
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["check"] == "docs-map"
+    assert payload["ok"] is False
+    assert payload["fix"] is None
+    assert payload["problems"] == [captured.err.strip().splitlines()[-1].removeprefix("✖ ")]
+
+
+def test_cmd_map_config_error_still_propagates_without_json(tmp_path: Path) -> None:
+    repo = _make_repo_with_map(tmp_path)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "t"\nversion = "0.0.1"\n\n[tool.rrt]\n[tool.rrt.docs.map]\nroot = 5\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises((FileNotFoundError, ValueError)):
+        _cmd_map(_check_args(repo))

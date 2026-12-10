@@ -1215,8 +1215,15 @@ def _run_map(args: argparse.Namespace, json_out: IO[str]) -> int:
     # Resolve once at the boundary: the map helpers resolve the map root and
     # call ``relative_to(repo_root)``, which fails against a relative ``"."``.
     cwd = Path(opts.root).resolve()
-    docs_cfg = _config_for_cwd(cwd)
     p = DryRunPrinter(dry_run=opts.dry_run, verbose=opts.verbose)
+    try:
+        docs_cfg = _config_for_cwd(cwd)
+    except (FileNotFoundError, ValueError) as exc:
+        if not as_json:
+            raise
+        p.line(str(exc), ok=False, stream=sys.stderr)
+        emit_check_error(p, check="docs-map", message=str(exc), as_json=as_json, json_out=json_out)
+        return 1
 
     if docs_cfg.map is None:
         message = "[tool.rrt.docs.map] is not configured."

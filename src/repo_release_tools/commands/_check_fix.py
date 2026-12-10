@@ -3,7 +3,8 @@
 A failing check should tell an agent the exact repair command and the files
 that command rewrites, so the failure is fixed without searching. This module
 owns that one wording and the one JSON shape shared by ``rrt tree --check``,
-``rrt artifacts --check``, ``rrt drift check`` and ``rrt doctor --check``.
+``rrt artifacts --check``, ``rrt drift check``, ``rrt doctor --check`` and
+``rrt docs map --check``.
 
 Text mode prints a single ``Fix: <command> (rewrites: <files>)`` line after the
 command's own problem output. JSON mode prints exactly one object on stdout::
