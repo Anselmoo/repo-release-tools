@@ -12,7 +12,7 @@ import pytest
 from repo_fixtures import init_git_repo
 
 from repo_release_tools.commands import tree
-from repo_release_tools.state import hash_content, tree_lock_path
+from repo_release_tools.state import hash_content, tree_lock_path, tree_lock_sort_key
 from repo_release_tools.workflow import git
 
 LOCK_REL = Path(".rrt") / "tree.lock.toml"
@@ -107,7 +107,7 @@ def test_snapshot_includes_staged_new_file(tmp_path: Path, monkeypatch: pytest.M
     _git(tmp_path, "add", "new.py")
     tree.cmd_tree(_args(snapshot=True))
 
-    assert _lock_paths(tmp_path) == ["a.py", "new.py"]
+    assert _lock_paths(tmp_path) == sorted(["a.py", "new.py"], key=tree_lock_sort_key)
 
 
 def test_snapshot_from_subdirectory_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -119,7 +119,9 @@ def test_snapshot_from_subdirectory_root(tmp_path: Path, monkeypatch: pytest.Mon
 
     lock = tmp_path / "src" / LOCK_REL
     data = tomllib.loads(lock.read_text(encoding="utf-8"))
-    assert data["snapshot"]["paths"] == ["app.py", "pkg/", "pkg/mod.py"]
+    assert data["snapshot"]["paths"] == sorted(
+        ["app.py", "pkg/", "pkg/mod.py"], key=tree_lock_sort_key
+    )
 
 
 def test_max_depth_keeps_directories_with_deep_tracked_files(
@@ -143,7 +145,7 @@ def test_dirs_only_snapshot_lists_tracked_directories(
 
     assert tree.cmd_tree(_args(snapshot=True, dirs_only=True)) == 0
 
-    assert _lock_paths(tmp_path) == ["a/", "a/b/"]
+    assert _lock_paths(tmp_path) == sorted(["a/", "a/b/"], key=tree_lock_sort_key)
 
 
 def test_check_reports_added_path(
@@ -260,7 +262,7 @@ def test_non_git_directory_uses_filesystem_walk(
 
     assert tree.cmd_tree(_args(snapshot=True)) == 0
 
-    assert _lock_paths(tmp_path) == ["a.py", "pkg/", "pkg/b.py"]
+    assert _lock_paths(tmp_path) == sorted(["a.py", "pkg/", "pkg/b.py"], key=tree_lock_sort_key)
 
 
 def test_lock_paths_gitlink_directory_is_kept() -> None:

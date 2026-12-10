@@ -293,16 +293,34 @@ def health_lock_is_current(
 
 
 TREE_LOCK_SCHEMA: int = 2
-"""Current ``.rrt/tree.lock.toml`` schema: a sorted, volatile-free path list."""
+"""Current ``.rrt/tree.lock.toml`` schema: a hash-ordered, volatile-free path list."""
 
 _TREE_LOCK_LISTING_LIMIT = 20
+
+
+def tree_lock_sort_key(path: str) -> tuple[str, str]:
+    """Return the ordering key of *path* inside the tree lock.
+
+    Lines are ordered by the SHA-256 of the UTF-8 path, so neighbouring
+    names such as ``notes/0002.md`` and ``notes/0003.md`` land far apart
+    and two branches adding them do not insert at the same spot. The path
+    itself is the tie-break, which keeps the order total.
+
+    Args:
+        path: Repository-relative tree entry; directories end in ``/``.
+
+    Returns:
+        ``(hexdigest, path)``.
+    """
+    return (hashlib.sha256(path.encode("utf-8")).hexdigest(), path)
 
 
 def render_tree_lock(paths: Iterable[str]) -> str:
     """Render the schema-2 tree lock for *paths* as deterministic TOML.
 
-    Paths are de-duplicated and sorted in plain string order, then written
-    one per line so that concurrent branches merge line by line. The output
+    Paths are de-duplicated and ordered by :func:`tree_lock_sort_key`, then
+    written one per line so that concurrent branches merge line by line.
+    This is the single place that decides line order. The output
     deliberately carries no timestamps, version, counts or hashes: it is a
     pure function of the path set.
 
@@ -313,7 +331,7 @@ def render_tree_lock(paths: Iterable[str]) -> str:
         The lock text, ending in a single newline. An empty input renders
         ``paths = []``.
     """
-    entries = sorted(set(paths))
+    entries = sorted(set(paths), key=tree_lock_sort_key)
     lines = ["[meta]", f"schema = {TREE_LOCK_SCHEMA}", "", "[snapshot]"]
     if entries:
         lines.append("paths = [")
@@ -366,8 +384,9 @@ def tree_lock_summary(data: dict[str, Any]) -> dict[str, Any]:
         A dict with ``schema`` (``2`` or higher as recorded, ``1`` for a
         legacy lock, ``0`` for an empty dict), ``entry_count`` (``int`` or
         ``None``), ``tree_hash`` (``str`` or ``None``) and ``paths``
-        (``list[str]`` for schema 2, otherwise ``None``). For schema 2 the
-        count and hash are derived from the paths.
+        (``list[str]`` in lock (hash) order for schema 2, otherwise ``None``).
+        For schema 2 the count and hash are derived from the paths in that
+        order, so the hash does not depend on how the file was ordered.
     """
     if not data:
         return {"schema": 0, "entry_count": None, "tree_hash": None, "paths": None}
@@ -388,7 +407,7 @@ def tree_lock_summary(data: dict[str, Any]) -> dict[str, Any]:
             "tree_hash": None,
             "paths": None,
         }
-    paths = [str(item) for item in raw_paths]
+    paths = sorted((str(item) for item in raw_paths), key=tree_lock_sort_key)
     return {
         "schema": data["meta"]["schema"],
         "entry_count": len(paths),

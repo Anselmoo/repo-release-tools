@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import tomllib
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from repo_release_tools.state import (
     render_tree_lock,
     tree_lock_is_current,
     tree_lock_is_legacy,
+    tree_lock_sort_key,
     tree_lock_summary,
     write_tree_lock,
 )
@@ -40,10 +42,45 @@ def test_schema_constant() -> None:
     assert TREE_LOCK_SCHEMA == 2
 
 
-def test_render_tree_lock_sorted_dedup_layout() -> None:
+def test_render_tree_lock_hash_order_dedup_layout() -> None:
+    first, second = sorted(["a/", "b"], key=tree_lock_sort_key)
     assert render_tree_lock(["b", "a/", "b"]) == (
-        '[meta]\nschema = 2\n\n[snapshot]\npaths = [\n    "a/",\n    "b",\n]\n'
+        f'[meta]\nschema = 2\n\n[snapshot]\npaths = [\n    "{first}",\n    "{second}",\n]\n'
     )
+
+
+def test_tree_lock_sort_key_is_sha256_then_path() -> None:
+    assert tree_lock_sort_key("notes/0001.md") == (
+        hashlib.sha256(b"notes/0001.md").hexdigest(),
+        "notes/0001.md",
+    )
+    assert tree_lock_sort_key("ümlaut")[0] == hashlib.sha256("ümlaut".encode()).hexdigest()
+
+
+def test_render_tree_lock_uses_hash_order() -> None:
+    paths = ["notes/0001.md", "notes/0002.md", "notes/0003.md", "src/a.py"]
+    expected = sorted(paths, key=tree_lock_sort_key)
+    assert expected != sorted(paths)
+    parsed = tomllib.loads(render_tree_lock(paths))
+    assert parsed["snapshot"]["paths"] == expected
+
+
+def test_render_tree_lock_is_independent_of_input_order() -> None:
+    paths = ["b", "a/", "c.txt", "d/e"]
+    assert render_tree_lock(paths) == render_tree_lock(reversed(paths))
+
+
+def test_neighbouring_names_are_scattered() -> None:
+    paths = [f"notes/{i:04d}.md" for i in range(200)]
+    rendered = tomllib.loads(render_tree_lock(paths))["snapshot"]["paths"]
+    adjacent = sum(1 for left, right in zip(rendered, rendered[1:]) if right == _next(left))
+    assert adjacent < 20
+
+
+def _next(path: str) -> str:
+    """Return the alphabetical successor of a ``notes/NNNN.md`` sample path."""
+    number = int(path.removeprefix("notes/").removesuffix(".md"))
+    return f"notes/{number + 1:04d}.md"
 
 
 def test_render_tree_lock_empty() -> None:
@@ -55,7 +92,7 @@ def test_render_tree_lock_empty() -> None:
 def test_render_tree_lock_escapes_and_round_trips() -> None:
     paths = ["a b/c.txt", 'q"uote', "back\\slash", "ümlaut.md"]
     parsed = tomllib.loads(render_tree_lock(paths))
-    assert parsed["snapshot"]["paths"] == sorted(paths)
+    assert parsed["snapshot"]["paths"] == sorted(paths, key=tree_lock_sort_key)
 
 
 def test_render_tree_lock_has_no_volatile_fields() -> None:
@@ -89,7 +126,9 @@ def test_write_tree_lock_rewrites_on_change(tmp_path: Path) -> None:
     lock = tmp_path / "tree.lock.toml"
     write_tree_lock(lock, ["a"])
     assert write_tree_lock(lock, ["a", "b"]) is True
-    assert tomllib.loads(lock.read_text(encoding="utf-8"))["snapshot"]["paths"] == ["a", "b"]
+    assert tomllib.loads(lock.read_text(encoding="utf-8"))["snapshot"]["paths"] == sorted(
+        ["a", "b"], key=tree_lock_sort_key
+    )
 
 
 def test_write_tree_lock_ignores_line_ending_only_difference(tmp_path: Path) -> None:
@@ -116,12 +155,13 @@ def test_is_legacy() -> None:
 
 
 def test_summary_schema2() -> None:
+    ordered = sorted(["b", "a/"], key=tree_lock_sort_key)
     data = tomllib.loads(render_tree_lock(["b", "a/"]))
     assert tree_lock_summary(data) == {
         "schema": 2,
         "entry_count": 2,
-        "tree_hash": hash_content("a/\nb"),
-        "paths": ["a/", "b"],
+        "tree_hash": hash_content("\n".join(ordered)),
+        "paths": ordered,
     }
 
 
@@ -217,4 +257,4 @@ def test_is_current_legacy_lock_uses_hash(tmp_path: Path) -> None:
 def test_render_tree_lock_escapes_control_characters_and_round_trips() -> None:
     paths = ["cr\rname", "tab\tname", "ctl\x01name", "del\x7fname", "nl\nname"]
     parsed = tomllib.loads(render_tree_lock(paths))
-    assert parsed["snapshot"]["paths"] == sorted(paths)
+    assert parsed["snapshot"]["paths"] == sorted(paths, key=tree_lock_sort_key)
