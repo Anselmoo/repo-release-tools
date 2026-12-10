@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import subprocess
 from pathlib import Path
 
@@ -878,3 +879,92 @@ def test_no_version_refname_sort_left_in_src() -> None:
         and "--sort=-v:refname" in path.read_text(encoding="utf-8")
     ]
     assert offenders == []
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+    return result.stdout.strip()
+
+
+@pytest.fixture
+def isolated_git(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "commit.gpgsign")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
+
+
+def _commit_file(root: Path, name: str, message: str) -> str:
+    (root / name).write_text(message, encoding="utf-8")
+    _git(root, "add", name)
+    _git(root, "commit", "-q", "-m", message)
+    return _git(root, "rev-parse", "HEAD")
+
+
+def test_resolve_commit_returns_full_sha(isolated_git: None, tmp_path: Path) -> None:
+    _init_repo(tmp_path, branch="main")
+    sha = _commit_file(tmp_path, "a.txt", "one")
+
+    assert git.resolve_commit(tmp_path, "HEAD") == sha
+    assert git.resolve_commit(tmp_path, sha[:8]) == sha
+
+
+def test_resolve_commit_unknown_object_is_none(isolated_git: None, tmp_path: Path) -> None:
+    _init_repo(tmp_path, branch="main")
+    _commit_file(tmp_path, "a.txt", "one")
+
+    assert git.resolve_commit(tmp_path, "deadbeef" * 5) is None
+    assert git.resolve_commit(tmp_path, "no-such-ref") is None
+
+
+def test_resolve_commit_rejects_option_like_ref(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[object] = []
+
+    def spy(*args: object, **kwargs: object) -> None:
+        calls.append(args)
+        raise AssertionError("subprocess should not run")
+
+    monkeypatch.setattr(subprocess, "run", spy)
+
+    assert git.resolve_commit(tmp_path, "--output=/tmp/x") is None
+    assert calls == []
+
+
+def _remote_with_head(tmp_path: Path, head: str) -> tuple[Path, Path]:
+    bare = tmp_path / "remote.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", head, str(bare))
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _init_repo(seed, branch=head)
+    _commit_file(seed, "a.txt", "one")
+    _git(seed, "remote", "add", "origin", str(bare))
+    _git(seed, "push", "-q", "origin", head)
+    work = tmp_path / "work"
+    _git(tmp_path, "clone", "-q", str(bare), str(work))
+    return bare, work
+
+
+def test_default_branch_reads_origin_head(isolated_git: None, tmp_path: Path) -> None:
+    _, work = _remote_with_head(tmp_path, "trunk")
+
+    assert git.default_branch(work) == "trunk"
+
+
+def test_default_branch_falls_back_to_candidates(isolated_git: None, tmp_path: Path) -> None:
+    _, work = _remote_with_head(tmp_path, "main")
+    _git(work, "remote", "set-head", "origin", "-d")
+
+    assert git.default_branch(work) == "main"
+    assert git.default_branch(work, candidates=("develop", "main")) == "main"
+    assert git.default_branch(work, candidates=("develop", "stable")) is None
+
+
+def test_default_branch_without_remote_is_none(isolated_git: None, tmp_path: Path) -> None:
+    _init_repo(tmp_path, branch="main")
+    _commit_file(tmp_path, "a.txt", "one")
+
+    assert git.default_branch(tmp_path) is None

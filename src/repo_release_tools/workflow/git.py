@@ -552,6 +552,56 @@ def merge_base(cwd: Path, left: str, right: str = "HEAD") -> str | None:
     return value or None
 
 
+def resolve_commit(cwd: Path, ref: str) -> str | None:
+    """Return the full commit sha *ref* peels to, or ``None`` if it does not exist.
+
+    Runs ``git rev-parse --verify --quiet <ref>^{commit}``. A *ref* that starts
+    with ``-`` returns ``None`` without spawning git, because ``rev-parse`` would
+    otherwise read it as an option (CWE-88).
+    """
+    if ref.startswith("-"):
+        return None
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    value = result.stdout.strip()
+    return value or None
+
+
+def default_branch(
+    cwd: Path,
+    remote: str = "origin",
+    candidates: Sequence[str] = ("main", "master"),
+) -> str | None:
+    """Return the short name of *remote*'s default branch, or ``None`` if unknown.
+
+    Reads ``refs/remotes/<remote>/HEAD`` first. When that symbolic ref is
+    missing, for example after ``git remote set-head <remote> -d``, the first
+    of *candidates* for which ``<remote>/<name>`` resolves to a commit wins.
+    """
+    result = subprocess.run(
+        ["git", "symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    prefix = f"{remote}/"
+    value = result.stdout.strip()
+    if result.returncode == 0 and value.startswith(prefix) and len(value) > len(prefix):
+        return value[len(prefix) :]
+    for name in candidates:
+        if resolve_commit(cwd, f"{prefix}{name}") is not None:
+            return name
+    return None
+
+
 def remote_names(cwd: Path) -> list[str]:
     """Return configured remote names."""
     out = capture(["git", "remote"], cwd)
