@@ -38,12 +38,12 @@ def test_cmd_map_returns_1_when_map_not_configured(tmp_path: Path) -> None:
 
 
 def test_cmd_map_generate_creates_readme(tmp_path: Path) -> None:
-    """A successful generate run creates README.md and the lockfile."""
+    """A successful generate run creates README.md and writes no lock file."""
     repo = _make_repo_with_map(tmp_path)
     args = argparse.Namespace(root=str(repo), check=False, dry_run=False, verbose=0)
     assert _cmd_map(args) == 0
     assert (repo / "src" / "a" / "README.md").exists()
-    assert (repo / ".rrt" / "docs_map.lock.toml").exists()
+    assert not (repo / ".rrt" / "docs_map.lock.toml").exists()
 
 
 def test_cmd_map_dry_run_writes_nothing(tmp_path: Path) -> None:
@@ -65,7 +65,7 @@ def test_cmd_map_check_passes_after_generate(tmp_path: Path) -> None:
 
 
 def test_cmd_map_check_fails_when_drift_detected(tmp_path: Path) -> None:
-    """`--check` with no prior lockfile reports missing-entry drift and returns 1."""
+    """`--check` before any generate reports missing-file drift and returns 1."""
     repo = _make_repo_with_map(tmp_path)
     args = argparse.Namespace(root=str(repo), check=True, dry_run=False, verbose=0)
     assert _cmd_map(args) == 1
@@ -80,8 +80,140 @@ def test_cmd_map_check_emits_error_messages(
     _cmd_map(args)
     captured = capsys.readouterr()
     assert "drift item" in captured.err
-    assert "missing-entry" in captured.err
+    assert "missing-file: src/a" in captured.err
     assert "rrt docs map" in captured.err
+
+
+def test_cmd_map_check_fails_on_hand_edited_block(tmp_path: Path) -> None:
+    """A hand edit inside the generated block fails `--check` with a stale item."""
+    repo = _make_repo_with_map(tmp_path)
+    gen = argparse.Namespace(root=str(repo), check=False, dry_run=False, verbose=0)
+    assert _cmd_map(gen) == 0
+    readme = repo / "src" / "a" / "README.md"
+    readme.write_text(readme.read_text().replace("## Purpose", "## Purpose!"), encoding="utf-8")
+    check = argparse.Namespace(root=str(repo), check=True, dry_run=False, verbose=0)
+    assert _cmd_map(check) == 1
+
+
+def test_cmd_map_check_writes_nothing(tmp_path: Path) -> None:
+    """`--check` is read-only, including for the lock file."""
+    repo = _make_repo_with_map(tmp_path)
+    args = argparse.Namespace(root=str(repo), check=True, dry_run=False, verbose=0)
+    _cmd_map(args)
+    assert not (repo / "src" / "a" / "README.md").exists()
+    assert not (repo / ".rrt" / "docs_map.lock.toml").exists()
+
+
+def _write_legacy_lock(repo: Path, text: str = "[meta]\n") -> None:
+    """Drop a legacy docs-map lock file into the repo."""
+    (repo / ".rrt" / "docs_map.lock.toml").write_text(text, encoding="utf-8")
+
+
+_LEGACY_WARNING = ".rrt/docs_map.lock.toml is no longer used by rrt docs map; delete it."
+
+
+def test_cmd_map_generate_warns_once_about_legacy_lock(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Generate warns about a leftover lock file and leaves it untouched."""
+    repo = _make_repo_with_map(tmp_path)
+    _write_legacy_lock(repo)
+    args = argparse.Namespace(root=str(repo), check=False, dry_run=False, verbose=0)
+    assert _cmd_map(args) == 0
+    captured = capsys.readouterr()
+    assert (captured.out + captured.err).count(_LEGACY_WARNING) == 1
+    assert (repo / ".rrt" / "docs_map.lock.toml").read_text(encoding="utf-8") == "[meta]\n"
+
+
+def test_cmd_map_dry_run_warns_about_legacy_lock(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A dry run reports the leftover lock file too."""
+    repo = _make_repo_with_map(tmp_path)
+    _write_legacy_lock(repo)
+    args = argparse.Namespace(root=str(repo), check=False, dry_run=True, verbose=0)
+    assert _cmd_map(args) == 0
+    captured = capsys.readouterr()
+    assert _LEGACY_WARNING in captured.out + captured.err
+
+
+@pytest.mark.parametrize("lock_text", ["", "not = [valid toml", '[entries."src/a"]\nhash = "x"\n'])
+def test_cmd_map_check_warns_and_ignores_lock_content(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], lock_text: str
+) -> None:
+    """`--check` warns about the lock file and its result never depends on it."""
+    repo = _make_repo_with_map(tmp_path)
+    gen = argparse.Namespace(root=str(repo), check=False, dry_run=False, verbose=0)
+    assert _cmd_map(gen) == 0
+    _write_legacy_lock(repo, lock_text)
+    capsys.readouterr()
+    check = argparse.Namespace(root=str(repo), check=True, dry_run=False, verbose=0)
+    assert _cmd_map(check) == 0
+    captured = capsys.readouterr()
+    assert (captured.out + captured.err).count(_LEGACY_WARNING) == 1
+
+
+def test_cmd_map_check_with_legacy_lock_still_fails_on_drift(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A lock file does not hide drift; the warning is emitted alongside the failure."""
+    repo = _make_repo_with_map(tmp_path)
+    _write_legacy_lock(repo)
+    check = argparse.Namespace(root=str(repo), check=True, dry_run=False, verbose=0)
+    assert _cmd_map(check) == 1
+    captured = capsys.readouterr()
+    assert _LEGACY_WARNING in captured.err + captured.out
+    assert "missing-file: src/a" in captured.err
+
+
+def test_cmd_map_warns_with_the_configured_lock_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The warning names the lock file the config points at."""
+    repo = _make_repo_with_map(tmp_path)
+    pyproject = repo / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8") + 'lock_file = "custom_map.lock.toml"\n',
+        encoding="utf-8",
+    )
+    (repo / ".rrt" / "custom_map.lock.toml").write_text("", encoding="utf-8")
+    args = argparse.Namespace(root=str(repo), check=False, dry_run=False, verbose=0)
+    assert _cmd_map(args) == 0
+    captured = capsys.readouterr()
+    assert ".rrt/custom_map.lock.toml is no longer used by rrt docs map; delete it." in (
+        captured.out + captured.err
+    )
+
+
+def test_cmd_map_warns_with_absolute_path_outside_the_repo(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A lock path outside the repo is shown as given rather than crashing."""
+    repo = _make_repo_with_map(tmp_path)
+    outside = tmp_path / "elsewhere.lock.toml"
+    outside.write_text("", encoding="utf-8")
+    pyproject = repo / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8") + f'lock_file = "{outside.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(root=str(repo), check=False, dry_run=False, verbose=0)
+    assert _cmd_map(args) == 0
+    captured = capsys.readouterr()
+    assert f"{outside.as_posix()} is no longer used by rrt docs map; delete it." in (
+        captured.out + captured.err
+    )
+
+
+def test_cmd_map_without_legacy_lock_prints_no_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No lock file, no warning."""
+    repo = _make_repo_with_map(tmp_path)
+    args = argparse.Namespace(root=str(repo), check=False, dry_run=False, verbose=0)
+    assert _cmd_map(args) == 0
+    captured = capsys.readouterr()
+    assert "no longer used" not in captured.out + captured.err
 
 
 def test_cmd_docs_routes_map_action(tmp_path: Path) -> None:
@@ -113,7 +245,7 @@ def test_cmd_map_generate_with_default_relative_root(
     args = argparse.Namespace(root=".", check=False, dry_run=False, verbose=0)
     assert _cmd_map(args) == 0
     assert (repo / "src" / "a" / "README.md").exists()
-    assert (repo / ".rrt" / "docs_map.lock.toml").exists()
+    assert not (repo / ".rrt" / "docs_map.lock.toml").exists()
 
 
 def test_cmd_map_dry_run_with_default_relative_root(

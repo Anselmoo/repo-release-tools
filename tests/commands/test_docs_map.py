@@ -339,3 +339,14 @@ def test_generate_uses_configured_file_name(tmp_path: Path) -> None:
     results = generate(cfg, repo)
     assert results[0].file_path.name == "PURPOSE.md"
     assert (repo / "src" / "a" / "PURPOSE.md").exists()
+
+
+def test_generate_is_idempotent_after_creating_files(tmp_path: Path) -> None:
+    """A second run finds every file up to date, with the new file in its own tree."""
+    repo = _make_repo(tmp_path, {"src/a/m.py": ""})
+    cfg = MapConfig(root="src")
+    first = generate(cfg, repo)
+    assert [r.status for r in first] == ["created"]
+    assert "README.md" in (repo / "src" / "a" / "README.md").read_text(encoding="utf-8")
+    assert first[0].desired_block == build_full_block(first[0].directory, cfg, repo)
+    assert [r.status for r in generate(cfg, repo)] == ["uptodate"]

@@ -1116,12 +1116,26 @@ class MapOptions:
         )
 
 
+def _warn_legacy_map_lock(p: DryRunPrinter, lock: Path | None, cwd: Path) -> None:
+    """Warn on stderr that a leftover docs-map lock file is ignored.
+
+    Args:
+        p: Printer used for the warning.
+        lock: Path returned by ``legacy_lockfile``, or ``None`` when absent.
+        cwd: Resolved project root; the lock is shown relative to it when it lies below it.
+    """
+    if lock is None:
+        return
+    shown = lock.relative_to(cwd).as_posix() if lock.is_relative_to(cwd) else lock.as_posix()
+    p.warn(f"{shown} is no longer used by rrt docs map; delete it.", stream=sys.stderr)
+
+
 def _cmd_map(args: argparse.Namespace) -> int:
     """Generate or check per-directory purpose docs via `rrt docs map`."""
     from repo_release_tools.commands.docs_map import generate  # noqa: PLC0415
     from repo_release_tools.commands.docs_map_lock import (  # noqa: PLC0415
         detect_drift,
-        refresh_lockfile,
+        legacy_lockfile,
     )
 
     opts = MapOptions.from_args(args)
@@ -1141,6 +1155,7 @@ def _cmd_map(args: argparse.Namespace) -> int:
 
     map_cfg = docs_cfg.map
     check: bool = opts.check
+    _warn_legacy_map_lock(p, legacy_lockfile(map_cfg, cwd), cwd)
 
     if check:
         drift = detect_drift(map_cfg, cwd)
@@ -1181,11 +1196,6 @@ def _cmd_map(args: argparse.Namespace) -> int:
             p.would_write(rel, detail=r.status)
         else:
             p.action(f"{r.status}: {rel}")
-
-    if not p.dry_run:
-        lockfile = refresh_lockfile(map_cfg, cwd)
-        p.blank_line()
-        p.ok(f"Lockfile refreshed: {lockfile.relative_to(cwd)}")
 
     summary = ", ".join(f"{count} {status}" for status, count in sorted(counts.items()))
     p.footer(f"Done. {summary or 'no target directories'}")
@@ -1363,7 +1373,7 @@ def _add_docs_map_arguments(parser: argparse.ArgumentParser) -> None:
         "--check",
         action="store_true",
         default=False,
-        help="Fail if any directory's purpose doc disagrees with the lockfile.",
+        help="Fail if any directory's purpose doc differs from the generated block.",
     )
     parser.add_argument(
         "--root",
@@ -1371,7 +1381,7 @@ def _add_docs_map_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="PATH",
         help="Project root directory (default: current directory).",
     )
-    add_dry_run_flag(parser, verb="writing files or the lockfile")
+    add_dry_run_flag(parser, verb="writing files")
 
 
 @register_command(name="docs", category=CommandCategory.READ, group=CommandGroup.REPO_HEALTH)
