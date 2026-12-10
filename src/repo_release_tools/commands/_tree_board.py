@@ -1,16 +1,23 @@
-"""Base-ref resolution for `rrt tree board`.
+"""Base-ref resolution and gate classification for `rrt tree board`.
 
-The board compares the working tree against a base commit. This module picks
-that base from, in order, the `--base` flag, the GitLab merge-request
-variable, the GitHub pull-request variable, the GitHub event payload and the
-merge-base with the remote default branch. The first source that is set wins.
-If it cannot be resolved the result is unreachable. A lower-priority source is
-never tried, so a shallow CI clone cannot silently diff against the wrong base.
+The board compares the working tree against a base commit. The base is picked
+from, in order, the `--base` flag, the GitLab merge-request variable, the
+GitHub pull-request variable, the GitHub event payload and the merge-base with
+the remote default branch. The first source that is set wins. If it cannot be
+resolved the result is unreachable. A lower-priority source is never tried, so
+a shallow CI clone cannot silently diff against the wrong base.
 
 Every candidate is reduced to its merge-base with `HEAD`. A base tip that
 moved after the pull request opened therefore never shows default-branch
 commits as departures. The environment is passed in explicitly; only the CLI
 and MCP edges read `os.environ`.
+
+Gate classification maps one changed path to a verdict. Generated paths are
+exempt. A repo-root file is never gated and needs a declaration. A path inside
+the architecture root follows the architecture model, and a declaration never
+overrides it. Any other path is allowed by a declaration or by a gate glob from
+`[tool.rrt.tree]`, and is otherwise outside every gate. A repository without
+rrt config or without `[tool.rrt.architecture]` loads an empty policy.
 
 rrt:docs-exempt — published through the `rrt tree` topic doc in commands/tree.py.
 """
@@ -18,11 +25,21 @@ rrt:docs-exempt — published through the `rrt tree` topic doc in commands/tree.
 from __future__ import annotations
 
 import json
+import posixpath
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from repo_release_tools.architecture.core import classify_arch_entry
+from repo_release_tools.commands.git_inspect import collect_generated_paths
+from repo_release_tools.config import (
+    ArchitectureConfig,
+    MapConfig,
+    is_missing_tool_rrt_error,
+    load_config,
+)
+from repo_release_tools.state import arch_baseline_path, read_arch_baseline
 from repo_release_tools.workflow import git
 
 BaseSource = Literal["flag", "gitlab-mr", "github-pr", "merge-base"]
@@ -155,3 +172,234 @@ def resolve_base(
     default_tip = git.resolve_commit(repo_root, default_ref) if default_ref else None
     moved = sha is not None and default_tip is not None and default_tip != sha
     return BaseResolution(sha, source, default_ref, moved, error)
+
+
+RowReason = Literal[
+    "generated",
+    "arch-unit",
+    "arch-top-level-file",
+    "arch-ignored",
+    "arch-baselined",
+    "gate-glob",
+    "declared",
+    "departure",
+    "undeclared-root-file",
+    "outside-gates",
+    "arch-undeclared",
+    "arch-unplaced",
+    "purpose-missing",
+]
+
+#: Reasons that break the architecture model; a declaration cannot cure them.
+FORBIDDEN_REASONS = frozenset({"arch-undeclared", "arch-unplaced"})
+
+#: Reasons that a declaration in the exceptions file cures.
+UNDECLARED_REASONS = frozenset({"undeclared-root-file", "outside-gates", "purpose-missing"})
+
+_GATE_GENERATED = "(generated)"
+_GATE_REPO_ROOT = "(repo root)"
+_GATE_DECLARED = "(declared)"
+_GATE_NONE = "(no gate)"
+
+_ARCH_ALLOWED_REASONS: dict[str, RowReason] = {
+    "unit": "arch-unit",
+    "top-level-file": "arch-top-level-file",
+    "ignored": "arch-ignored",
+}
+
+
+@dataclass(frozen=True)
+class GatePolicy:
+    """Everything `classify_path` needs, loaded once per board run.
+
+    Attributes:
+        arch: The ``[tool.rrt.architecture]`` declaration, or ``None``.
+        arch_baseline: Baselined architecture finding ids such as
+            ``undeclared:src/acme/stray.py``.
+        gate_globs: ``[tool.rrt.tree].gates`` glob patterns.
+        generated: Tracked or existing rrt-owned paths that are generated.
+        generated_patterns: ``[tool.rrt.git].generated`` glob patterns, which
+            also cover a path that no longer exists.
+        exceptions: Declared paths and folders (a key ending in ``/``) mapped
+            to their purpose.
+        map_config: The ``[tool.rrt.docs.map]`` config that supplies folder
+            purposes, or ``None``.
+        board_strict: ``[tool.rrt.tree].board_strict``.
+    """
+
+    arch: ArchitectureConfig | None
+    arch_baseline: frozenset[str]
+    gate_globs: tuple[str, ...]
+    generated: frozenset[str]
+    generated_patterns: tuple[str, ...]
+    exceptions: Mapping[str, str]
+    map_config: MapConfig | None
+    board_strict: bool
+
+
+@dataclass(frozen=True)
+class GateVerdict:
+    """The outcome of classifying one path.
+
+    Attributes:
+        gate: Label of the gate the row is grouped under, such as
+            ``arch src/acme``, a gate glob, ``(declared)`` or ``(no gate)``.
+        allowed: Whether the path needs no further action.
+        reason: Why the path got this verdict.
+        purpose: Declared or docs-map purpose, or ``None``.
+        hint: How to cure an architecture violation, else ``None``.
+    """
+
+    gate: str
+    allowed: bool
+    reason: RowReason
+    purpose: str | None
+    hint: str | None
+
+
+def _empty_policy() -> GatePolicy:
+    """Return the policy of a repository without rrt configuration."""
+    return GatePolicy(None, frozenset(), (), frozenset(), (), {}, None, False)
+
+
+def _load_baseline(repo_root: Path) -> frozenset[str]:
+    """Return the baselined architecture finding ids; a missing baseline is empty."""
+    path = arch_baseline_path(repo_root)
+    try:
+        return frozenset(read_arch_baseline(path) or ())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Failed to read the architecture baseline {path}: {exc}") from exc
+
+
+def load_gate_policy(repo_root: Path) -> GatePolicy:
+    """Load the gate policy of *repo_root*.
+
+    Args:
+        repo_root: Repository root.
+
+    Returns:
+        The policy. A missing config file or a config without ``[tool.rrt]``
+        gives an empty policy. The declared exceptions stay empty until the
+        exceptions file reader exists.
+
+    Raises:
+        ValueError: When the rrt config or the architecture baseline is
+            invalid, or git cannot list the generated paths.
+    """
+    try:
+        config = load_config(repo_root)
+    except FileNotFoundError:
+        return _empty_policy()
+    except ValueError as exc:
+        if is_missing_tool_rrt_error(exc):
+            return _empty_policy()
+        raise ValueError(f"Failed to load rrt configuration: {exc}") from exc
+    try:
+        patterns, owned = collect_generated_paths(repo_root)
+    except RuntimeError as exc:
+        raise ValueError(f"Could not list generated paths: {exc}") from exc
+    return GatePolicy(
+        arch=config.architecture,
+        arch_baseline=_load_baseline(repo_root) if config.architecture else frozenset(),
+        gate_globs=config.tree.gates,
+        generated=frozenset(path for path, _source in owned),
+        generated_patterns=patterns,
+        exceptions={},
+        map_config=config.docs.map if config.docs is not None else None,
+        board_strict=config.tree.board_strict,
+    )
+
+
+def _declared_key(path: str, exceptions: Mapping[str, str]) -> str | None:
+    """Return the exceptions key that declares *path*, or ``None``.
+
+    An exact path wins. Otherwise the longest folder key (ending in ``/``)
+    that is a prefix of *path* applies.
+    """
+    if path in exceptions:
+        return path
+    folders = [key for key in exceptions if key.endswith("/") and path.startswith(key)]
+    return max(folders, key=len, default=None)
+
+
+def purpose_for(path: str, policy: GatePolicy) -> str | None:
+    """Return the purpose text to show next to *path*, or ``None``.
+
+    A declared purpose comes first. Otherwise the purpose of the nearest
+    directory, the path itself or an ancestor, that has an entry in
+    ``[tool.rrt.docs.map].purpose``.
+    """
+    key = _declared_key(path, policy.exceptions)
+    if key is not None:
+        return policy.exceptions[key]
+    if policy.map_config is None:
+        return None
+    current = path
+    while current:
+        if current in policy.map_config.purpose:
+            return policy.map_config.purpose[current]
+        current = posixpath.dirname(current)
+    return None
+
+
+def _is_generated(path: str, policy: GatePolicy) -> bool:
+    """Return whether *path* is rrt-owned, generated or matches a generated pattern."""
+    return (
+        path.startswith(".rrt/")
+        or path in policy.generated
+        or any(git.glob_match(path, pattern) for pattern in policy.generated_patterns)
+    )
+
+
+def _classify_arch(path: str, policy: GatePolicy) -> GateVerdict | None:
+    """Classify *path* when it lies inside the architecture root, else return ``None``."""
+    arch = policy.arch
+    if arch is None:
+        return None
+    root = PurePosixPath(arch.root).as_posix()
+    prefix = "" if root == "." else f"{root}/"
+    if not path.startswith(prefix):
+        return None
+    entry = path[len(prefix) :].split("/", 1)[0]
+    placement, unit = classify_arch_entry(arch, entry)
+    gate, purpose = f"arch {root}", purpose_for(path, policy)
+    if placement in _ARCH_ALLOWED_REASONS:
+        return GateVerdict(gate, True, _ARCH_ALLOWED_REASONS[placement], purpose, None)
+    if f"{placement}:{prefix}{entry}" in policy.arch_baseline:
+        return GateVerdict(gate, True, "arch-baselined", purpose, None)
+    if unit is None:
+        hint = "declare it as a unit in [tool.rrt.architecture]"
+        return GateVerdict(gate, False, "arch-undeclared", purpose, hint)
+    hint = f"place unit '{unit.name}' in [tool.rrt.architecture].layers"
+    return GateVerdict(gate, False, "arch-unplaced", purpose, hint)
+
+
+def classify_path(path: str, policy: GatePolicy) -> GateVerdict:
+    """Classify one changed repo-relative path; the first matching rule wins.
+
+    The rules, in order: generated, repo root, architecture root, declared
+    exception, gate glob, outside every gate.
+
+    Args:
+        path: Repository-relative POSIX path, which may no longer exist.
+        policy: The loaded gate policy.
+
+    Returns:
+        The verdict, including the purpose to display and an architecture hint.
+    """
+    if _is_generated(path, policy):
+        return GateVerdict(_GATE_GENERATED, True, "generated", None, None)
+    purpose = purpose_for(path, policy)
+    if "/" not in path:
+        declared = path in policy.exceptions
+        reason: RowReason = "declared" if declared else "undeclared-root-file"
+        return GateVerdict(_GATE_REPO_ROOT, declared, reason, purpose, None)
+    arch_verdict = _classify_arch(path, policy)
+    if arch_verdict is not None:
+        return arch_verdict
+    if _declared_key(path, policy.exceptions) is not None:
+        return GateVerdict(_GATE_DECLARED, True, "declared", purpose, None)
+    for pattern in policy.gate_globs:
+        if git.glob_match(path, pattern):
+            return GateVerdict(pattern, True, "gate-glob", purpose, None)
+    return GateVerdict(_GATE_NONE, False, "outside-gates", purpose, None)

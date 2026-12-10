@@ -1172,6 +1172,25 @@ class GitConfig:
 
 
 @dataclass(frozen=True)
+class TreeConfig:
+    """Tree-board settings under ``[tool.rrt.tree]``.
+
+    ``gates`` lists git glob pathspecs, anchored at the repository root, for
+    areas outside the architecture root whose new files are exempt from
+    declaration (for example ``tests/**``). It is unrelated to the
+    ``[[tool.rrt.gates]]`` check lines. ``board_strict`` makes the board fail on
+    violations without passing ``--strict``.
+
+    Attributes:
+        gates: Gate glob patterns, de-duplicated in order.
+        board_strict: Whether the board treats violations as failures.
+    """
+
+    gates: tuple[str, ...] = ()
+    board_strict: bool = False
+
+
+@dataclass(frozen=True)
 class GateSpec:
     """One ``[[tool.rrt.gates]]`` entry run by ``rrt gate run``.
 
@@ -1220,6 +1239,7 @@ class RrtConfig:
     architecture: ArchitectureConfig | None = None
     artifact_protection: ArtifactProtection | None = None
     git: GitConfig = field(default_factory=GitConfig)
+    tree: TreeConfig = field(default_factory=TreeConfig)
     gates: tuple[GateSpec, ...] = ()
     artifact_targets: list[ArtifactTarget] = field(default_factory=list)
     field_targets: list[FieldTarget] = field(default_factory=list)

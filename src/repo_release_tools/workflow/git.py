@@ -115,6 +115,7 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import os
 import posixpath
 import re
@@ -988,6 +989,137 @@ class DirtyEntry:
         if self.orig_path is not None:
             return f"{self.status} {self.orig_path} -> {self.path}"
         return f"{self.status} {self.path}"
+
+
+_NEVER_MATCHES = "(?!)"
+
+_POSIX_CLASSES: dict[str, str] = {
+    "alnum": "a-zA-Z0-9",
+    "alpha": "a-zA-Z",
+    "digit": "0-9",
+    "lower": "a-z",
+    "punct": "!-/:-@\\[-`{-~",
+    "space": " \\t\\n\\r\\f\\v",
+    "upper": "A-Z",
+    "xdigit": "0-9A-Fa-f",
+}
+
+
+def _bracket_regex(pattern: str, start: int) -> tuple[str, int]:
+    """Translate the ``[...]`` class opening at ``pattern[start]`` into a regex.
+
+    Supports ``!`` and ``^`` negation, ranges, a leading literal ``]``,
+    backslash escapes and the POSIX names in ``_POSIX_CLASSES``. A class never
+    matches ``/``. An unterminated class or an unknown POSIX name can never
+    match, as in git.
+
+    Returns:
+        The regex fragment and the index just past the class.
+    """
+    size = len(pattern)
+    index = start + 1
+    negate = index < size and pattern[index] in "!^"
+    index += negate
+    items: list[str] = []
+    first = True
+    while index < size and (pattern[index] != "]" or first):
+        first = False
+        end = pattern.find(":]", index + 2)
+        if pattern.startswith("[:", index) and end != -1:
+            members = _POSIX_CLASSES.get(pattern[index + 2 : end])
+            if members is None:
+                return _NEVER_MATCHES, size
+            items.append(members)
+            index = end + 2
+            continue
+        if pattern[index] == "\\" and index + 1 < size:
+            index += 1
+        low = pattern[index]
+        if index + 2 < size and pattern[index + 1] == "-" and pattern[index + 2] != "]":
+            items.append(f"{re.escape(low)}-{re.escape(pattern[index + 2])}")
+            index += 3
+        else:
+            items.append(re.escape(low))
+            index += 1
+    if index >= size:
+        return _NEVER_MATCHES, size
+    return f"(?!/)[{'^' if negate else ''}{''.join(items)}]", index + 1
+
+
+def _star_regex(pattern: str, start: int) -> tuple[str, int]:
+    """Translate the run of ``*`` starting at ``pattern[start]`` into a regex.
+
+    A run of two or more that fills a whole path segment is ``**``: ``**/``
+    matches zero or more directories, a trailing ``**`` matches everything
+    below. Any other run is a single ``*``, which stops at ``/``.
+
+    Returns:
+        The regex fragment and the index just past the run (and past the ``/``
+        of a ``**/``).
+    """
+    end = start
+    while end < len(pattern) and pattern[end] == "*":
+        end += 1
+    whole_segment = (start == 0 or pattern[start - 1] == "/") and pattern[end : end + 1] in (
+        "",
+        "/",
+    )
+    if end - start < 2 or not whole_segment:
+        return "[^/]*", end
+    if end == len(pattern):
+        return ".*", end
+    return "(?:.*/)?", end + 1
+
+
+def _glob_regex(pattern: str) -> str:
+    """Translate a git ``glob`` pathspec pattern into a regular expression."""
+    parts: list[str] = []
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "*":
+            fragment, index = _star_regex(pattern, index)
+        elif char == "[":
+            fragment, index = _bracket_regex(pattern, index)
+        elif char == "?":
+            fragment, index = "[^/]", index + 1
+        elif char == "\\" and index + 1 < len(pattern):
+            fragment, index = re.escape(pattern[index + 1]), index + 2
+        else:
+            fragment, index = re.escape(char), index + 1
+        parts.append(fragment)
+    return "".join(parts)
+
+
+@functools.lru_cache(maxsize=512)
+def _compiled_glob(pattern: str) -> re.Pattern[str]:
+    """Compile *pattern* once; a pattern that is not a valid regex never matches."""
+    try:
+        return re.compile(_glob_regex(pattern), re.DOTALL)
+    except re.error:
+        return re.compile(_NEVER_MATCHES)
+
+
+def glob_match(path: str, pattern: str) -> bool:
+    """Return whether *path* matches *pattern* as ``git ls-files ':(top,glob)<pattern>'`` would.
+
+    The pattern is anchored at the repository root. ``*`` and ``?`` do not
+    cross ``/``; ``**/`` matches zero or more directories; a trailing ``/**``
+    matches everything below; ``[...]`` classes work. As in git, a pattern
+    that equals a leading directory of *path* also matches (``docs`` and
+    ``docs/`` match ``docs/a.md``), but a pattern with wildcards does not
+    reach below the segments it spells out (``src/*`` skips ``src/a/b.py``).
+
+    Args:
+        path: Repository-relative POSIX path.
+        pattern: Git glob pattern, as in ``[tool.rrt.git].generated``.
+
+    Returns:
+        ``True`` when git would list *path* for that pathspec.
+    """
+    if path == pattern or path.startswith(pattern.rstrip("/") + "/"):
+        return True
+    return _compiled_glob(pattern).fullmatch(path) is not None
 
 
 def generated_pathspecs(patterns: Iterable[str], *, exclude: bool = False) -> list[str]:

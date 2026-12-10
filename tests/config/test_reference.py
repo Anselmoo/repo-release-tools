@@ -427,3 +427,21 @@ def test_real_schema_reference_documents_version_scheme() -> None:
 
     reference = _SCHEMA_PATH.parents[3] / "docs" / "rrt-config-reference.toml"
     assert reference.read_text(encoding="utf-8") == rendered
+
+
+def test_schema_accepts_tree_table() -> None:
+    """The bundled schema describes exactly the keys ``TreeConfig`` parses."""
+    from dataclasses import fields
+
+    from repo_release_tools.config.model import TreeConfig
+
+    schema = json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))
+    tree = schema["properties"]["tree"]
+    assert tree["type"] == "object"
+    assert tree["additionalProperties"] is False
+    assert set(tree["properties"]) == {field.name for field in fields(TreeConfig)}
+    assert tree["properties"]["gates"]["items"] == {"type": "string"}
+    assert tree["properties"]["board_strict"]["type"] == "boolean"
+    assert tree["properties"]["board_strict"]["default"] is False
+    parsed = tomllib.loads(render_reference_toml(schema))["tool"]["rrt"]["tree"]
+    assert parsed == {"gates": [], "board_strict": False}
