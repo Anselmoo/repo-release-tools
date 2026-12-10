@@ -8,6 +8,10 @@ No output carries a timestamp. Every path is shown through `display_path`, so a
 name that is not valid UTF-8 never makes printing or serializing raise. Markdown
 cells escape the table separator, backticks and newlines.
 
+Caveats: when `HEAD` is unknown the first Markdown line ends in `unknown`
+instead of a sha. Consumers should match the `rrt board:` prefix. They should
+read the Status line, or the JSON `status`, as the authority on the outcome.
+
 rrt:docs-exempt — published through the `rrt tree` topic doc in commands/tree.py.
 """
 
@@ -24,7 +28,7 @@ from repo_release_tools.commands._tree_board import (
     BoardRow,
     display_path,
 )
-from repo_release_tools.ui import DryRunPrinter
+from repo_release_tools.ui import GLYPHS, DryRunPrinter
 
 __all__ = [
     "board_to_json",
@@ -253,17 +257,17 @@ def _text_row(row: BoardRow, printer: DryRunPrinter) -> None:
     """Print one board row, then the fix and hint lines of a failing row."""
     detail = _oneline(row.path)
     if row.from_path is not None:
-        detail += f"  <- {_oneline(row.from_path)}"
+        detail = f"{_oneline(row.from_path)} {GLYPHS.arrow.right} {detail}"
     if not row.allowed:
         detail += f"  {row.reason}"
     if row.purpose:
         detail += f"  {_oneline(row.purpose)}"
-    printer.line(detail, ok=row.allowed)
+    printer.line(detail, ok=row.allowed, indent=2)
     fixes = [_oneline(fix.command) for fix in (row.fix, row.alt_fix) if fix is not None]
     if fixes:
-        printer.action("  or  ".join(fixes))
+        printer.action("  or  ".join(fixes), indent=4)
     if row.hint:
-        printer.meta("hint", _oneline(row.hint))
+        printer.meta("hint", _oneline(row.hint), indent=4)
 
 
 def _text_group(group: BoardGroup, rows: list[BoardRow], printer: DryRunPrinter) -> None:
@@ -294,6 +298,8 @@ def render_board_text(board: Board, printer: DryRunPrinter) -> None:
     error = board.error or (board.base.error if not board.base.reachable else None)
     if error:
         printer.line(_oneline(error), ok=False)
+    if not board.rows and not error:
+        printer.ok("No arrivals, departures or gate changes.")
     for group in GROUP_ORDER:
         rows = [row for row in board.rows if row.group == group]
         if rows:

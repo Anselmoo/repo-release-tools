@@ -120,16 +120,16 @@ def test_board_text_golden(capsys: pytest.CaptureFixture[str]) -> None:
         section("Tree board  base aaaaaaaaaaaa (default branch moved since)") + "\n"
         f"{section('ARRIVALS')}\n"
         f"{arrow} gate: (declared)\n"
-        f"{ok} scripts/run.sh  helper scripts\n"
+        f"  {ok} scripts/run.sh  helper scripts\n"
         f"{arrow} gate: (repo root)\n"
-        f"{bad} NOTES.md  undeclared-root-file\n"
-        f'{arrow} rrt tree declare NOTES.md "<purpose>"  or  git rm -- NOTES.md\n'
+        f"  {bad} NOTES.md  undeclared-root-file\n"
+        f'    {arrow} rrt tree declare NOTES.md "<purpose>"  or  git rm -- NOTES.md\n'
         f"{section('DEPARTURES')}\n"
         f"{arrow} gate: (repo root)\n"
-        f"{ok} old.txt\n"
+        f"  {ok} old.txt\n"
         f"{section('GATE CHANGE')}\n"
         f"{arrow} gate: tests/**\n"
-        f"{ok} tests/b.py  <- stray/b.py\n"
+        f"  {ok} stray/b.py {arrow} tests/b.py\n"
         f"{section('REGENERATED')}\n"
         f"{arrow} README.md\n"
         f"{GLYPHS.bullet.warning} untracked, not part of the board "
@@ -555,7 +555,10 @@ def test_non_utf8_and_markdown_hostile_paths_render_safely(
     bad = row_at(board, SURROGATE)
     assert bad.fix == CheckFix("git rm -- 'bad\\xe9name.md'", ("bad\\xe9name.md",))
     assert bad.alt_fix is None
-    assert bad.hint == "name is not valid UTF-8"
+    assert bad.hint == (
+        "name is not valid UTF-8 (shown escaped); "
+        "remove it with a byte glob such as git rm -- 'bad?name.md'"
+    )
 
     spaced = row_at(board, HOSTILE)
     assert spaced.fix is not None and spaced.alt_fix is not None
@@ -645,6 +648,34 @@ def test_markdown_hint_only_cell_for_a_row_without_commands() -> None:
     assert "| see docs |" in render_board_markdown(board)
 
 
-def test_clean_board_text_lists_only_the_first_line(capsys: pytest.CaptureFixture[str]) -> None:
-    expected = rule("Tree board  base aaaaaaaaaaaa", width=100) + "\n"
+def test_clean_board_text_says_there_is_nothing_to_review(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    expected = (
+        rule("Tree board  base aaaaaaaaaaaa", width=100) + "\n"
+        f"{GLYPHS.bullet.ok} No arrivals, departures or gate changes.\n"
+    )
     assert text_of(make_board([]), capsys) == expected
+
+
+def test_text_fix_and_hint_sit_indented_under_their_row(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from repo_release_tools.config.arch_config import _load_architecture_config
+
+    arch = _load_architecture_config(
+        {"root": "src/acme", "top_level_files": [], "layers": [], "units": [{"name": "core"}]}
+    )
+    board = make_board([DiffEntry("added", "src/acme/stray/mod.py")], policy=make_policy(arch=arch))
+    lines = text_of(board, capsys).splitlines()
+    row_index = next(i for i, line in enumerate(lines) if "src/acme/stray/mod.py  arch" in line)
+    assert lines[row_index].startswith("  ")
+    assert not lines[row_index].startswith("   ")
+    assert lines[row_index + 1].startswith("    ")
+    assert lines[row_index + 2].startswith("    ")
+    assert "hint: declare it as a unit" in lines[row_index + 2]
+
+
+def test_byte_glob_keeps_valid_characters_and_quotes_when_needed() -> None:
+    row = make_board([DiffEntry("added", "ü \udce9\udcea.md")]).rows[0]
+    assert row.hint is not None and "git rm -- 'ü ??.md'" in row.hint

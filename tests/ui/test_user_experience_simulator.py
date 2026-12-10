@@ -800,6 +800,74 @@ class TestListItem:
         assert "deploy to staging" not in captured.out
 
 
+class TestPrinterIndent:
+    """Verify the optional indent= keyword of the printer line methods."""
+
+    @staticmethod
+    def _emit(name: str, indent: int | None) -> None:
+        printer = DryRunPrinter(dry_run=False)
+        args = ("key", "value") if name == "meta" else ("text",)
+        kwargs = {} if indent is None else {"indent": indent}
+        getattr(printer, name)(*args, **kwargs)
+
+    @pytest.mark.parametrize("name", ["line", "action", "meta", "list_item"])
+    @pytest.mark.parametrize("indent", [2, 4])
+    def test_indent_prefixes_spaces_without_color(
+        self,
+        name: str,
+        indent: int,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setenv("NO_COLOR", "1")
+        self._emit(name, None)
+        plain = capsys.readouterr().out
+        self._emit(name, indent)
+        assert capsys.readouterr().out == " " * indent + plain
+
+    @pytest.mark.parametrize("name", ["line", "action", "meta", "list_item"])
+    def test_indent_zero_is_byte_identical(
+        self,
+        name: str,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setenv("NO_COLOR", "1")
+        self._emit(name, None)
+        default = capsys.readouterr().out
+        self._emit(name, 0)
+        assert capsys.readouterr().out == default
+
+    @pytest.mark.parametrize("ok", [True, False, None])
+    def test_line_indent_for_every_glyph_kind(
+        self,
+        ok: bool | None,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setenv("NO_COLOR", "1")
+        p = DryRunPrinter(dry_run=False)
+        p.line("x", ok=ok)
+        plain = capsys.readouterr().out
+        p.line("x", ok=ok, indent=4)
+        assert capsys.readouterr().out == "    " + plain
+
+    def test_indent_keeps_color_codes_after_the_spaces(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        monkeypatch.setenv("RRT_COLOR", "1")
+        monkeypatch.setenv("COLORTERM", "truecolor")
+        p = DryRunPrinter(dry_run=False)
+        p.action("go")
+        colored = capsys.readouterr().out
+        p.action("go", indent=2)
+        assert capsys.readouterr().out == "  " + colored
+        assert "\x1b[" in colored
+
+
 class TestWarnStream:
     """Verify DryRunPrinter.warn routes output based on the stream= parameter."""
 

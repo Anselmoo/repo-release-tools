@@ -155,15 +155,15 @@ class BasePrinter:
         """Print a full-width section rule."""
         print(rule(name, width=self._width))
 
-    def action(self, message: str, *, stream: IO[str] | None = None) -> None:
-        """Print an informational action line (→ message)."""
+    def action(self, message: str, *, indent: int = 0, stream: IO[str] | None = None) -> None:
+        """Print an informational action line (→ message), prefixed by *indent* spaces."""
         out = stream if stream is not None else sys.stdout
-        print(f"{GLYPHS.arrow.right} {_c_info(message)}", file=out)
+        print(f"{' ' * indent}{GLYPHS.arrow.right} {_c_info(message)}", file=out)
 
-    def meta(self, key: str, value: str, *, stream: IO[str] | None = None) -> None:
-        """Print a key: value metadata line (→ bold(key): value)."""
+    def meta(self, key: str, value: str, *, indent: int = 0, stream: IO[str] | None = None) -> None:
+        """Print a key: value metadata line (→ bold(key): value), prefixed by *indent* spaces."""
         out = stream if stream is not None else sys.stdout
-        print(f"{GLYPHS.arrow.right} {bold(key)}: {_c_info(value)}", file=out)
+        print(f"{' ' * indent}{GLYPHS.arrow.right} {bold(key)}: {_c_info(value)}", file=out)
 
     def ok(self, message: str) -> None:
         """Print a success line (✔ message)."""
@@ -180,6 +180,7 @@ class BasePrinter:
         *,
         ok: bool | None = None,
         newline: bool = True,
+        indent: int = 0,
         stream: IO[str] | None = None,
     ) -> None:
         """Print a generic single-line message.
@@ -189,18 +190,20 @@ class BasePrinter:
         ok=None  -> informational arrow + info color
 
         newline controls whether a trailing newline is emitted (default True).
+        indent prefixes that many spaces (default 0, no prefix).
         stream overrides the output stream (default: sys.stdout).
         """
         from repo_release_tools.ui.color import error as _c_error
 
         out = stream if stream is not None else sys.stdout
         end = "\n" if newline else ""
+        pad = " " * indent
         if ok is True:
-            print(f"{GLYPHS.bullet.ok} {_c_success(message)}", file=out, end=end)
+            print(f"{pad}{GLYPHS.bullet.ok} {_c_success(message)}", file=out, end=end)
         elif ok is False:
-            print(f"{GLYPHS.bullet.error} {_c_error(message)}", file=out, end=end)
+            print(f"{pad}{GLYPHS.bullet.error} {_c_error(message)}", file=out, end=end)
         else:
-            print(f"{GLYPHS.arrow.right} {_c_info(message)}", file=out, end=end)
+            print(f"{pad}{GLYPHS.arrow.right} {_c_info(message)}", file=out, end=end)
 
     def blank_line(self, count: int = 1, *, stream: IO[str] | None = None) -> None:
         """Emit blank lines to the output stream."""
@@ -257,10 +260,13 @@ class BasePrinter:
         path_colored = path_text if kind == "conflict" else _c_subtle(path_text)
         print(f"  {color_fn(str(glyph))} {path_colored}", file=out)
 
-    def list_item(self, text: str, *, stream: IO[str] | None = None) -> None:
-        """Print a bullet list item (• text) without an arrow prefix."""
+    def list_item(self, text: str, *, indent: int = 0, stream: IO[str] | None = None) -> None:
+        """Print a bullet list item (• text) without an arrow prefix.
+
+        The item is always indented two spaces; *indent* adds more on top.
+        """
         out = stream if stream is not None else sys.stdout
-        print(f"  {GLYPHS.bullet.dot} {_c_subtle(text)}", file=out)
+        print(f"{' ' * indent}  {GLYPHS.bullet.dot} {_c_subtle(text)}", file=out)
 
     def footer(self, message: str) -> None:
         """Print the command footer."""

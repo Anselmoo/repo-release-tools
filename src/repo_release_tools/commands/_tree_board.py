@@ -443,7 +443,19 @@ Status = Literal["ok", "undeclared", "forbidden-gate", "base-unreachable", "erro
 #: Display and sort order of the row groups.
 GROUP_ORDER: tuple[BoardGroup, ...] = ("arrivals", "departures", "gate-change", "regenerated")
 
-_NON_UTF8_HINT = "name is not valid UTF-8"
+
+def _byte_glob(path: str) -> str:
+    """Return *path* with each undecodable byte replaced by the glob ``?``."""
+    return "".join("?" if 0xDC80 <= ord(char) <= 0xDCFF else char for char in path)
+
+
+def _non_utf8_hint(path: str) -> str:
+    """Return the hint for a name that is not valid UTF-8, with a byte glob to remove it."""
+    glob = shlex.quote(_byte_glob(path))
+    return (
+        "name is not valid UTF-8 (shown escaped); "
+        f"remove it with a byte glob such as git rm -- {glob}"
+    )
 
 
 def display_path(path: str) -> str:
@@ -573,7 +585,7 @@ def _fixes_for(
     if verdict.reason in FORBIDDEN_REASONS:
         return remove, None, verdict.hint
     if not _is_utf8(path):
-        return remove, None, _NON_UTF8_HINT
+        return remove, None, _non_utf8_hint(path)
     declare = CheckFix(
         f'rrt tree declare {shlex.quote(shown)} "<purpose>"',
         (".rrt/gates.toml",),
