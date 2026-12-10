@@ -492,33 +492,31 @@ def _tracked_directories(tracked: set[str]) -> set[str]:
     return directories
 
 
-def _lock_paths(
-    entries: list[TreeEntry],
-    *,
-    root: Path,
-    repo_root: Path | None,
-    tracked: set[str] | None,
+def _encodable_paths(paths: list[str], warnings: list[str] | None) -> list[str]:
+    """Drop *paths* that cannot be encoded as UTF-8, recording the skipped count in *warnings*."""
+    kept: list[str] = []
+    for path in paths:
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError:
+            continue
+        kept.append(path)
+    skipped = len(paths) - len(kept)
+    if skipped and warnings is not None:
+        warnings.append(
+            f"Skipped {skipped} path(s) with non-UTF-8 names; "
+            "they cannot be stored in the tree lock."
+        )
+    return kept
+
+
+def _filter_tracked(
+    flat: list[str], *, root: Path, repo_root: Path, tracked: set[str]
 ) -> list[str]:
-    """Flatten the walk to the root-relative path list stored in the tree lock.
+    """Keep the *flat* paths that are tracked, or directories holding a tracked path.
 
-    Paths are POSIX-style and directories end with ``/``. With *tracked* given,
-    a file is kept only when its repository-relative path is tracked, and a
-    directory only when it is itself tracked (a gitlink) or contains a tracked
-    path, so untracked and ignored files never reach the lock. Without
-    *tracked* (no git, or git failed) every walked entry is kept.
-
-    Args:
-        entries: The walked tree model.
-        root: The traversal root the paths are relative to.
-        repo_root: Git work-tree root, or ``None`` outside git.
-        tracked: Repository-relative tracked paths from the git index, or ``None``.
-
-    Returns:
-        The kept paths in walk order.
+    Returns *flat* unchanged when *root* lies outside *repo_root*.
     """
-    flat = _flatten_lock_paths(entries)
-    if tracked is None or repo_root is None:
-        return flat
     try:
         base = root.relative_to(repo_root).as_posix()
     except ValueError:
@@ -533,6 +531,40 @@ def _lock_paths(
         return f"{base_prefix}{path}" in tracked
 
     return [path for path in flat if keep(path)]
+
+
+def _lock_paths(
+    entries: list[TreeEntry],
+    *,
+    root: Path,
+    repo_root: Path | None,
+    tracked: set[str] | None,
+    warnings: list[str] | None = None,
+) -> list[str]:
+    """Flatten the walk to the root-relative path list stored in the tree lock.
+
+    Paths are POSIX-style and directories end with ``/``. With *tracked* given,
+    a file is kept only when its repository-relative path is tracked, and a
+    directory only when it is itself tracked (a gitlink) or contains a tracked
+    path, so untracked and ignored files never reach the lock. Without
+    *tracked* (no git, or git failed) every walked entry is kept. Paths that
+    cannot be encoded as UTF-8 (non-UTF-8 file names) are always dropped,
+    because they cannot be written to a TOML lock.
+
+    Args:
+        entries: The walked tree model.
+        root: The traversal root the paths are relative to.
+        repo_root: Git work-tree root, or ``None`` outside git.
+        tracked: Repository-relative tracked paths from the git index, or ``None``.
+        warnings: Collects one message naming how many non-UTF-8 paths were skipped.
+
+    Returns:
+        The kept paths in walk order.
+    """
+    flat = _flatten_lock_paths(entries)
+    if tracked is not None and repo_root is not None:
+        flat = _filter_tracked(flat, root=root, repo_root=repo_root, tracked=tracked)
+    return _encodable_paths(flat, warnings)
 
 
 def _entry_count(entries: list[TreeEntry]) -> int:
@@ -1166,7 +1198,10 @@ def cmd_tree(args: argparse.Namespace) -> int:
 
     entry_count = _entry_count(entries)
     tracked = git.tracked_paths(repo_root) if repo_root is not None else None
-    lock_paths = _lock_paths(entries, root=root, repo_root=repo_root, tracked=tracked)
+    lock_warnings: list[str] = []
+    lock_paths = _lock_paths(
+        entries, root=root, repo_root=repo_root, tracked=tracked, warnings=lock_warnings
+    )
     tree_meta = {
         "entry_count": entry_count,
         "tree_hash": hash_content(_canonical_entry_repr(entries)),
@@ -1203,6 +1238,10 @@ def cmd_tree(args: argparse.Namespace) -> int:
         # also provided, continue so they can run as well.
         if not do_snapshot and not do_check:
             return 0
+
+    if do_snapshot or do_check:
+        for message in lock_warnings:
+            p.warn(message)
 
     if do_snapshot:
         wrote = write_tree_lock(tree_lock_path(root), lock_paths)

@@ -115,6 +115,7 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 from __future__ import annotations
 
 import datetime as dt
+import os
 import posixpath
 import re
 import subprocess
@@ -236,7 +237,9 @@ def tracked_paths(repo_root: Path) -> set[str] | None:
 
     Reads ``git ls-files -z --cached``, so staged new files count as tracked
     while untracked and ignored files do not. Submodules appear as a single
-    path (the gitlink).
+    path (the gitlink). Names are decoded with the filesystem encoding and
+    ``surrogateescape``, so they compare equal to the names a directory walk
+    yields, even when a name is not valid UTF-8.
 
     Args:
         repo_root: Repository root to run git in.
@@ -256,8 +259,7 @@ def tracked_paths(repo_root: Path) -> set[str] | None:
         return None
     if result.returncode != 0:
         return None
-    raw = result.stdout.decode("utf-8", errors="replace")
-    return {item for item in raw.split("\0") if item}
+    return {os.fsdecode(item) for item in result.stdout.split(b"\0") if item}
 
 
 def list_tags(cwd: Path) -> list[str]:

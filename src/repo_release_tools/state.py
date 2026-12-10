@@ -698,7 +698,8 @@ def _toml_string(value: str) -> str:
 
     Backslash, double quote, newline, carriage return and tab use their named
     escapes. Every other control character (below ``0x20`` or ``0x7f``) is
-    written as a four-digit hex Unicode escape so the result always round-trips through a TOML parser.
+    written as a four-digit hex Unicode escape, so the result always
+    round-trips through a TOML parser.
     """
     parts: list[str] = []
     for char in value:

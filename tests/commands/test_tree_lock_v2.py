@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import tomllib
 from pathlib import Path
@@ -300,3 +301,57 @@ def test_tracked_paths_none_when_git_missing(
 
     monkeypatch.setattr(subprocess, "run", _boom)
     assert git.tracked_paths(tmp_path) is None
+
+
+def _fake_ls_files(stdout: bytes) -> object:
+    def _run(cmd: list[str], **_k: object) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr=b"")
+
+    return _run
+
+
+def test_tracked_paths_decodes_non_utf8_with_surrogateescape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(subprocess, "run", _fake_ls_files(b"caf\xe9.txt\0ok.py\0"))
+    assert git.tracked_paths(tmp_path) == {os.fsdecode(b"caf\xe9.txt"), "ok.py"}
+
+
+def test_lock_paths_drops_non_utf8_names_with_warning(tmp_path: Path) -> None:
+    bad = os.fsdecode(b"caf\xe9.txt")
+    entries: list[tree.TreeEntry] = [("ok.py", False, None), (bad, False, None)]
+    warnings: list[str] = []
+
+    kept = tree._lock_paths(
+        entries, root=tmp_path, repo_root=tmp_path, tracked={"ok.py", bad}, warnings=warnings
+    )
+
+    assert kept == ["ok.py"]
+    assert warnings == [
+        "Skipped 1 path(s) with non-UTF-8 names; they cannot be stored in the tree lock."
+    ]
+
+
+def test_lock_paths_non_utf8_without_warnings_sink_is_dropped(tmp_path: Path) -> None:
+    entries: list[tree.TreeEntry] = [(os.fsdecode(b"x\xff"), False, None)]
+    assert tree._lock_paths(entries, root=tmp_path, repo_root=None, tracked=None) == []
+
+
+def test_snapshot_survives_tracked_non_utf8_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path, ["a.py"])
+    bad = os.fsdecode(b"caf\xe9.txt")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(git, "tracked_paths", lambda _root: {"a.py", bad})
+    monkeypatch.setattr(
+        tree,
+        "_build_entries",
+        lambda *a, **k: [("a.py", False, None), (bad, False, None)],
+    )
+
+    assert tree.cmd_tree(_args(snapshot=True)) == 0
+
+    assert _lock_paths(tmp_path) == ["a.py"]
+    assert "Skipped 1 path(s) with non-UTF-8 names" in capsys.readouterr().out
+    assert tree.cmd_tree(_args(check=True, strict=True)) == 0
