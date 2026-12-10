@@ -292,6 +292,7 @@ paths = [
     "src/repo_release_tools/ui/context.py",
     "tests/e2e/test_harness_smoke.py",
     "src/repo_release_tools/ui/color.py",
+    "tests/commands/test_git_generated.py",
     "docs/src/content/docs/",
     "src/repo_release_tools/integrations/",
     "src/repo_release_tools/commands/git_land.py",

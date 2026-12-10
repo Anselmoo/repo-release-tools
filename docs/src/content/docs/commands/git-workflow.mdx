@@ -39,6 +39,7 @@ description: "Generated command reference for the Git Workflow command group."
   - [`rrt git doctor`](#rrt-git-doctor)
   - [`rrt git sync-status`](#rrt-git-sync-status)
   - [`rrt git check-dirty-tree`](#rrt-git-check-dirty-tree)
+  - [`rrt git generated`](#rrt-git-generated)
   - [`rrt git commit`](#rrt-git-commit)
   - [`rrt git commit-all`](#rrt-git-commit-all)
   - [`rrt git squash-local`](#rrt-git-squash-local)
@@ -401,6 +402,7 @@ Arguments
   doctor                Run a compact repository health report for rrt workflows.
   sync-status           Analyze unresolved conflicts and whether sync/rebase work is needed.
   check-dirty-tree      Exit non-zero when the working tree is dirty. Useful in hooks and CI.
+  generated             List the paths rrt owns: generated files, .rrt state and docs-map targets.
   commit                Create a conventional commit, inferring type from the current branch.
   commit-all            Stage all files and create a conventional commit from the branch context.
   squash-local          Squash local commits since upstream or a base ref into one commit.
@@ -602,6 +604,30 @@ Examples
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   $ rrt git check-dirty-tree
   $ rrt git check-dirty-tree --ignore-generated
+```
+
+### `rrt git generated`
+
+```text
+Usage:  rrt git generated [OPTIONS]
+
+List tracked files matching [tool.rrt.git].generated, the .rrt/*.toml state files and the [tool.rrt.docs.map] target files, one repo-relative path per line.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help  Show this message and exit.
+  --json      Print one JSON object with the patterns and each path's source.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Examples
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  $ rrt git generated
+  $ rrt git generated --json
 ```
 
 ### `rrt git commit`
