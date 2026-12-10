@@ -12,12 +12,6 @@ tools:
   - search
   - web
   - vscode/memory
-  - serena/delete_memory
-  - serena/edit_memory
-  - serena/list_memories
-  - serena/read_memory
-  - serena/rename_memory
-  - serena/write_memory
   - github/issue_read
   - github/search_code
   - github/search_issues
@@ -46,7 +40,7 @@ question.
 
 - Refer to tools explicitly in prose using `#tool:<name>` when instructions
   mention a call site; for example `#tool:vscode/memory`,
-  `#tool:serena/read_memory`, `#tool:context7/query-docs`, and
+  `#tool:context7/query-docs`, and
   `#tool:github/search_code`.
 - Discover relevant files, symbols, patterns, and existing implementation analogs
 - Consult external sources actively when the question requires them:
@@ -73,8 +67,8 @@ question.
 
 ## Session setup (run first)
 
-1. Call `#tool:serena/list_memories` to see whether prior exploration has
-   already covered this question; if so, call `#tool:serena/read_memory` on the
+1. Call `#tool:vscode/memory` to see whether prior exploration has
+   already covered this question; if so, read the
    matching entry and reuse its findings before running new searches.
 
 ## Search strategy
@@ -116,10 +110,10 @@ Expect a scoped research prompt that includes:
 ## Memory guardrails
 
 **Write policy:** read-only by default. The only writes permitted are
-`#tool:vscode/memory` and `#tool:serena/write_memory`, and only when the
-invoking prompt explicitly requests a findings-summary handoff. No
-`#tool:serena/edit_memory`, `#tool:serena/rename_memory`, or
-`#tool:serena/delete_memory` calls without explicit instruction.
+`#tool:vscode/memory`, and only when the
+invoking prompt explicitly requests a findings-summary handoff. No edit,
+rename, or delete operations via `#tool:vscode/memory` without explicit
+instruction.
 
 See [`_memory-guardrails.md`](./_memory-guardrails.md) for the shared rules
 (conflict signal, session-scope deletes only, prefer compaction over deletion,

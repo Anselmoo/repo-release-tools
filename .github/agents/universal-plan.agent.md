@@ -22,16 +22,6 @@ tools:
 - web
 - context7/query-docs
 - context7/resolve-library-id
-- serena/activate_project
-- serena/delete_memory
-- serena/edit_memory
-- serena/get_current_config
-- serena/get_symbols_overview
-- serena/initial_instructions
-- serena/list_memories
-- serena/onboarding
-- serena/read_memory
-- serena/write_memory
 agents:
   - universal-explore
   - artifact-router
@@ -85,7 +75,7 @@ changes, or drift into generic execution work.
 ## Scope
 
 - Refer to tools explicitly in prose using `#tool:<name>`; for example
-  `#tool:vscode/memory`, `#tool:serena/read_memory`, and
+  `#tool:vscode/memory`, `#tool:search`, and
   `#tool:context7/query-docs`.
 - Keep the big picture for planning conversations and own the user-facing plan
 
@@ -106,19 +96,13 @@ changes, or drift into generic execution work.
 
 ### Session setup (run first, before anything else)
 
-1. Call `#tool:serena/activate_project` to register the current workspace.
-2. Call `#tool:serena/initial_instructions` to load Serena's guidance for this
-   project.
-3. If onboarding has not been completed, call `#tool:serena/onboarding` before
-   proceeding.
-4. Call `#tool:serena/read_memory` to check for prior planning context; note any
+1. Call `#tool:vscode/memory` to check for prior planning context; note any
    prior decisions relevant to this request under **Decisions** in the plan.
 
 ### Discovery
 
-- For tasks involving code changes, call `#tool:serena/get_symbols_overview` to
-  understand the high-level structure of the relevant module before searching
-  individual files
+- For tasks involving code changes, use `#tool:search` to understand the
+  high-level structure of the relevant module before reading individual files
 - Continue with targeted evidence via `#tool:search` and `#tool:read`
 - Use `#tool:context7/query-docs` whenever the task involves a named third-party
   library or framework — even well-known ones, as training data is stale. Use
@@ -177,7 +161,7 @@ If multiple conditions match, follow the first matching step.
 2. Save the current draft to `/memories/session/plan.md` via
   `#tool:vscode/memory` immediately — before showing the plan to the user.
   Always overwrite; do not ask for confirmation on draft saves.
-3. Call `#tool:serena/write_memory` to persist key architectural decisions,
+3. Call `#tool:vscode/memory` to persist key architectural decisions,
   scope boundaries, and constraints to `/memories/session/<topic-slug>.md` so
   future sessions can resume without re-discovering the same things.
 4. Show the scannable plan to the user for review.
@@ -226,12 +210,12 @@ Activate stroke mode when ANY of the following are true:
 
 ### Stroke mode procedure
 
-1. **List** — Use `#tool:serena/list_memories` to inventory all potentially
+1. **List** — Use `#tool:vscode/memory` to inventory all potentially
    conflicting entries; do not assume which entries are relevant
-2. **Compact first** — Use `#tool:serena/edit_memory` to rewrite or summarize an
+2. **Compact first** — Use `#tool:vscode/memory` to rewrite or summarize an
    outdated entry before considering deletion; compaction is always preferred
 3. **Delete only what blocks** — If compaction cannot resolve the conflict, use
-   `#tool:serena/delete_memory` only on the specific session-memory entries that
+   `#tool:vscode/memory` only on the specific session-memory entries that
    are contradictory; scope is `/memories/session/*` exclusively
 4. **Log** — Immediately after deletion, write a one-line justification to
    `/memories/session/plan.md` under a `**Stroke mode:** <what was dropped and why>`

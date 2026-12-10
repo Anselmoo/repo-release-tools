@@ -11,14 +11,6 @@ tools:
   - vscode/askQuestions
   - read
   - search
-  - serena/search_for_pattern
-  - serena/find_declaration
-  - serena/find_implementations
-  - serena/find_referencing_symbols
-  - serena/find_symbol
-  - serena/get_current_config
-  - serena/get_diagnostics_for_file
-  - serena/get_symbols_overview
 skills:
   - hook-generator
   - prompt-generator
@@ -47,7 +39,7 @@ and delegation target.
 ## Scope
 
 - Refer to tools explicitly in prose using `#tool:<name>`; for example
-  `#tool:vscode/askQuestions` and `#tool:serena/search_for_pattern`.
+  `#tool:vscode/askQuestions` and `#tool:search`.
 - Distinguish between hook, skill, prompt, and agent follow-up paths
 - If the follow-up need is missing or too vague to assess, do not produce a
   Routing decision. Instead, use `#tool:vscode/askQuestions` to ask exactly one
@@ -65,7 +57,7 @@ and delegation target.
 
 ## Pre-routing checks (run before applying decision rules)
 
-1. Call `#tool:serena/search_for_pattern` with the goal keywords against the
+1. Call `#tool:search` with the goal keywords against the
    candidate artifact directories (`agents/*.agent.md`, `skills/*/SKILL.md`,
    `prompts/*.prompt.md`, `hooks/*`) to see if an existing artifact already
    covers the need.

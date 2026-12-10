@@ -144,12 +144,6 @@ Quick checks and remediation:
 python3 scripts/check_no_raw_prints.py
 ```
 
-- Use Serena's search to inspect code in the repo:
-
-```python
-serena_agent.search_for_pattern(substring_pattern="print\\(", relative_path="src/repo_release_tools")
-```
-
 - Migration pattern:
   - For dry-run-capable flows, use `p = DryRunPrinter(dry_run=args.dry_run, verbose=verbose)`.
   - For non-dry-run flows, use `p = VerbosePrinter(verbose=verbose)` (the named printer for

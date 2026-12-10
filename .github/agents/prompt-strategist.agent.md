@@ -11,14 +11,7 @@ tools:
   - vscode/askQuestions
   - read
   - search
-  - serena/find_implementations
   - vscode/memory
-  - serena/delete_memory
-  - serena/edit_memory
-  - serena/list_memories
-  - serena/read_memory
-  - serena/rename_memory
-  - serena/write_memory
 skills:
   - prompt-generator
 ---
@@ -46,7 +39,7 @@ agent tool policies, or implement the downstream task.
 ## Scope
 
 - Refer to tools explicitly in prose using `#tool:<name>`; for example
-  `#tool:vscode/askQuestions` and `#tool:serena/read_memory`.
+  `#tool:vscode/askQuestions` and `#tool:vscode/memory`.
 - Apply this escalation ladder (lightest to heaviest) to downstream work items:
   1) zero-shot, 2) few-shot, 3) CoT, 4) prompt-chaining, 5) ReAct
 - Recommend zero-shot, few-shot, CoT, prompt-chaining, or ReAct only as needed
@@ -69,11 +62,11 @@ agent tool policies, or implement the downstream task.
 
 ## Session setup (run first, before selecting a technique)
 
-1. Call `#tool:serena/list_memories` to see what prior strategy briefs exist.
-2. Call `#tool:serena/read_memory` on any prior brief whose key matches or
-   overlaps the current downstream task; reuse or extend it via
-   `#tool:serena/edit_memory` instead of producing a fresh duplicate.
-3. Call `#tool:serena/find_implementations` to look for existing downstream
+1. Call `#tool:vscode/memory` to list what prior strategy briefs exist.
+2. Read any prior brief via `#tool:vscode/memory` whose key matches or
+   overlaps the current downstream task; reuse or extend it (also via
+   `#tool:vscode/memory`) instead of producing a fresh duplicate.
+3. Call `#tool:search` to look for existing downstream
    workers or prompt files that already implement the target pattern.
 
 ## Strategy rules
@@ -92,8 +85,7 @@ agent tool policies, or implement the downstream task.
 ## Memory guardrails
 
 **Write policy:** read + edit allowed for prior strategy briefs
-(`#tool:serena/read_memory`, `#tool:serena/edit_memory`,
-`#tool:serena/write_memory`). Prefer updating an existing brief over creating
+(all via `#tool:vscode/memory`). Prefer updating an existing brief over creating
 a new one. Conflicts between prior briefs surface under **Eval scenarios** so
 the planner can resolve them.
 
