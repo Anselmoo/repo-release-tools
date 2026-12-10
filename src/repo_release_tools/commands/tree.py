@@ -102,14 +102,23 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
 - The lock holds paths in a stable hash order, not alphabetical, with no
     timestamps. It is rewritten only when that list changes.
 - A merge conflict in `.rrt/tree.lock.toml` is resolved by re-running
-    `rrt tree --snapshot`.
-- A lock in the legacy hash format still passes `--check`; `--snapshot`
-    migrates it to the path-list format.
+    `rrt tree --snapshot` on the merged tree and committing the result.
+- A lock in the legacy hash format still passes `--check`, with a hint to
+    migrate. `--snapshot` rewrites it as a path list.
+- Upgrading from the single-hash tree lock: run `rrt tree --snapshot` once
+    and commit the result. Old locks keep passing `rrt tree --check` until then.
+- Optional merge driver for local merges: add
+    `.rrt/tree.lock.toml merge=rrt-tree-lock` to `.gitattributes`. Then run
+    `git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"`.
+    Without that git config, git falls back to its normal text merge.
+- `rrt docs map` no longer uses `.rrt/docs_map.lock.toml`. Delete a leftover
+    copy with `git rm`.
 
 ## Related docs
 
 - [Generated CLI reference](/repo-release-tools/commands/rrt-cli/)
 - [rrt git](/repo-release-tools/commands/git_cmd/)
+- [Hooks](/repo-release-tools/commands/hooks/) for the `rrt-tree-update` hook and merge driver setup
 """
 
 from __future__ import annotations

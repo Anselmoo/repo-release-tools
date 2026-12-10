@@ -41,7 +41,9 @@ diagnostic message.  An overall badge summarises the worst severity across all c
 ### `rrt_tree_dashboard`
 
 Repository tree snapshot browser.  Displays:
-- Lock metadata: tree hash (truncated) and entry count
+- Lock metadata: tree hash (truncated) and entry count, read through the schema-aware
+  summary. The snapshot date appears only for legacy locks; schema 2 locks store no
+  `updated_at`, so the tree row shows an empty value there.
 - A live `git ls-files` listing of tracked files (up to 200 lines)
 - Falls back gracefully when git is unavailable or the snapshot lock is missing
 
@@ -49,7 +51,7 @@ Repository tree snapshot browser.  Displays:
 
 High-level summary of all four lock files in a single carousel.  Each slide shows:
 - **Health** — all checks with status badges
-- **Tree** — snapshot hash and entry count
+- **Tree** — snapshot hash and entry count (`updated_at` exists for legacy locks only)
 - **Artifacts** — registered artifact files
 - **Drift** — drift-tracked source files
 

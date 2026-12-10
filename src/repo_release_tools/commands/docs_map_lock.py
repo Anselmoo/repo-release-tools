@@ -35,9 +35,9 @@ to rewrite the block and clear the drift.
 Text outside the anchors is never compared, so prose around the block is free
 to change. Line endings are normalised, so a CRLF checkout does not drift.
 
-With `on_conflict = "skip"` the check reports only `missing-file`. That mode
-never rewrites an existing file, so a stale block or missing anchor there
-could not be fixed.
+With `on_conflict = "skip"` an existing file is never reported as `stale` or
+`missing-anchor`. That mode never rewrites an existing file, so such drift
+could not be fixed. `missing-file` and `orphan-block` can still appear.
 
 Orphans are found among git-tracked files when git is available. Otherwise
 every purpose file under the map root is inspected, skipping hidden and

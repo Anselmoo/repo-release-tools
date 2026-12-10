@@ -26,8 +26,8 @@ registrations in dependency order.
   (status, message, updated_at) as a list.
 - **`rrt_drift`** — Reads `.rrt/drift.lock.toml` and returns source drift entries.
   Drift indicates that source files have changed since the last `rrt drift update`.
-- **`rrt_tree`** — Reads `.rrt/tree.lock.toml` and returns the tree snapshot metadata
-  (tree_hash, entry_count, updated_at).
+- **`rrt_tree`** — Reads `.rrt/tree.lock.toml` and returns the raw lock plus `summary`
+  (schema, entry_count, tree_hash, paths).
 - **`rrt_artifacts`** — Reads `.rrt/artifacts.lock.toml` and returns registered artifact
   file metadata (path, description, hash, updated_at).
 ### `version_tools` → `rrt_version`, `rrt_bump`
