@@ -888,6 +888,64 @@ def diff_name_status(cwd: Path, base: str, *, index: bool = False) -> list[DiffE
     return parse_name_status_z(_run_bytes(cmd, cwd, "diff"))
 
 
+def unmerged_paths(cwd: Path) -> list[str]:
+    """Return the paths the index still lists as unmerged, in git's order.
+
+    Runs ``git diff --name-only --diff-filter=U -z``. Names are decoded with
+    ``os.fsdecode``, so a name that is not valid UTF-8 survives as surrogate
+    escapes. The list is empty when no merge, rebase or cherry-pick is
+    waiting for a resolution.
+
+    Raises:
+        RuntimeError: When git cannot run or fails.
+    """
+    cmd = ["git", "diff", "--name-only", "--diff-filter=U", "-z"]
+    return [os.fsdecode(item) for item in _run_bytes(cmd, cwd, "diff").split(b"\0") if item]
+
+
+_OBJECT_ID = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def predict_merge_conflicts(cwd: Path, ours: str, theirs: str) -> list[str] | None:
+    """Predict which paths a merge of *theirs* into *ours* would leave conflicted.
+
+    Runs ``git merge-tree --write-tree --name-only --no-messages -z``. It writes
+    only objects to the object database; the index, the worktree and every ref
+    stay as they are. Exit 0 means a clean merge and gives ``[]``. Exit 1 gives
+    the conflicted paths: the tokens after the result tree id.
+
+    Git also exits 1, with no tree id, for a ref it cannot merge. Any exit
+    other than the two above, a git older than 2.38 that does not know
+    ``--write-tree``, or a git that cannot run, gives ``None``: the prediction
+    is unavailable, which is not the same as "no conflicts".
+
+    Args:
+        cwd: Repository working directory.
+        ours: Revision of the current side.
+        theirs: Revision to merge in.
+
+    Raises:
+        ValueError: When *ours* or *theirs* starts with ``-``.
+    """
+    _reject_option_like(ours, theirs)
+    cmd = ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", ours, theirs]
+    try:
+        result = subprocess.run(cmd, cwd=cwd, capture_output=True, check=False)
+    except OSError:
+        return None
+    if result.returncode == 0:
+        return []
+    tokens = result.stdout.split(b"\0")
+    if result.returncode != 1 or not _OBJECT_ID.fullmatch(tokens[0]):
+        return None
+    conflicted: list[str] = []
+    for token in tokens[1:]:
+        if not token:
+            break
+        conflicted.append(os.fsdecode(token))
+    return conflicted
+
+
 def existing_directories(cwd: Path, rev: str, dirs: Iterable[str]) -> set[str]:
     """Return the subset of *dirs* that exist as directories at *rev*.
 

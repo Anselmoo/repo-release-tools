@@ -106,6 +106,7 @@ import argparse
 
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.commands.git_backport import register_backport
+from repo_release_tools.commands.git_catch_up import register_catch_up
 from repo_release_tools.commands.git_commit import register_commit
 from repo_release_tools.commands.git_inspect import register_inspect
 from repo_release_tools.commands.git_land import register_land
@@ -143,4 +144,5 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     register_commit(git_sub)
     register_sync(git_sub)
     register_land(git_sub)
+    register_catch_up(git_sub)
     register_backport(git_sub)

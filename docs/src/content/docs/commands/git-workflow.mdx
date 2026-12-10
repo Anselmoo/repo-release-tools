@@ -50,6 +50,7 @@ description: "Generated command reference for the Git Workflow command group."
   - [`rrt git purge-cache`](#rrt-git-purge-cache)
   - [`rrt git publish-snapshot`](#rrt-git-publish-snapshot)
   - [`rrt git land`](#rrt-git-land)
+  - [`rrt git catch-up`](#rrt-git-catch-up)
   - [`rrt git backport-from-target`](#rrt-git-backport-from-target)
 {/* rrt:auto:end:toc */}
 
@@ -413,6 +414,7 @@ Arguments
   purge-cache           Expire reflogs and run git garbage collection.
   publish-snapshot      Force-push a single-commit snapshot of tracked content to a secondary remote.
   land                  Fast-forward a branch onto its target, remove its worktree and delete it.
+  catch-up              Preview merging the default branch into this branch and regenerating rrt files.
   backport-from-target  List commits pending backport from a publish-snapshot target.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -911,6 +913,34 @@ Examples
   $ rrt git land feat/parser
   $ rrt git land feat/parser --onto develop --restore-generated
   $ rrt git land feat/parser --keep-branch
+```
+
+### `rrt git catch-up`
+
+```text
+Usage:  rrt git catch-up [OPTIONS]
+
+Preview merging the default branch into the current branch. rrt-owned files that conflict are regenerated inside the merge; a conflict in any other file is refused. A merge or rebase already in progress and a dirty worktree are refused before anything changes. Never pushes.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help  Show this message and exit.
+  --base REF  Ref to merge in (default: <primary_remote>/<default branch>).
+  --apply     Perform the merge instead of previewing it.
+  --no-fetch  Do not fetch the base first; plan against the local copy.
+  --json      Emit one JSON object with the result and the fix command (for agents and CI).
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Examples
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  $ rrt git catch-up
+  $ rrt git catch-up --base origin/develop --no-fetch
+  $ rrt git catch-up --json
 ```
 
 ### `rrt git backport-from-target`
