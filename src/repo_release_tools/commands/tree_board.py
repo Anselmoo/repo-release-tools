@@ -285,14 +285,16 @@ def _board_for(
     The base comes from the policy's primary remote. An unreachable base is
     never replaced by another one: the board then has no rows. A git failure
     after the base is resolved, whether a git error, an unreadable file or a bad
-    value, gives an error board that keeps the base, the head and the untracked paths.
+    value, gives an error board that keeps the base and whatever head and
+    untracked paths were read before the failure.
     """
     base = resolve_base(repo_root, flag=base_flag, env=env, remote=policy.primary_remote)
-    head = git.resolve_commit(repo_root, "HEAD")
+    head: str | None = None
     entries: list[DiffEntry] = []
     new_dirs: frozenset[str] = frozenset()
     untracked: list[str] = []
     try:
+        head = git.resolve_commit(repo_root, "HEAD")
         untracked = sorted(entry.path for entry in git.dirty_entries(repo_root) if entry.untracked)
         if base.sha is not None:
             entries = _diff_entries(repo_root, base.sha, staged=staged)
@@ -347,6 +349,36 @@ def run_board(
         )
     except (OSError, ValueError) as exc:
         return _error_board(str(exc), strict=effective)
+
+
+def run_board_at(
+    cwd: Path,
+    *,
+    base_flag: str | None,
+    env: Mapping[str, str],
+    staged: bool,
+    strict: bool | None,
+) -> Board:
+    """Find the repository that holds *cwd* and build its board.
+
+    The single entry point of the command and the tool server. Outside a git
+    repository it returns an error board, so the caller never sees an exception.
+
+    Args:
+        cwd: Any directory inside the repository.
+        base_flag: Value of ``--base``, or ``None``.
+        env: Environment to read the CI base variables from.
+        staged: Diff the index instead of ``HEAD``.
+        strict: ``True`` or ``False`` to force strictness, or ``None`` to read
+            ``[tool.rrt.tree].board_strict``.
+
+    Returns:
+        The board, as :func:`run_board` returns it.
+    """
+    repo_root = git.repository_root(cwd)
+    if repo_root is None:
+        return _error_board("not inside a git repository", strict=bool(strict))
+    return run_board(repo_root, base_flag=base_flag, env=env, staged=staged, strict=strict)
 
 
 def board_exit_code(board: Board, *, allow_unreachable_base: bool = False) -> int:
@@ -416,17 +448,13 @@ def cmd_tree_board(args: argparse.Namespace) -> int:
     machine = bool(args.json or args.markdown)
     printer = DryRunPrinter(False)
     with json_stdout_guard(machine) as real_stdout:
-        repo_root = git.repository_root(Path.cwd())
-        if repo_root is None:
-            board = _error_board("not inside a git repository", strict=bool(args.strict))
-        else:
-            board = run_board(
-                repo_root,
-                base_flag=args.base,
-                env=os.environ,
-                staged=args.staged,
-                strict=args.strict,
-            )
+        board = run_board_at(
+            Path.cwd(),
+            base_flag=args.base,
+            env=os.environ,
+            staged=args.staged,
+            strict=args.strict,
+        )
         code = board_exit_code(board, allow_unreachable_base=args.allow_unreachable_base)
         failure = failure_text(board)
         if args.json:
@@ -449,7 +477,7 @@ def cmd_tree_board(args: argparse.Namespace) -> int:
     return code
 
 
-def _add_tree_board_arguments(parser: argparse.ArgumentParser) -> None:
+def add_tree_board_arguments(parser: argparse.ArgumentParser) -> None:
     """Add the `board` arguments and set its handler.
 
     ``--json`` and ``--markdown`` exclude each other. ``--strict`` and
@@ -517,7 +545,7 @@ def install_tree_verbs(
     verbs = tree_parser.add_subparsers(
         dest="tree_action", metavar="[VERB]", required=False, title="Verbs", prog=tree_parser.prog
     )
-    _add_tree_board_arguments(
+    add_tree_board_arguments(
         verbs.add_parser("board", help="Compare the working tree against a base.")
     )
     declare_parser = verbs.add_parser(

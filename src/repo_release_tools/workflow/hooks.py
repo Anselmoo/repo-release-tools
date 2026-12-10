@@ -1503,10 +1503,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Show the files this branch adds, removes or renames (rrt tree board).",
     )
     # Flags are shared with commands/tree_board.py, so the hook and `rrt tree board`
-    # cannot drift apart. The import is lazy: commands.git_inspect imports this module.
-    from repo_release_tools.commands.tree_board import _add_tree_board_arguments
+    # cannot drift apart. argparse needs them before parsing, so the import runs for
+    # every hook (about 8 ms once hooks.py is loaded) and cannot be module-level:
+    # commands.git_inspect imports this module.
+    from repo_release_tools.commands.tree_board import add_tree_board_arguments
 
-    _add_tree_board_arguments(tree_board_parser)
+    add_tree_board_arguments(tree_board_parser)
     arch_check_parser = subparsers.add_parser(
         "arch-check",
         help="Check the declared architecture skeleton (rrt arch check --strict).",
@@ -2005,7 +2007,7 @@ changelog bullets from becoming one giant release footnote monster. Pair it with
 | `rrt-artifacts-snapshot` | manual | Snapshot artifact hashes without running generation commands |
 | `rrt-tree-check` | pre-push | Validate project tree structure against the committed `.rrt/tree.lock.toml` |
 | `rrt-tree-update` | pre-commit | Refresh `.rrt/tree.lock.toml` from tracked paths; writes only when the structure changed |
-| `rrt-tree-board` | pre-commit | Advisory board of the files the branch adds, removes or renames; never blocks a commit |
+| `rrt-tree-board` | pre-commit | Advisory board of the files the branch adds, removes or renames; does not block a commit for undeclared files or a missing base; invalid config or a git failure still fails |
 | `rrt-hooks lock-merge` | git merge driver | Merge `.rrt/tree.lock.toml` three-way by path set, so concurrent branches rarely conflict |
 | `rrt-docs-map-update` | pre-commit | Regenerate per-directory purpose docs with `rrt docs map` |
 | `rrt-docs-map-check` | manual | Fail when a per-directory purpose doc is stale against its source directory |
@@ -2123,8 +2125,9 @@ git config merge.rrt-tree-lock.driver "uvx --from repo-release-tools rrt-hooks l
 
 `rrt-tree-board` shows what the branch brings in: the files it adds, removes or
 renames. Each undeclared file gets the command that declares or removes it. The
-hook is advisory. It diffs the index and passes `--allow-unreachable-base`, so a
-clone without `origin` warns and the commit goes on:
+hook is advisory, even with `board_strict` set: it diffs the index and passes
+`--no-strict --allow-unreachable-base`. A clone without `origin` warns and the commit
+goes on. Invalid config or a git failure still fails the hook:
 
 ```yaml
 repos:

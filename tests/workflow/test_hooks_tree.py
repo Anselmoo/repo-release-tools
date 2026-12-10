@@ -483,6 +483,25 @@ def test_hook_tree_board_strict_exits_one(
     assert "NOTES.md" in capsys.readouterr().out
 
 
+def test_manifest_hook_stays_advisory_when_the_config_sets_board_strict(
+    board_repo: tuple[Path, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, base = board_repo
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n\n[tool.rrt]\n\n'
+        '[[tool.rrt.version_targets]]\npath = "pyproject.toml"\nkind = "pep621"\n\n'
+        "[tool.rrt.tree]\nboard_strict = true\n",
+        encoding="utf-8",
+    )
+    argv = [*shlex.split(_manifest_entry("rrt-tree-board"))[1:], "--base", base]
+
+    assert hooks.main(["tree-board", "--staged", "--base", base]) == 1
+    capsys.readouterr()
+    assert hooks.main(argv) == 0
+
+    assert "NOTES.md" in capsys.readouterr().out
+
+
 def test_hook_allow_unreachable_base_warns_and_exits_zero(
     board_repo: tuple[Path, str], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -541,11 +560,14 @@ def _manifest_entry(hook_id: str) -> str:
 def test_precommit_manifest_has_tree_board() -> None:
     block = _manifest_block("rrt-tree-board")
 
-    assert "entry: rrt-hooks tree-board --staged --allow-unreachable-base" in block
+    assert "entry: rrt-hooks tree-board --staged --no-strict --allow-unreachable-base" in block
     assert "stages: [pre-commit]" in block
     assert "pass_filenames: false" in block
     assert "always_run: true" in block
-    assert "Never blocks a commit" in block
+    assert (
+        "Does not block a commit for undeclared files or a missing base; "
+        "invalid config or a git failure still fails."
+    ) in " ".join(block.split())
 
 
 def test_action_has_check_tree_board_input_and_step() -> None:

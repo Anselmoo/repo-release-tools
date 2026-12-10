@@ -66,21 +66,10 @@ def register(mcp: FastMCP) -> None:
             board_to_json,
             markdown_first_line,
         )
-        from repo_release_tools.commands.tree_board import (
-            _error_board,
-            failure_text,
-            run_board,
-        )
-        from repo_release_tools.workflow import git
+        from repo_release_tools.commands.tree_board import failure_text, run_board_at
 
         root: Path = ctx.lifespan_context.get("root", Path.cwd())
-        repo_root = git.repository_root(root)
-        if repo_root is None:
-            board = _error_board("not inside a git repository", strict=bool(strict))
-        else:
-            board = run_board(
-                repo_root, base_flag=base, env=os.environ, staged=staged, strict=strict
-            )
+        board = run_board_at(root, base_flag=base, env=os.environ, staged=staged, strict=strict)
         payload = board_to_json(board)
         return TreeBoardResult(
             status=payload["status"],

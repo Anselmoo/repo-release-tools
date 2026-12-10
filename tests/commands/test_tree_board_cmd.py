@@ -706,6 +706,44 @@ def test_failure_after_the_base_resolves_keeps_base_head_and_untracked(
     assert board.untracked == ("scratch.md",)
 
 
+def test_head_failure_gives_an_error_board_with_the_base(
+    repo: Path, base: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("cannot read HEAD")
+
+    monkeypatch.setattr(tree_board.git, "resolve_commit", boom)
+
+    board = run_board(
+        repo, base_flag=None, env={"GITHUB_BASE_SHA": base}, staged=False, strict=None
+    )
+
+    assert board.status == "error"
+    assert board.error == "cannot read HEAD"
+    assert board.head is None
+
+
+def test_run_board_at_finds_the_root_from_a_subdirectory(repo: Path, base: str) -> None:
+    _write(repo, "src/acme/core/new.py")
+    _commit_all(repo, "new")
+
+    board = tree_board.run_board_at(
+        repo / "src" / "acme", base_flag=base, env={}, staged=False, strict=None
+    )
+
+    assert board.status != "error"
+    assert [row.path for row in board.rows] == ["src/acme/core/new.py"]
+
+
+def test_run_board_at_outside_a_repository_is_an_error_board(tmp_path: Path) -> None:
+    board = tree_board.run_board_at(
+        tmp_path.resolve(), base_flag=None, env={}, staged=False, strict=True
+    )
+
+    assert (board.status, board.strict) == ("error", True)
+    assert board.error == "not inside a git repository"
+
+
 def test_run_board_survives_git_missing(
     repo: Path, base: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
