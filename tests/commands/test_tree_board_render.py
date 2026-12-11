@@ -623,7 +623,7 @@ def test_non_utf8_and_markdown_hostile_paths_render_safely(
     text_of(board, capsys).encode("utf-8")
 
     bad = row_at(board, SURROGATE)
-    assert bad.fix == CheckFix("git rm -- 'bad\\xe9name.md'", ("bad\\xe9name.md",))
+    assert bad.fix is None
     assert bad.alt_fix is None
     assert bad.hint == (
         "name is not valid UTF-8 (shown escaped); "
@@ -945,13 +945,30 @@ def test_a_forbidden_row_with_a_non_utf8_name_carries_the_byte_glob_hint(
 
     row = board.rows[0]
     assert row.reason == reason
-    assert row.fix is not None and row.fix.command.startswith("git rm -- ")
-    assert row.alt_fix is None
+    assert row.fix is None and row.alt_fix is None
     assert row.hint is not None and row.hint.startswith(f"{hint}; name is not valid UTF-8 (")
 
 
-def test_a_failing_rename_with_a_non_utf8_name_falls_back_to_git_rm() -> None:
+def test_a_failing_rename_with_a_non_utf8_name_offers_a_hint_and_no_command() -> None:
     board = make_board([DiffEntry("renamed", f"{SURROGATE}", "tests/old.md", 90)])
 
-    assert board.rows[0].fix is not None
-    assert board.rows[0].fix.command.startswith("git rm --")
+    row = board.rows[0]
+    assert (row.fix, row.alt_fix) == (None, None)
+    assert row.hint is not None and "git rm -- 'bad?name.md'" in row.hint
+
+
+def test_no_row_prints_a_command_built_from_an_escaped_name() -> None:
+    entries = [
+        DiffEntry("added", SURROGATE),
+        DiffEntry("added", f"stray/{SURROGATE}"),
+        DiffEntry("renamed", f"stray/{SURROGATE}", "tests/old.md", 90),
+        DiffEntry("renamed", "stray/new.md", f"tests/{SURROGATE}", 90),
+    ]
+    board = make_board(entries, new_dirs=frozenset({"stray"}))
+
+    for row in board.rows:
+        for fix in (row.fix, row.alt_fix):
+            assert fix is None or "\\x" not in fix.command
+    clean = row_at(board, "stray/new.md")
+    assert clean.fix is not None and clean.fix.command == 'rrt tree declare stray/ "<purpose>"'
+    assert clean.alt_fix is not None and clean.alt_fix.command == "git rm -- stray/new.md"

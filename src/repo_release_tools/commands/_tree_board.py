@@ -620,28 +620,28 @@ def _fixes_for(
     path inside a directory that is new on this branch declares the
     shallowest such directory once, so every arrival under it shares one fix.
     Any other path is declared by itself. ``git rm`` is the alternative.
-    Commands quote the displayed path, so they never raise.
+    Commands quote the path, so they never raise. A name that is not valid
+    UTF-8 gets no command at all, since an escaped name matches no file: its
+    hint gives a byte glob to review instead.
     """
     path = entry.path
     if verdict.allowed:
         return None, None, verdict.hint
-    shown = display_path(path)
+    if not _is_utf8(path):
+        hint = "; ".join(item for item in (verdict.hint, _non_utf8_hint(path)) if item)
+        return None, None, hint
+    shown = path
     remove = CheckFix(f"git rm -- {shlex.quote(shown)}", (shown,))
     undo: CheckFix | None = None
     origin = entry.from_path
-    if entry.change == "renamed" and origin is not None and _is_utf8(origin) and _is_utf8(path):
-        old = display_path(origin)
-        undo = CheckFix(f"git mv -- {shlex.quote(shown)} {shlex.quote(old)}", (old, shown))
-    if verdict.reason in FORBIDDEN_REASONS and _is_utf8(path):
-        return undo or remove, None, verdict.hint
+    if entry.change == "renamed" and origin is not None and _is_utf8(origin):
+        undo = CheckFix(f"git mv -- {shlex.quote(shown)} {shlex.quote(origin)}", (origin, shown))
     if verdict.reason in FORBIDDEN_REASONS:
-        return remove, None, f"{verdict.hint}; {_non_utf8_hint(path)}"
-    if not _is_utf8(path):
-        return remove, None, _non_utf8_hint(path)
+        return undo or remove, None, verdict.hint
     target = shown
     folder = _shallowest_new_dir(path, new_dirs) if verdict.reason == "outside-gates" else None
     if folder is not None:
-        target = f"{display_path(folder)}/"
+        target = f"{folder}/"
     declare = CheckFix(
         f'rrt tree declare {shlex.quote(target)} "<purpose>"',
         (".rrt/gates.toml",),
