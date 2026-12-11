@@ -36,11 +36,6 @@ tools:
 - execute/runTests
 - vscode/memory
 - vscode/askQuestions
-- serena/find_declaration
-- serena/find_implementations
-- serena/find_referencing_symbols
-- serena/find_symbol
-- serena/get_symbols_overview
 agents: ['Explore']
 handoffs:
   - label: Start Implementation

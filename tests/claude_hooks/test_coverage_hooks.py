@@ -212,3 +212,33 @@ class TestRefreshCoverageBaselineLargeDropGuard:
         assert result.returncode == 0, result.stdout
         data = json.loads(baseline_file.read_text(encoding="utf-8"))
         assert data["baseline_pct"] == pytest.approx(24.0)
+
+
+class TestRefreshCoverageBaselineWritesOnlyOnChange:
+    """The baseline file must not churn when the coverage figure is unchanged."""
+
+    SUCCESS_PAYLOAD = {"tool_input": {"command": "uv run pytest -q"}, "success": True}
+
+    def test_unchanged_coverage_leaves_the_file_byte_identical(self, tmp_path: Path) -> None:
+        _write_coverage_xml(tmp_path / "coverage.xml", 1.0)
+        (tmp_path / ".claude").mkdir(exist_ok=True)
+        baseline_file = tmp_path / ".claude" / "coverage-baseline.json"
+        _run_refresh_baseline(tmp_path, stdin_payload=self.SUCCESS_PAYLOAD)
+        first = baseline_file.read_bytes()
+        mtime = baseline_file.stat().st_mtime_ns
+
+        result = _run_refresh_baseline(tmp_path, stdin_payload=self.SUCCESS_PAYLOAD)
+
+        assert result.returncode == 0, result.stdout
+        assert baseline_file.read_bytes() == first
+        assert baseline_file.stat().st_mtime_ns == mtime
+
+    def test_written_baseline_carries_no_date(self, tmp_path: Path) -> None:
+        _write_coverage_xml(tmp_path / "coverage.xml", 0.99)
+        (tmp_path / ".claude").mkdir(exist_ok=True)
+        baseline_file = tmp_path / ".claude" / "coverage-baseline.json"
+
+        _run_refresh_baseline(tmp_path, stdin_payload=self.SUCCESS_PAYLOAD)
+
+        data = json.loads(baseline_file.read_text(encoding="utf-8"))
+        assert data == {"baseline_pct": 99.0, "source": "auto-refresh from coverage.xml"}

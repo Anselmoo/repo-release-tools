@@ -64,7 +64,9 @@ The baseline file schema is:
 
 - `baseline_pct` — current line coverage in percent (rounded to 2 decimals)
 - `source` — update source marker
-- `captured_at` — ISO date (`YYYY-MM-DD`)
+
+The file carries no date. The hook rewrites it only when `baseline_pct` changes, so an unchanged
+run leaves the working tree clean.
 
 ## Operational note
 

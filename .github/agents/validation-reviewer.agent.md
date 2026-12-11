@@ -14,7 +14,6 @@ tools:
 - web
 - context7/query-docs
 - context7/resolve-library-id
-- serena/search_for_pattern
 - github/search_code
 - github/search_issues
 ---
@@ -40,7 +39,7 @@ with required revisions.
 ## Scope
 
 - Refer to tools explicitly in prose using `#tool:<name>`; for example
-  `#tool:context7/query-docs` and `#tool:serena/search_for_pattern`.
+  `#tool:context7/query-docs` and `#tool:search`.
 - Check plans for missing dependencies, fuzzy scope, or unverified assumptions
 - Check routed follow-ups for incomplete inputs or unclear handoffs
 - Check prompt strategy briefs for unsupported technique choices or missing evals
@@ -53,7 +52,7 @@ with required revisions.
   strategy brief section), apply all relevant checklist sections and label each
   Required revision with the artifact section it targets
 - If a tool lookup (e.g., `#tool:context7/query-docs` or
-  `#tool:serena/search_for_pattern`) fails or returns no results, note this
+  `#tool:search`) fails or returns no results, note this
   under **Residual risks** rather than blocking the review
 
 ## Out of scope
@@ -74,7 +73,7 @@ run the matching verification tool — do not assume the claim is correct.
   step required. Low-risk = doc updates, internal refactors with existing test
   coverage, config toggles behind feature flags → smoke check is sufficient.)
 - **File and symbol references** — For each file path or symbol named in the
-  artifact, call `#tool:serena/search_for_pattern` (or `#tool:search`) to confirm
+  artifact, call `#tool:search` to confirm
   it exists. Flag any reference that cannot be found as a Required revision.
 - **Library and framework claims** — For each named third-party library or API
   used in the artifact, call `#tool:context7/resolve-library-id` and then
