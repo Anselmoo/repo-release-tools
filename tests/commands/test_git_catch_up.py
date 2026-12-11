@@ -1575,6 +1575,26 @@ def test_abort_keeps_everything_new_when_ownership_cannot_be_read(
     assert "gen/made.txt" in warning
 
 
+def test_an_unexpected_error_reading_ownership_still_aborts_the_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _lock_rig(tmp_path, monkeypatch)
+    _tree_lock_conflict(rig)
+    before = _snapshot(rig.work)
+    plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=True))
+
+    def unreadable(*args: object) -> set[str]:
+        raise OSError("config unreadable")
+
+    monkeypatch.setattr(git_catch_up, "_owned_in_merge", unreadable)
+
+    outcome = git_catch_up.apply_catch_up(plan, runner=lambda argv, root: 1)
+
+    assert outcome.error == "rrt tree --snapshot failed (exit 1)"
+    assert not _merge_head(rig.work).exists()
+    assert _snapshot(rig.work) == before
+
+
 def test_interrupt_aborts_the_merge_and_propagates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1626,6 +1646,21 @@ def _failing_hook(rig: Rig, name: str) -> None:
         encoding="utf-8",
     )
     hook.chmod(0o755)
+
+
+def test_a_noisy_commit_hook_keeps_only_the_last_lines() -> None:
+    lines = [f"line {n}" for n in range(100)]
+    result = subprocess.CompletedProcess(
+        ["git", "commit"], 1, b"", ("\n".join(lines) + "\n").encode()
+    )
+
+    message = git_catch_up._commit_failure(result)
+
+    assert message.startswith("git commit failed: line 99")
+    assert "  (60 earlier lines omitted)" in message
+    assert "  line 59\n" not in message
+    assert "  line 60\n" in message
+    assert message.count("\n  line ") == git_catch_up._COMMIT_OUTPUT_LINES
 
 
 @pytest.mark.parametrize("name", ["commit-msg", "pre-commit"])
@@ -1715,8 +1750,8 @@ def test_an_up_to_date_preview_lists_no_writers_and_does_not_ask_for_apply(
     assert cmd_catch_up(_args()) == 0
 
     out = capsys.readouterr().out
-    assert "Already up to date" in out
-    assert "Nothing to merge." in out
+    assert out.count("nothing to merge") == 1
+    assert "Already up to date; nothing to merge." in out
     assert "Would run" not in out
     assert "Regenerators" not in out
     assert "rrt tree --snapshot" not in out
