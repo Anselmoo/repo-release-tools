@@ -1197,6 +1197,25 @@ def test_a_configuration_the_merge_broke_aborts_the_merge(
     capsys.readouterr()
 
 
+def test_owned_paths_that_cannot_be_listed_after_the_merge_abort_it(rig: Rig) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    before = _snapshot(rig.work)
+    plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=True))
+
+    def boom(root: Path) -> tuple[tuple[str, ...], list[tuple[str, str]]]:
+        raise RuntimeError("git ls-files failed: boom")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(git_catch_up, "collect_generated_paths", boom)
+        outcome = git_catch_up.apply_catch_up(plan)
+
+    assert outcome.merged is False
+    assert outcome.error == "git ls-files failed: boom"
+    assert not _merge_head(rig.work).exists()
+    assert _snapshot(rig.work) == before
+
+
 def test_a_failed_run_drops_the_warnings_it_added_and_keeps_the_plan_notes(
     rig: Rig, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1217,6 +1236,63 @@ def test_a_failed_run_drops_the_warnings_it_added_and_keeps_the_plan_notes(
     assert outcome.warnings == ["a plan note"]
     assert (rig.work / "gen/a.txt").read_text(encoding="utf-8") == "me\n"
     capsys.readouterr()
+
+
+def test_a_new_file_a_generator_emits_under_a_generated_glob_is_in_the_merge_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _PYPROJECT.replace(
+        '["python", "tools/gen_api.py"]', f'["{sys.executable}", "tools/gen_api.py"]'
+    )
+    rig = _build_rig(tmp_path, config)
+    monkeypatch.chdir(rig.work)
+    script = (
+        "from pathlib import Path\n"
+        "Path('gen/api').mkdir(parents=True, exist_ok=True)\n"
+        "Path('gen/api/x.txt').write_text('built\\n')\n"
+        "Path('gen/api/y.txt').write_text('new\\n')\n"
+    )
+    _commit(rig.work, {"tools/gen_api.py": script, "gen/api/x.txt": "base\n"}, "chore: gen")
+    _git(rig.work, "push", "-q", "origin", "feat/x:main")
+    _git(rig.other, "pull", "-q", "origin", "main")
+    rig.advance_origin({"gen/api/x.txt": "up\n"})
+    _commit(rig.work, {"gen/api/x.txt": "me\n"}, "docs: local")
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 0
+
+    assert json.loads(capsys.readouterr().out)["merged"] is True
+    changed = _git(rig.work, "diff", "--name-only", "HEAD^1", "HEAD").splitlines()
+    assert "gen/api/y.txt" in changed
+    assert _git(rig.work, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("kind", ["untracked", "tracked"])
+def test_a_writer_that_leaves_a_file_outside_every_owned_glob_aborts_the_merge(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _lock_rig(tmp_path, monkeypatch)
+    rig.advance_origin({"other.txt": "o\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    before = _snapshot(rig.work)
+    plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=True))
+
+    def stray(argv: Sequence[str], root: Path) -> int:
+        target = "stray/new.txt" if kind == "untracked" else "mine.txt"
+        (root / target).parent.mkdir(parents=True, exist_ok=True)
+        (root / target).write_text("left out\n", encoding="utf-8")
+        return 0
+
+    outcome = git_catch_up.apply_catch_up(plan, runner=stray)
+
+    assert outcome.merged is False
+    assert outcome.commit is None
+    expected = "stray/new.txt" if kind == "untracked" else "mine.txt"
+    assert outcome.error == f"Regenerated files would be missing from the merge commit: {expected}"
+    assert not _merge_head(rig.work).exists()
+    assert not (rig.work / "stray").exists()
+    assert (rig.work / "mine.txt").read_text(encoding="utf-8") == "m\n"
+    assert _snapshot(rig.work) == before
+    assert _git(rig.work, "status", "--porcelain") == ""
 
 
 def test_generated_path_without_generator_takes_theirs_with_warning(

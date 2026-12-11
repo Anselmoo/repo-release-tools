@@ -519,18 +519,21 @@ def _owned_paths(
     """Return every rrt-owned path of *root*, plus the owned paths among *conflicts*.
 
     The tree lock counts as owned when the base has it, even if ``HEAD`` does
-    not: the merge brings it in and it must be regenerated.
+    not: the merge brings it in and it must be regenerated. Untracked files that
+    are not ignored count too, so a file a writer just created under a generated
+    glob is owned. Planning never sees one, because it needs a clean worktree.
 
     Raises:
         CatchUpError: When the owned paths cannot be listed.
     """
     try:
         _, entries = collect_generated_paths(root)
+        untracked = git.untracked_paths(root)
     except (RuntimeError, ValueError) as exc:
         raise CatchUpError(str(exc)) from exc
     sources = dict(entries)
     owned: dict[str, Owner] = {}
-    for path in [*sources, *conflicts]:
+    for path in [*sources, *conflicts, *untracked]:
         owner = owner_of(path, sources, config)
         if owner is not None:
             owned.setdefault(path, owner)
@@ -782,31 +785,39 @@ def _run_regenerators(
     """Run each writer in order and stage everything rrt owns afterwards.
 
     A writer can create a file nobody owned before it ran, such as the purpose
-    doc of a directory the merge brought in. After each writer, its own paths and
-    every path ``owned_now`` reports are staged, so no regenerated file is left
-    out of the merge commit.
+    doc of a directory the merge brought in. After each writer that ran a command,
+    its own paths and every path ``owned_now`` reports are staged, so no
+    regenerated file is left out of the merge commit. A step without a command
+    writes nothing, so only its own paths are staged.
 
     Raises:
         _Stop: When a writer exits non-zero or staging fails.
     """
     rrt_runner, command_runner = runners
     for item in regenerators:
-        if item.argv is not None:
-            runner = command_runner if item.owner == "git-generated" else rrt_runner
-            code = runner(item.argv, root)
-            if code != 0:
-                raise _Stop(f"{_describe(item)} failed (exit {code})")
-        else:
+        if item.argv is None:
             outcome.warnings.extend(
                 warning
                 for path in item.paths
                 if (warning := _warning_for(path, owners[path])) is not None
             )
+            _stage(root, item.paths)
+            continue
+        runner = command_runner if item.owner == "git-generated" else rrt_runner
+        code = runner(item.argv, root)
+        if code != 0:
+            raise _Stop(f"{_describe(item)} failed (exit {code})")
         _stage(root, [*item.paths, *owned_now()])
 
 
-def _left_out(root: Path, touched: set[str]) -> list[str]:
-    """Return the *touched* paths that are modified but unstaged, or untracked and not ignored."""
+def _left_out(root: Path) -> list[str]:
+    """Return every path that is modified but unstaged, or untracked and not ignored.
+
+    The worktree was clean when the run began, and ``_require_clean_repository``
+    counts untracked files as dirty, so nothing like this existed before the merge.
+    After the writers have run and everything rrt owns is staged, whatever is left
+    is a change that the merge commit would not contain.
+    """
     unstaged = _git(root, "diff", "--name-only", "-z", "--")
     untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--")
     found = {
@@ -815,7 +826,7 @@ def _left_out(root: Path, touched: set[str]) -> list[str]:
         for item in result.stdout.split(b"\0")
         if item
     }
-    return sorted(found & touched)
+    return sorted(found)
 
 
 def _verify_resolved(root: Path, conflicts: Sequence[str]) -> None:
@@ -861,20 +872,31 @@ def _remove_empty_parents(root: Path, paths: Sequence[str]) -> None:
                 break
 
 
-def _merged_ownership(
-    plan: CatchUpPlan, conflicts: Sequence[str]
-) -> tuple[list[tuple[str, Owner]], RrtConfig | None]:
-    """Return the rrt-owned paths of the merged worktree and the configuration it carries.
-
-    The merge can bring in configuration, a lock or a source directory the plan
-    did not know, so ownership is read again from the worktree as it is now.
+def _merged_config(root: Path) -> RrtConfig | None:
+    """Return the configuration the merged worktree carries.
 
     Raises:
-        _Stop: When the merged configuration or the owned paths cannot be read.
+        _Stop: When the merged configuration is invalid.
     """
     try:
-        config = _load_config(plan.root)
-        return _owned_paths(plan.root, config, conflicts, plan.base_sha), config
+        return _load_config(root)
+    except CatchUpError as exc:
+        raise _Stop(str(exc)) from exc
+
+
+def _merged_ownership(
+    plan: CatchUpPlan, config: RrtConfig | None, conflicts: Sequence[str]
+) -> list[tuple[str, Owner]]:
+    """Return the rrt-owned paths of the worktree as it is now.
+
+    The merge can bring in a lock or a source directory the plan did not know, and
+    a writer can create files, so ownership is read again from the worktree.
+
+    Raises:
+        _Stop: When the owned paths cannot be read.
+    """
+    try:
+        return _owned_paths(plan.root, config, conflicts, plan.base_sha)
     except CatchUpError as exc:
         raise _Stop(str(exc)) from exc
 
@@ -882,10 +904,10 @@ def _merged_ownership(
 def _conclude(plan: CatchUpPlan, outcome: CatchUpOutcome, runners: tuple[Runner, Runner]) -> None:
     """Resolve, regenerate, verify and commit the merge that is waiting in the worktree.
 
-    Ownership is recomputed after the conflicts are resolved and again after every
-    writer. Everything rrt owns then is staged, and a path rrt touched that is still
-    unstaged or untracked before the commit aborts the run instead of leaving a
-    partial merge commit.
+    The merged configuration is loaded once. Ownership is read again after the
+    conflicts are resolved and after every writer that ran a command, and everything
+    rrt owns then is staged. Before the commit, any unstaged change or untracked file
+    left in the worktree aborts the run instead of leaving a partial merge commit.
 
     Raises:
         _Stop: When the merge cannot be finished.
@@ -909,20 +931,19 @@ def _conclude(plan: CatchUpPlan, outcome: CatchUpOutcome, runners: tuple[Runner,
     if refused:
         raise _Stop("Conflicts rrt cannot resolve; nothing was merged.", refused)
 
-    merged_owned, config = _merged_ownership(plan, conflicts)
-    owners.update(merged_owned)
+    config = _merged_config(root)
+    owners.update(_merged_ownership(plan, config, conflicts))
     regenerators = regenerators_for(sorted(owners.items()), config, conflicted=set(conflicts))
 
     def owned_now() -> list[str]:
-        return [path for path, _ in _merged_ownership(plan, conflicts)[0]]
+        return [path for path, _ in _merged_ownership(plan, config, conflicts)]
 
     _run_regenerators(root, regenerators, owners, outcome, runners, owned_now)
     outcome.conflicts_resolved = list(conflicts)
     outcome.regenerated = _regenerated_in(regenerators)
     _verify_resolved(root, conflicts)
 
-    touched = {*conflicts, *owned_now(), *(path for item in regenerators for path in item.paths)}
-    left = _left_out(root, touched)
+    left = _left_out(root)
     if left:
         shown = ", ".join(_shown(path) for path in left)
         raise _Stop(f"Regenerated files would be missing from the merge commit: {shown}")
