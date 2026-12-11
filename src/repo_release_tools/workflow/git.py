@@ -454,9 +454,17 @@ def ahead_behind(cwd: Path, base_ref: str) -> tuple[int, int]:
     return (int(raw[0]), int(raw[1]))
 
 
-def status_porcelain(cwd: Path, *, include_branch: bool = False) -> list[str]:
-    """Return git status lines in porcelain format."""
+def status_porcelain(
+    cwd: Path, *, include_branch: bool = False, untracked_files: str | None = None
+) -> list[str]:
+    """Return git status lines in porcelain format.
+
+    ``untracked_files`` is passed as ``--untracked-files=<mode>`` and overrides
+    ``status.showUntrackedFiles``; ``None`` keeps the configured behaviour.
+    """
     command = ["git", "status", "--short"]
+    if untracked_files is not None:
+        command.append(f"--untracked-files={untracked_files}")
     if include_branch:
         command.append("--branch")
     result = subprocess.run(

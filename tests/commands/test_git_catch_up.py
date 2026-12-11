@@ -1295,6 +1295,99 @@ def test_a_writer_that_leaves_a_file_outside_every_owned_glob_aborts_the_merge(
     assert _git(rig.work, "status", "--porcelain") == ""
 
 
+_FILE_PROTOCOL = ("-c", "protocol.file.allow=always")
+
+
+def _submodule_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Rig, str]:
+    """A rig whose ``main`` bumps an initialized submodule pointer; returns the new commit."""
+    built = _build_rig(tmp_path)
+    monkeypatch.chdir(built.work)
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    init_git_repo(lib, branch="main")
+    _commit(lib, {"a.txt": "1\n"}, "init")
+    _git(built.work, *_FILE_PROTOCOL, "submodule", "add", "-q", str(lib), "vendor/lib")
+    _git(built.work, "commit", "-q", "-m", "chore: add submodule")
+    _git(built.work, "push", "-q", "origin", "feat/x:main")
+    _git(built.other, "pull", "-q", "origin", "main")
+    _git(built.other, *_FILE_PROTOCOL, "submodule", "update", "-q", "--init")
+    newest = _commit(lib, {"a.txt": "2\n"}, "feat: more")
+    _git(built.other / "vendor" / "lib", "fetch", "-q", "origin")
+    _git(built.other / "vendor" / "lib", "checkout", "-q", newest)
+    _git(built.other, "add", "vendor/lib")
+    _git(built.other, "commit", "-q", "-m", "chore: bump submodule")
+    _git(built.other, "push", "-q", "origin", "main")
+    _git(built.work, *_FILE_PROTOCOL, "submodule", "update", "-q", "--init")
+    _commit(built.work, {"mine.txt": "m\n"}, "feat: mine")
+    return built, newest
+
+
+def test_a_merge_that_moves_a_submodule_pointer_is_committed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig, newest = _submodule_rig(tmp_path, monkeypatch)
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["merged"] is True
+    assert len(_parents(rig.work)) == 2
+    assert _git(rig.work, "rev-parse", "HEAD:vendor/lib") == newest
+    assert not _merge_head(rig.work).exists()
+
+
+def test_a_hidden_untracked_file_refuses_the_run_up_front(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig = _build_rig(tmp_path)
+    monkeypatch.chdir(rig.work)
+    _git(rig.work, "config", "status.showUntrackedFiles", "no")
+    rig.advance_origin({"other.txt": "o\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    scratch = rig.work / "gen" / "scratch.txt"
+    scratch.write_text("keep me\n", encoding="utf-8")
+    assert _git(rig.work, "status", "--porcelain") == ""
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["merged"] is False
+    assert "uncommitted changes" in payload["error"]
+    assert scratch.read_text(encoding="utf-8") == "keep me\n"
+    assert not _merge_head(rig.work).exists()
+    assert _parents(rig.work) != [] and len(_parents(rig.work)) == 1
+
+
+def test_untracked_files_from_before_the_run_are_never_owned_or_flagged(rig: Rig) -> None:
+    scratch = rig.work / "gen" / "scratch.txt"
+    scratch.write_text("keep me\n", encoding="utf-8")
+    config = _config(rig)
+    base = _git(rig.work, "rev-parse", "HEAD")
+
+    owned = {path for path, _ in git_catch_up._owned_paths(rig.work, config, [], base)}
+    assert "gen/scratch.txt" in owned
+    excluded = {
+        path
+        for path, _ in git_catch_up._owned_paths(
+            rig.work, config, [], base, exclude={"gen/scratch.txt"}
+        )
+    }
+    assert "gen/scratch.txt" not in excluded
+    assert git_catch_up._left_out(rig.work) == ["gen/scratch.txt"]
+    assert git_catch_up._left_out(rig.work, {"gen/scratch.txt"}) == []
+
+
+def test_a_status_that_cannot_run_is_reported_as_an_error(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(cwd: Path, **kwargs: Any) -> list[str]:
+        raise RuntimeError("git status --short failed (exit 128)")
+
+    monkeypatch.setattr(git_catch_up.git, "status_porcelain", boom)
+    with pytest.raises(CatchUpError, match="git status --short failed"):
+        plan_catch_up(rig.work, CatchUpOptions(base=None, apply=False))
+
+
 def test_generated_path_without_generator_takes_theirs_with_warning(
     rig: Rig, capsys: pytest.CaptureFixture[str]
 ) -> None:

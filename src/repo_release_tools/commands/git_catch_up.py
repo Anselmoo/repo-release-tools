@@ -26,7 +26,7 @@ import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Literal
@@ -432,7 +432,8 @@ def _require_clean_repository(cwd: Path) -> Path:
     """Return the repository root, or raise when catching up must not start.
 
     Checks, in order, that *cwd* is inside a work tree, that no merge or rebase is
-    in progress and that the worktree is clean. None of them changes anything.
+    in progress and that the worktree is clean. Untracked files count as dirty
+    whatever ``status.showUntrackedFiles`` says. None of them changes anything.
 
     Raises:
         CatchUpError: On the first failed check.
@@ -447,8 +448,11 @@ def _require_clean_repository(cwd: Path) -> Path:
             f"A {operation} is already in progress.",
             ["Finish or abort it yourself first; catch-up never touches it."],
         )
-    if not git.working_tree_clean(root):
-        lines = git.status_porcelain(root)
+    try:
+        lines = git.status_porcelain(root, untracked_files="normal")
+    except RuntimeError as exc:
+        raise CatchUpError(str(exc)) from exc
+    if lines:
         shown = lines[:_DIRTY_LINES_SHOWN]
         if len(lines) > len(shown):
             shown.append(f"... and {len(lines) - len(shown)} more")
@@ -514,14 +518,20 @@ def _fetch_base(root: Path, base_ref: str) -> None:
 
 
 def _owned_paths(
-    root: Path, config: RrtConfig | None, conflicts: Sequence[str], base_sha: str
+    root: Path,
+    config: RrtConfig | None,
+    conflicts: Sequence[str],
+    base_sha: str,
+    exclude: Collection[str] = (),
 ) -> list[tuple[str, Owner]]:
     """Return every rrt-owned path of *root*, plus the owned paths among *conflicts*.
 
     The tree lock counts as owned when the base has it, even if ``HEAD`` does
     not: the merge brings it in and it must be regenerated. Untracked files that
     are not ignored count too, so a file a writer just created under a generated
-    glob is owned. Planning never sees one, because it needs a clean worktree.
+    glob is owned, except those in *exclude*: untracked files that were there before
+    the run are the user's and are never staged. Planning never sees any, because it
+    needs a clean worktree.
 
     Raises:
         CatchUpError: When the owned paths cannot be listed.
@@ -533,7 +543,7 @@ def _owned_paths(
         raise CatchUpError(str(exc)) from exc
     sources = dict(entries)
     owned: dict[str, Owner] = {}
-    for path in [*sources, *conflicts, *untracked]:
+    for path in [*sources, *conflicts, *(item for item in untracked if item not in exclude)]:
         owner = owner_of(path, sources, config)
         if owner is not None:
             owned.setdefault(path, owner)
@@ -810,15 +820,18 @@ def _run_regenerators(
         _stage(root, [*item.paths, *owned_now()])
 
 
-def _left_out(root: Path) -> list[str]:
+def _left_out(root: Path, before: Collection[str] = ()) -> list[str]:
     """Return every path that is modified but unstaged, or untracked and not ignored.
 
     The worktree was clean when the run began, and ``_require_clean_repository``
-    counts untracked files as dirty, so nothing like this existed before the merge.
-    After the writers have run and everything rrt owns is staged, whatever is left
-    is a change that the merge commit would not contain.
+    counts untracked files as dirty whatever ``status.showUntrackedFiles`` says, so
+    nothing like this existed before the merge; *before* names the untracked files
+    that did, as defence in depth. After the writers have run and everything rrt
+    owns is staged, whatever is left is a change that the merge commit would not
+    contain. Submodules are ignored: a merge that moves a submodule pointer leaves
+    the checked-out submodule behind on purpose, and the commit records the pointer.
     """
-    unstaged = _git(root, "diff", "--name-only", "-z", "--")
+    unstaged = _git(root, "diff", "--name-only", "--ignore-submodules=all", "-z", "--")
     untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--")
     found = {
         os.fsdecode(item)
@@ -826,7 +839,7 @@ def _left_out(root: Path) -> list[str]:
         for item in result.stdout.split(b"\0")
         if item
     }
-    return sorted(found)
+    return sorted(found.difference(before))
 
 
 def _verify_resolved(root: Path, conflicts: Sequence[str]) -> None:
@@ -885,7 +898,10 @@ def _merged_config(root: Path) -> RrtConfig | None:
 
 
 def _merged_ownership(
-    plan: CatchUpPlan, config: RrtConfig | None, conflicts: Sequence[str]
+    plan: CatchUpPlan,
+    config: RrtConfig | None,
+    conflicts: Sequence[str],
+    before: Collection[str],
 ) -> list[tuple[str, Owner]]:
     """Return the rrt-owned paths of the worktree as it is now.
 
@@ -896,12 +912,17 @@ def _merged_ownership(
         _Stop: When the owned paths cannot be read.
     """
     try:
-        return _owned_paths(plan.root, config, conflicts, plan.base_sha)
+        return _owned_paths(plan.root, config, conflicts, plan.base_sha, before)
     except CatchUpError as exc:
         raise _Stop(str(exc)) from exc
 
 
-def _conclude(plan: CatchUpPlan, outcome: CatchUpOutcome, runners: tuple[Runner, Runner]) -> None:
+def _conclude(
+    plan: CatchUpPlan,
+    outcome: CatchUpOutcome,
+    runners: tuple[Runner, Runner],
+    untracked_before: Collection[str],
+) -> None:
     """Resolve, regenerate, verify and commit the merge that is waiting in the worktree.
 
     The merged configuration is loaded once. Ownership is read again after the
@@ -932,18 +953,18 @@ def _conclude(plan: CatchUpPlan, outcome: CatchUpOutcome, runners: tuple[Runner,
         raise _Stop("Conflicts rrt cannot resolve; nothing was merged.", refused)
 
     config = _merged_config(root)
-    owners.update(_merged_ownership(plan, config, conflicts))
+    owners.update(_merged_ownership(plan, config, conflicts, untracked_before))
     regenerators = regenerators_for(sorted(owners.items()), config, conflicted=set(conflicts))
 
     def owned_now() -> list[str]:
-        return [path for path, _ in _merged_ownership(plan, config, conflicts)]
+        return [path for path, _ in _merged_ownership(plan, config, conflicts, untracked_before)]
 
     _run_regenerators(root, regenerators, owners, outcome, runners, owned_now)
     outcome.conflicts_resolved = list(conflicts)
     outcome.regenerated = _regenerated_in(regenerators)
     _verify_resolved(root, conflicts)
 
-    left = _left_out(root)
+    left = _left_out(root, untracked_before)
     if left:
         shown = ", ".join(_shown(path) for path in left)
         raise _Stop(f"Regenerated files would be missing from the merge commit: {shown}")
@@ -996,7 +1017,7 @@ def apply_catch_up(
             outcome.error = f"git merge failed: {_tail(started)}"
         return outcome
     try:
-        _conclude(plan, outcome, (runner, generator_runner))
+        _conclude(plan, outcome, (runner, generator_runner), untracked_before)
     except (_Stop, RuntimeError, OSError) as exc:
         _fail(plan.root, outcome, exc, untracked_before, plan.notes)
     except BaseException:
