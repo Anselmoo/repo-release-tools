@@ -435,7 +435,12 @@ def test_hook_docs_give_the_uvx_driver_for_pre_commit_users() -> None:
 # tree-board hook, manifest entry and action input
 # ---------------------------------------------------------------------------
 
-_BOARD_ENV = ("CI_MERGE_REQUEST_DIFF_BASE_SHA", "GITHUB_BASE_SHA", "GITHUB_EVENT_PATH")
+_BOARD_ENV = (
+    "CI_MERGE_REQUEST_TARGET_BRANCH_SHA",
+    "CI_MERGE_REQUEST_DIFF_BASE_SHA",
+    "GITHUB_BASE_SHA",
+    "GITHUB_EVENT_PATH",
+)
 
 
 @pytest.fixture
@@ -586,6 +591,7 @@ def test_precommit_manifest_has_tree_board() -> None:
     assert "stages: [pre-commit]" in block
     assert "pass_filenames: false" in block
     assert "always_run: true" in block
+    assert re.search(r"^  verbose: true$", block, re.MULTILINE)
     assert (
         "Does not block a commit for undeclared files or a missing base; "
         "invalid config or a git failure still fails."
@@ -605,3 +611,7 @@ def test_action_has_check_tree_board_input_and_step() -> None:
 
 def test_hook_docs_list_the_tree_board_hook() -> None:
     assert "| `rrt-tree-board` | pre-commit |" in hooks.PRE_COMMIT_DOC
+
+
+def test_tree_board_hook_docs_explain_why_the_manifest_is_verbose() -> None:
+    assert "`verbose: true`" in hooks.PRE_COMMIT_DOC

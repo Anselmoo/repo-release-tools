@@ -215,7 +215,8 @@ git config merge.rrt-tree-lock.driver "uvx --from repo-release-tools rrt-hooks l
 renames. Each undeclared file gets the command that declares or removes it. The
 hook is advisory, even with `board_strict` set: it diffs the index and passes
 `--no-strict --allow-unreachable-base`. A clone without `origin` warns and the commit
-goes on. Invalid config or a git failure still fails the hook:
+goes on. Invalid config or a git failure still fails the hook. The hook always passes,
+so the manifest sets `verbose: true`. Without it pre-commit hides the board on success:
 
 ```yaml
 repos:
@@ -226,6 +227,8 @@ repos:
 ```
 
 For a hard gate run `rrt-hooks tree-board --strict`, or use the `check-tree-board` action input.
+Lefthook prints a command's output by default, so a `run: rrt-hooks tree-board --staged
+--no-strict --allow-unreachable-base` command needs no extra key.
 
 ### Architecture check
 

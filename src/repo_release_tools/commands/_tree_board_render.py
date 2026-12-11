@@ -260,8 +260,12 @@ def render_board_markdown(board: Board, *, compact: bool = True) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _text_row(row: BoardRow, printer: DryRunPrinter) -> None:
-    """Print one board row, then the fix and hint lines of a failing row."""
+def _text_row(row: BoardRow, printer: DryRunPrinter, shown_fixes: set[str]) -> None:
+    """Print one board row, then the fix and hint lines of a failing row.
+
+    A primary fix that an earlier row of the group already printed, such as
+    one folder declaration shared by several arrivals, is not repeated.
+    """
     detail = oneline(row.path)
     if row.from_path is not None:
         detail = f"{oneline(row.from_path)} {GLYPHS.arrow.right} {detail}"
@@ -271,6 +275,10 @@ def _text_row(row: BoardRow, printer: DryRunPrinter) -> None:
         detail += f"  {oneline(row.purpose)}"
     printer.line(detail, ok=row.allowed, indent=2)
     fixes = [oneline(fix.command) for fix in (row.fix, row.alt_fix) if fix is not None]
+    if row.fix is not None and row.fix.command in shown_fixes:
+        fixes[0] = "same fix as above"
+    elif row.fix is not None:
+        shown_fixes.add(row.fix.command)
     if fixes:
         printer.action("  or  ".join(fixes), indent=4)
     if row.hint:
@@ -285,8 +293,9 @@ def _text_group(group: BoardGroup, rows: list[BoardRow], printer: DryRunPrinter)
         return
     for gate, gate_rows in groupby(rows, key=lambda row: row.gate):
         printer.meta("gate", oneline(gate))
+        shown_fixes: set[str] = set()
         for row in gate_rows:
-            _text_row(row, printer)
+            _text_row(row, printer, shown_fixes)
 
 
 def render_board_text(board: Board, printer: DryRunPrinter, *, advisory: bool = False) -> None:

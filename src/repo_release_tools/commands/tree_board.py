@@ -2,8 +2,10 @@
 
 `rrt tree declare <path> "<purpose>"` records one root file or folder in
 `.rrt/gates.toml`. The file is hash-ordered and written atomically, only when
-its content changes, so two branches that declare different paths merge
-cleanly. A path inside the architecture root is refused, because the
+its content changes. Hash order reduces merge conflicts, but concurrent
+declarations can still conflict, especially while the file is small or when two
+branches create it. `rrt git catch-up --apply` resolves such a conflict with a
+union. A path inside the architecture root is refused, because the
 architecture model decides there.
 
 `rrt tree board` compares the working tree with a base commit and lists what
@@ -234,7 +236,7 @@ def _error_board(message: str, *, strict: bool) -> Board:
 def _new_directories(
     repo_root: Path, base_sha: str, entries: Sequence[DiffEntry]
 ) -> frozenset[str]:
-    """Return the parent directories of arrivals that do not exist at *base_sha*.
+    """Return the directories holding arrivals, and their ancestors, that do not exist at *base_sha*.
 
     Args:
         repo_root: Repository root.
@@ -244,13 +246,14 @@ def _new_directories(
     Raises:
         RuntimeError: When git cannot list the directories of *base_sha*.
     """
-    parents = {
-        posixpath.dirname(entry.path)
-        for entry in entries
-        if entry.change in ("added", "copied", "renamed")
-    }
-    parents.discard("")
-    return frozenset(parents - git.existing_directories(repo_root, base_sha, parents))
+    candidates: set[str] = set()
+    for entry in entries:
+        if entry.change in ("added", "copied", "renamed"):
+            parent = posixpath.dirname(entry.path)
+            while parent:
+                candidates.add(parent)
+                parent = posixpath.dirname(parent)
+    return frozenset(candidates - git.existing_directories(repo_root, base_sha, candidates))
 
 
 def _diff_entries(repo_root: Path, base_sha: str, *, staged: bool) -> list[DiffEntry]:

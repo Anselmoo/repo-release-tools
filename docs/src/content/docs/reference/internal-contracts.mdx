@@ -67,9 +67,10 @@ by having no lock at all. `docs.lock.toml`, `health.lock.toml`,
 phase.
 
 `gates.toml` follows rules 1, 3 and 4. Rules 2, 5 and 6 do not apply, because
-it is declared data and no writer can rebuild it. A merge of two branches
-that declare different paths needs no help. `rrt git catch-up` takes the
-union of both sides. When both branches declare the same path with different
+it is declared data and no writer can rebuild it. Hash order reduces
+conflicts, but two branches that declare at once can still conflict. That is
+likely while the file is small, and certain when both branches create it.
+`rrt git catch-up --apply` takes the union of both sides. When both branches declare the same path with different
 purposes, it refuses the merge and names the path. It never picks a side.
 
 Local merges can use `rrt-hooks lock-merge` as an optional merge driver for

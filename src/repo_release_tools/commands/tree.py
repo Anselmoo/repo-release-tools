@@ -74,6 +74,11 @@ under `(unconfigured)`, and a hint says so.
 Declare each new root file once. `rrt tree declare PATH PURPOSE` writes the
 declaration into `.rrt/gates.toml`. Add `--dry-run` to preview it.
 
+A new folder outside every gate is declared once as a folder, such as
+`rrt tree declare scripts/ "<purpose>"`. Every arrival under it shares that one fix.
+A new file in a folder that already existed is declared by itself.
+A failing rename offers `git mv` back to the old path first.
+
 The board is advisory and exits 0 unless you ask for more. `--strict` or
 `board_strict = true` exits 1 on undeclared or forbidden files. `--no-strict`
 overrides the config. The `status` is `ok`, `undeclared`, `forbidden-gate`,
@@ -169,13 +174,17 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
 - On drift, `--check` prints a `Fix:` line naming the repair command and the
     files it rewrites. With `--json`, stdout carries one JSON object instead.
 - `rrt tree declare PATH PURPOSE` records one root file or folder in
-    `.rrt/gates.toml`. A folder ends in `/`. The file is hash-ordered, so two
-    branches that declare different paths merge cleanly.
+    `.rrt/gates.toml`. A folder ends in `/`. Lines are hash-ordered to reduce
+    conflicts, but two branches that declare at once can still conflict. That
+    is likely while the file is small, and certain when both branches create
+    it. `rrt git catch-up --apply` resolves such a conflict with a union.
 - `declare` refuses a path inside the architecture root. Declare units in
     `[tool.rrt.architecture]` instead.
 - `rrt tree board` lists what the branch brings in against a base commit. The
     base comes from `--base`, then the GitLab and GitHub pull-request variables,
-    then the merge-base with the remote default branch.
+    then the merge-base with the remote default branch. On GitLab,
+    `CI_MERGE_REQUEST_TARGET_BRANCH_SHA` comes first, because only merged-results
+    and merge-train pipelines set it. `CI_MERGE_REQUEST_DIFF_BASE_SHA` follows.
 - If the first base source cannot be resolved, the board reports
     `base-unreachable` and exits 1. It never falls back to another base.
     Fetch more history, or pass `--allow-unreachable-base` in an advisory hook.
@@ -183,10 +192,11 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     checks only root files. Every other path is allowed under `(unconfigured)`,
     and a hint says so. It is not a problem and does not change `ok`.
 - The base follows `primary_remote`, not a fixed `origin`.
-- `--json` with `--markdown` is a usage error: exit 2 and nothing on stdout.
+- `--json` with `--markdown` is a usage error and prints nothing on stdout.
 - `rrt tree board` is advisory and exits 0 by default. `--strict` or
     `[tool.rrt.tree].board_strict` makes violations exit 1, and `--no-strict`
-    overrides the config. Exit codes are only 0 and 1.
+    overrides the config. rrt itself exits only 0 or 1. Only an argparse usage
+    error, such as `--json` with `--markdown`, exits 2.
 - With `--json` the `status` field names the cause: `ok`, `undeclared`,
     `forbidden-gate`, `base-unreachable` or `error`. With `--markdown`, stdout holds
     only the note. Human lines go to stderr in both modes.
@@ -200,7 +210,7 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     `fetch-depth: 0`, or the board reports `base-unreachable`.
 - A name that is not valid UTF-8 cannot be declared. The board shows it
     escaped and offers only `git rm`.
-- New in this release: `rrt tree board` lists what a branch adds, removes and
+- Adopting the arrivals board: `rrt tree board` lists what a branch adds, removes and
     renames, and checks each new file against its gate. It is advisory unless you
     pass --strict or set [tool.rrt.tree].board_strict = true. Declare the folders
     outside your architecture root as gates, for example

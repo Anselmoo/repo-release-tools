@@ -25,7 +25,12 @@ _CONFIG = (
     '[project]\nname = "example"\nversion = "0.1.0"\n\n[tool.rrt]\n\n'
     '[[tool.rrt.version_targets]]\npath = "pyproject.toml"\nkind = "pep621"\n'
 )
-_BASE_ENV = ("CI_MERGE_REQUEST_DIFF_BASE_SHA", "GITHUB_BASE_SHA", "GITHUB_EVENT_PATH")
+_BASE_ENV = (
+    "CI_MERGE_REQUEST_TARGET_BRANCH_SHA",
+    "CI_MERGE_REQUEST_DIFF_BASE_SHA",
+    "GITHUB_BASE_SHA",
+    "GITHUB_EVENT_PATH",
+)
 
 
 class _CaptureMCP:

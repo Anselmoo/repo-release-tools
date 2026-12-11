@@ -764,3 +764,90 @@ def test_advisory_text_prints_the_failure_as_a_warning(
     out = capsys.readouterr().out
     assert f"{GLYPHS.bullet.warning} no base" in out
     assert str(GLYPHS.bullet.error) not in out
+
+
+FOLDER_FIX = CheckFix('rrt tree declare scripts2/ "<purpose>"', (".rrt/gates.toml",))
+
+
+def test_arrivals_in_a_new_folder_share_one_folder_declaration(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    board = make_board(
+        [
+            DiffEntry("added", "scripts2/run.sh"),
+            DiffEntry("added", "scripts2/sub/lint.sh"),
+            DiffEntry("added", "scripts2/build.sh"),
+        ],
+        new_dirs=frozenset({"scripts2", "scripts2/sub"}),
+    )
+
+    assert [row.fix for row in board.rows] == [FOLDER_FIX] * 3
+    assert board.rows[0].alt_fix == CheckFix("git rm -- scripts2/build.sh", ("scripts2/build.sh",))
+    text = text_of(board, capsys)
+    assert text.count('rrt tree declare scripts2/ "<purpose>"') == 1
+    assert text.count("same fix as above") == 2
+    assert "rrt tree declare scripts2/run.sh" not in text
+    assert text.count("git rm -- scripts2/") == 3
+    markdown = render_board_markdown(board)
+    assert markdown.count('`rrt tree declare scripts2/ "<purpose>"`') >= 3
+    payload = board_to_json(board)
+    assert {row["fix"]["command"] for row in payload["rows"]} == {FOLDER_FIX.command}
+
+
+def test_a_new_file_in_an_existing_ungated_folder_is_declared_by_itself() -> None:
+    board = make_board(
+        [DiffEntry("added", "stray/a.py")], new_dirs=frozenset({"unrelated", "stray/deep"})
+    )
+
+    row = board.rows[0]
+    assert row.fix == CheckFix('rrt tree declare stray/a.py "<purpose>"', (".rrt/gates.toml",))
+    assert row.alt_fix == CheckFix("git rm -- stray/a.py", ("stray/a.py",))
+
+
+def test_a_new_folder_fix_quotes_the_folder_name() -> None:
+    board = make_board([DiffEntry("added", "my dir/a.py")], new_dirs=frozenset({"my dir"}))
+
+    assert board.rows[0].fix == CheckFix(
+        "rrt tree declare 'my dir/' \"<purpose>\"", (".rrt/gates.toml",)
+    )
+
+
+def test_a_failing_rename_is_undone_with_git_mv() -> None:
+    board = make_board([DiffEntry("renamed", "NOTES.md", "tests/notes.md", 100)])
+
+    row = board.rows[0]
+    assert row.group == "gate-change" and not row.allowed
+    assert row.fix == CheckFix("git mv -- NOTES.md tests/notes.md", ("tests/notes.md", "NOTES.md"))
+    assert row.alt_fix == CheckFix('rrt tree declare NOTES.md "<purpose>"', (".rrt/gates.toml",))
+
+
+def test_a_misplaced_rename_keeps_shell_quoting_in_git_mv() -> None:
+    board = make_board([DiffEntry("renamed", "new dir/b c.py", "tests/b c.py", 90)])
+
+    assert board.rows[0].fix is not None
+    assert board.rows[0].fix.command == "git mv -- 'new dir/b c.py' 'tests/b c.py'"
+
+
+def test_a_forbidden_rename_is_undone_and_not_declarable() -> None:
+    from repo_release_tools.config.arch_config import _load_architecture_config
+
+    arch = _load_architecture_config(
+        {"root": "src/acme", "top_level_files": [], "layers": [], "units": [{"name": "core"}]}
+    )
+    board = make_board(
+        [DiffEntry("renamed", "src/acme/stray/mod.py", "tools/mod.py", 90)],
+        policy=make_policy(arch=arch),
+    )
+
+    row = board.rows[0]
+    assert row.fix == CheckFix(
+        "git mv -- src/acme/stray/mod.py tools/mod.py", ("tools/mod.py", "src/acme/stray/mod.py")
+    )
+    assert row.alt_fix is None
+
+
+def test_a_failing_rename_with_a_non_utf8_name_falls_back_to_git_rm() -> None:
+    board = make_board([DiffEntry("renamed", f"{SURROGATE}", "tests/old.md", 90)])
+
+    assert board.rows[0].fix is not None
+    assert board.rows[0].fix.command.startswith("git rm --")

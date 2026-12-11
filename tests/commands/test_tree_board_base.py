@@ -89,6 +89,64 @@ def test_gitlab_env_used_when_set(scenario: Scenario) -> None:
     assert result.sha == scenario.fork_point
 
 
+def _merged_results_head(scenario: Scenario) -> str:
+    """Advance the target branch, then make HEAD a merge commit on top of its tip."""
+    tip = scenario.advance_default()
+    _git(scenario.work, "merge", "-q", "--no-ff", "-m", "merged results", "origin/main")
+    return tip
+
+
+def test_gitlab_target_branch_sha_wins_over_diff_base_in_merged_results(
+    scenario: Scenario,
+) -> None:
+    tip = _merged_results_head(scenario)
+    env = {
+        "CI_MERGE_REQUEST_TARGET_BRANCH_SHA": tip,
+        "CI_MERGE_REQUEST_DIFF_BASE_SHA": scenario.fork_point,
+    }
+
+    result = resolve_base(scenario.work, flag=None, env=env)
+
+    assert result.source == "gitlab-mr"
+    assert result.sha == tip
+    assert result.error is None
+
+
+def test_gitlab_diff_base_is_used_when_only_it_is_set(scenario: Scenario) -> None:
+    _merged_results_head(scenario)
+    env = {"CI_MERGE_REQUEST_DIFF_BASE_SHA": scenario.fork_point}
+
+    result = resolve_base(scenario.work, flag=None, env=env)
+
+    assert (result.source, result.sha) == ("gitlab-mr", scenario.fork_point)
+
+
+def test_gitlab_empty_target_branch_sha_falls_to_diff_base(scenario: Scenario) -> None:
+    env = {
+        "CI_MERGE_REQUEST_TARGET_BRANCH_SHA": "  ",
+        "CI_MERGE_REQUEST_DIFF_BASE_SHA": scenario.fork_point,
+    }
+
+    assert resolve_base(scenario.work, flag=None, env=env).sha == scenario.fork_point
+
+
+def test_gitlab_unresolvable_target_branch_sha_never_falls_through(
+    scenario: Scenario,
+) -> None:
+    env = {
+        "CI_MERGE_REQUEST_TARGET_BRANCH_SHA": "0" * 40,
+        "CI_MERGE_REQUEST_DIFF_BASE_SHA": scenario.fork_point,
+    }
+
+    result = resolve_base(scenario.work, flag=None, env=env)
+
+    assert result.reachable is False
+    assert result.source == "gitlab-mr"
+    assert result.error is not None
+    assert "CI_MERGE_REQUEST_TARGET_BRANCH_SHA" in result.error
+    assert "CI_MERGE_REQUEST_DIFF_BASE_SHA" not in result.error
+
+
 def test_gitlab_wins_over_github(scenario: Scenario) -> None:
     env = {
         "CI_MERGE_REQUEST_DIFF_BASE_SHA": scenario.fork_point,
@@ -288,7 +346,10 @@ def test_option_like_remote_is_unreachable_without_running_git(
     assert "--output=x" in result.error
 
 
-@pytest.mark.parametrize("name", ["CI_MERGE_REQUEST_DIFF_BASE_SHA", "GITHUB_BASE_SHA"])
+@pytest.mark.parametrize(
+    "name",
+    ["CI_MERGE_REQUEST_TARGET_BRANCH_SHA", "CI_MERGE_REQUEST_DIFF_BASE_SHA", "GITHUB_BASE_SHA"],
+)
 def test_ci_variable_with_trailing_newline_is_stripped(scenario: Scenario, name: str) -> None:
     result = resolve_base(scenario.work, flag=None, env={name: f"{scenario.fork_point}\n"})
 

@@ -39,6 +39,7 @@ _CONFIG = (
 )
 _UNTRACKED_ONE = "1 untracked file: declare, ignore or delete"
 _BASE_ENV = (
+    "CI_MERGE_REQUEST_TARGET_BRANCH_SHA",
     "CI_MERGE_REQUEST_DIFF_BASE_SHA",
     "GITHUB_BASE_SHA",
     "GITHUB_EVENT_PATH",
@@ -199,6 +200,44 @@ def test_strict_undeclared_root_file_fails_in_text_and_json(
         "touches": [".rrt/gates.toml"],
     }
     assert row["alt_fix"] == {"command": "git rm -- NOTES.md", "touches": ["NOTES.md"]}
+
+
+def test_new_folder_with_several_files_gets_one_folder_declaration(
+    repo: Path, base: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(repo, "scripts/run.sh")
+    _write(repo, "scripts/ci/lint.sh")
+    _commit_all(repo, "scripts")
+
+    assert _run("--base", base, "--strict", "--json") == 1
+    rows = _rows(_json(capsys))
+
+    assert {row["path"] for row in rows} == {"scripts/run.sh", "scripts/ci/lint.sh"}
+    for row in rows:
+        assert row["fix"] == {
+            "command": 'rrt tree declare scripts/ "<purpose>"',
+            "touches": [".rrt/gates.toml"],
+        }
+        assert row["alt_fix"]["command"] == f"git rm -- {row['path']}"
+    assert _run("--base", base, "--strict") == 1
+    text = capsys.readouterr().out
+    assert text.count('rrt tree declare scripts/ "<purpose>"') == 1
+
+
+def test_new_file_in_an_existing_ungated_folder_is_declared_as_a_file(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(repo, "tools/old.sh")
+    base_sha = _commit_all(repo, "tools")
+    _git(repo, "switch", "-q", "-c", "feat/tools")
+    _write(repo, "tools/new.sh")
+    _commit_all(repo, "more tools")
+
+    assert _run("--base", base_sha, "--json") == 0
+    (row,) = _rows(_json(capsys))
+
+    assert row["path"] == "tools/new.sh"
+    assert row["fix"]["command"] == 'rrt tree declare tools/new.sh "<purpose>"'
 
 
 def test_advisory_default_exits_zero_with_same_rows(

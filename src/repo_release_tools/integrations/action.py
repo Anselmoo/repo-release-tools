@@ -162,6 +162,12 @@ the note yourself. The snippet posts a new note on each run. A tool can find an
 earlier note by its first line, which starts with `rrt board:`. Set `GIT_DEPTH`
 to `0` for the same reason as above.
 
+The board picks its base from the CI variables. On GitLab it prefers
+`CI_MERGE_REQUEST_TARGET_BRANCH_SHA`, which only merged-results and merge-train
+pipelines set. Otherwise it uses `CI_MERGE_REQUEST_DIFF_BASE_SHA`. If the chosen
+variable is set but its commit is missing, the board reports `base-unreachable`
+and never tries the next source.
+
 ```yaml
 tree-board:
   rules:

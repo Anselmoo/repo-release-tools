@@ -43,7 +43,7 @@ from typing import Literal
 
 from repo_release_tools.architecture.core import arch_root_prefix, classify_arch_entry
 from repo_release_tools.commands._check_fix import CheckFix
-from repo_release_tools.commands.docs_map import _SOURCE_EXTENSIONS
+from repo_release_tools.commands.docs_map import SOURCE_EXTENSIONS
 from repo_release_tools.commands.git_inspect import collect_generated_paths
 from repo_release_tools.config import (
     ArchitectureConfig,
@@ -63,6 +63,7 @@ from repo_release_tools.workflow.git import ChangeKind, DiffEntry
 
 BaseSource = Literal["flag", "gitlab-mr", "github-pr", "merge-base"]
 
+_GITLAB_TARGET_VAR = "CI_MERGE_REQUEST_TARGET_BRANCH_SHA"
 _GITLAB_VAR = "CI_MERGE_REQUEST_DIFF_BASE_SHA"
 _GITHUB_VAR = "GITHUB_BASE_SHA"
 _GITHUB_EVENT_VAR = "GITHUB_EVENT_PATH"
@@ -122,9 +123,12 @@ def _explicit_source(
     """Return ``(source, candidate, label)`` for the first explicit source set, else ``None``."""
     if flag:
         return "flag", flag, "--base"
-    gitlab = env.get(_GITLAB_VAR, "").strip()
-    if gitlab:
-        return "gitlab-mr", gitlab, _GITLAB_VAR
+    # GitLab sets the target sha only in merged-results and merge-train
+    # pipelines, where the diff base would also list other merge requests.
+    for name in (_GITLAB_TARGET_VAR, _GITLAB_VAR):
+        gitlab = env.get(name, "").strip()
+        if gitlab:
+            return "gitlab-mr", gitlab, name
     github = env.get(_GITHUB_VAR, "").strip()
     if github:
         return "github-pr", github, _GITHUB_VAR
@@ -593,31 +597,60 @@ def _is_utf8(path: str) -> bool:
     return True
 
 
-def _fixes_for(
-    path: str, verdict: GateVerdict
-) -> tuple[CheckFix | None, CheckFix | None, str | None]:
-    """Return ``(fix, alt_fix, hint)`` for a classified *path*.
+def _shallowest_new_dir(path: str, new_dirs: frozenset[str]) -> str | None:
+    """Return the shallowest ancestor directory of *path* that is new on the branch, or ``None``."""
+    parts = path.split("/")[:-1]
+    for depth in range(1, len(parts) + 1):
+        candidate = "/".join(parts[:depth])
+        if candidate in new_dirs:
+            return candidate
+    return None
 
-    An allowed path needs none. An architecture violation, or a name that
-    cannot be declared, gets only ``git rm``. Anything else may be declared
-    or removed. Commands quote the displayed path, so they never raise.
+
+def _fixes_for(
+    entry: DiffEntry, verdict: GateVerdict, new_dirs: frozenset[str] = frozenset()
+) -> tuple[CheckFix | None, CheckFix | None, str | None]:
+    """Return ``(fix, alt_fix, hint)`` for a classified diff *entry*.
+
+    An allowed path needs none. A failing rename is best undone, so its fix
+    is ``git mv`` back to the old path, and a declaration is the alternative
+    unless the architecture forbids it. Otherwise an architecture violation,
+    or a name that cannot be declared, gets only ``git rm``. An outside-gates
+    path inside a directory that is new on this branch declares the
+    shallowest such directory once, so every arrival under it shares one fix.
+    Any other path is declared by itself. ``git rm`` is the alternative.
+    Commands quote the displayed path, so they never raise.
     """
+    path = entry.path
     if verdict.allowed:
         return None, None, verdict.hint
     shown = display_path(path)
     remove = CheckFix(f"git rm -- {shlex.quote(shown)}", (shown,))
+    undo: CheckFix | None = None
+    origin = entry.from_path
+    if entry.change == "renamed" and origin is not None and _is_utf8(origin) and _is_utf8(path):
+        old = display_path(origin)
+        undo = CheckFix(f"git mv -- {shlex.quote(shown)} {shlex.quote(old)}", (old, shown))
     if verdict.reason in FORBIDDEN_REASONS:
-        return remove, None, verdict.hint
+        return undo or remove, None, verdict.hint
     if not _is_utf8(path):
         return remove, None, _non_utf8_hint(path)
+    target = shown
+    folder = _shallowest_new_dir(path, new_dirs) if verdict.reason == "outside-gates" else None
+    if folder is not None:
+        target = f"{display_path(folder)}/"
     declare = CheckFix(
-        f'rrt tree declare {shlex.quote(shown)} "<purpose>"',
+        f'rrt tree declare {shlex.quote(target)} "<purpose>"',
         (".rrt/gates.toml",),
     )
+    if undo is not None:
+        return undo, declare, verdict.hint
     return declare, remove, verdict.hint
 
 
-def _row_for_entry(entry: DiffEntry, policy: GatePolicy) -> BoardRow | None:
+def _row_for_entry(
+    entry: DiffEntry, policy: GatePolicy, new_dirs: frozenset[str] = frozenset()
+) -> BoardRow | None:
     """Return the board row for one diff entry, or ``None`` when it has none.
 
     Generated paths always list as regenerated. Otherwise an added or copied
@@ -637,7 +670,7 @@ def _row_for_entry(entry: DiffEntry, policy: GatePolicy) -> BoardRow | None:
         verdict = GateVerdict(verdict.gate, True, "departure", None, None)
     else:
         return None
-    fix, alt_fix, hint = _fixes_for(entry.path, verdict)
+    fix, alt_fix, hint = _fixes_for(entry, verdict, new_dirs)
     return BoardRow(
         group,
         entry.path,
@@ -689,7 +722,7 @@ def _new_dir_rows(
     arrived: dict[str, str] = {}
     for entry in entries:
         if entry.change in ("added", "copied", "renamed"):
-            if PurePosixPath(entry.path).suffix in _SOURCE_EXTENSIONS:
+            if PurePosixPath(entry.path).suffix in SOURCE_EXTENSIONS:
                 arrived.setdefault(posixpath.dirname(entry.path), entry.path)
     rows: list[BoardRow] = []
     for directory in sorted(new_dirs):
@@ -747,7 +780,9 @@ def build_board(
         ``hint``. Each new directory that is a docs-map
         target without a purpose adds a ``purpose-missing`` arrival.
     """
-    rows = [row for entry in entries if (row := _row_for_entry(entry, policy)) is not None]
+    rows = [
+        row for entry in entries if (row := _row_for_entry(entry, policy, new_dirs)) is not None
+    ]
     rows.extend(_new_dir_rows(new_dirs, entries, policy))
     rows.sort(key=lambda row: (GROUP_ORDER.index(row.group), row.gate, row.path))
     hint = None if policy.configured else UNCONFIGURED_HINT
