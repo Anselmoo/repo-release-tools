@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 import os
 import re
@@ -114,13 +113,17 @@ def _max_auto_refresh_drop_pct() -> float:
 
 
 def _write_baseline(baseline_file: Path, coverage_pct: float) -> None:
-    baseline_file.parent.mkdir(parents=True, exist_ok=True)
+    """Write the baseline only when its content changes, so unchanged coverage causes no churn."""
     payload = {
         "baseline_pct": round(coverage_pct, 2),
         "source": "auto-refresh from coverage.xml",
-        "captured_at": dt.date.today().isoformat(),
     }
-    baseline_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    text = json.dumps(payload, indent=2) + "\n"
+    with suppress(OSError):
+        if baseline_file.read_text(encoding="utf-8") == text:
+            return
+    baseline_file.parent.mkdir(parents=True, exist_ok=True)
+    baseline_file.write_text(text, encoding="utf-8")
 
 
 def main() -> int:
