@@ -15,6 +15,7 @@ from repo_release_tools.state import (
     GATES_SCHEMA,
     gates_path,
     merge_gates,
+    parse_gates,
     read_gates,
     render_gates,
     tree_lock_sort_key,
@@ -158,3 +159,18 @@ def test_gates_file_has_no_timestamps() -> None:
     text = render_gates({"NOTES.md": "Notes", "scripts/": "Helpers"})
     assert "generated_at" not in text
     assert not re.search(r"\d{4}-\d{2}-\d{2}", text)
+
+
+def test_parse_gates_reads_bytes_like_read_gates() -> None:
+    raw = render_gates({"NOTES.md": "Notes"}).encode()
+    assert parse_gates(raw) == {"NOTES.md": "Notes"}
+    assert parse_gates(b"") == {}
+
+
+def test_parse_gates_names_the_source_and_rejects_bad_input() -> None:
+    with pytest.raises(ValueError, match=r"blob: \[exceptions\] must map"):
+        parse_gates(b"[exceptions]\nx = 1\n", "blob")
+    with pytest.raises(ValueError):
+        parse_gates(b"not = [toml")
+    with pytest.raises(ValueError):
+        parse_gates(b"\xff")

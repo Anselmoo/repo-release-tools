@@ -497,9 +497,31 @@ def read_gates(path: Path) -> dict[str, str]:
             :class:`UnicodeDecodeError`, both ``ValueError`` subclasses, report
             an unreadable file such as one holding merge conflict markers.
     """
-    table = read_lock(path).get("exceptions", {})
+    return _exceptions_of(read_lock(path), path)
+
+
+def parse_gates(raw: bytes, source: str = "gates") -> dict[str, str]:
+    """Parse the declared exceptions from the bytes of an exceptions file.
+
+    Args:
+        raw: Content of the file, for example a blob read out of git.
+        source: Name used in error messages.
+
+    Returns:
+        Declared path mapped to purpose. Empty content gives ``{}``.
+
+    Raises:
+        ValueError: As for :func:`read_gates`, including invalid UTF-8 and
+            invalid TOML.
+    """
+    return _exceptions_of(tomllib.loads(raw.decode("utf-8")), source)
+
+
+def _exceptions_of(data: Mapping[str, Any], source: object) -> dict[str, str]:
+    """Return the ``[exceptions]`` table of *data*, or raise when it is malformed."""
+    table = data.get("exceptions", {})
     if not isinstance(table, dict) or not all(isinstance(value, str) for value in table.values()):
-        raise ValueError(f"{path}: [exceptions] must map each path to a purpose string")
+        raise ValueError(f"{source}: [exceptions] must map each path to a purpose string")
     return dict(table)
 
 

@@ -414,7 +414,7 @@ Arguments
   purge-cache           Expire reflogs and run git garbage collection.
   publish-snapshot      Force-push a single-commit snapshot of tracked content to a secondary remote.
   land                  Fast-forward a branch onto its target, remove its worktree and delete it.
-  catch-up              Preview merging the default branch into this branch and regenerating rrt files.
+  catch-up              Merge the default branch into this branch and regenerate rrt files (preview by default).
   backport-from-target  List commits pending backport from a publish-snapshot target.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -920,7 +920,7 @@ Examples
 ```text
 Usage:  rrt git catch-up [OPTIONS]
 
-Preview merging the default branch into the current branch. rrt-owned files that conflict are regenerated inside the merge; a conflict in any other file is refused. A merge or rebase already in progress and a dirty worktree are refused before anything changes. Never pushes.
+Merge the default branch into the current branch. Without --apply this only previews. rrt-owned files that conflict are regenerated inside the merge commit; a conflict in any other file is refused and the merge is aborted. A merge or rebase already in progress and a dirty worktree are refused before anything changes. Never pushes and never rebases.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Arguments
@@ -931,7 +931,7 @@ Options
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   -h, --help  Show this message and exit.
   --base REF  Ref to merge in (default: <primary_remote>/<default branch>).
-  --apply     Perform the merge instead of previewing it.
+  --apply     Perform the merge and commit it instead of previewing.
   --no-fetch  Do not fetch the base first; plan against the local copy.
   --json      Emit one JSON object with the result and the fix command (for agents and CI).
 
@@ -939,6 +939,7 @@ Options
 Examples
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   $ rrt git catch-up
+  $ rrt git catch-up --apply
   $ rrt git catch-up --base origin/develop --no-fetch
   $ rrt git catch-up --json
 ```

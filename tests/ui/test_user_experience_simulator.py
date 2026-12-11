@@ -685,6 +685,30 @@ class TestDryRunPrinter:
         assert "plain output" in out
 
 
+class TestCompletion:
+    """Verify DryRunPrinter.completion prints only the dry-run completion line."""
+
+    def test_dry_run_prints_the_completion_line_alone(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        DryRunPrinter(dry_run=True).completion()
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 1
+        assert "[dry-run] complete" in lines[0]
+        assert lines[0].endswith("no changes made")
+
+    def test_live_run_prints_nothing(self, capsys: pytest.CaptureFixture[str]) -> None:
+        DryRunPrinter(dry_run=False).completion()
+        assert capsys.readouterr().out == ""
+
+    def test_footer_ends_with_the_same_line(self, capsys: pytest.CaptureFixture[str]) -> None:
+        p = DryRunPrinter(dry_run=True)
+        p.completion()
+        alone = capsys.readouterr().out
+        p.footer("Done")
+        assert capsys.readouterr().out.endswith(alone)
+
+
 class TestFileEntry:
     """Verify DryRunPrinter.file_entry renders each kind with path and correct stream."""
 

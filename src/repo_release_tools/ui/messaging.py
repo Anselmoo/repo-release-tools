@@ -331,6 +331,14 @@ class DryRunPrinter(BasePrinter):
     def footer(self, message: str) -> None:
         """Print the command footer and, when dry_run=True, the completion line."""
         super().footer(message)
+        self.completion()
+
+    def completion(self) -> None:
+        """Print the dry-run completion line; print nothing when ``dry_run=False``.
+
+        :meth:`footer` calls it. A command that ends on a refusal instead of a
+        success footer calls it directly, so every dry run ends the same way.
+        """
         if self.dry_run:
             print(
                 _c_subtle(

@@ -8,9 +8,13 @@ so these tests drive git. Monkeypatching is limited to a git that lacks
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 import subprocess
+import sys
+import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,6 +36,7 @@ from repo_release_tools.commands.git_catch_up import (
     regenerators_for,
 )
 from repo_release_tools.config import MissingRrtConfigError, RrtConfig, load_config
+from repo_release_tools.state import read_gates, render_gates, tree_lock_sort_key
 from repo_release_tools.workflow import git
 
 _PYPROJECT = """\
@@ -403,11 +408,11 @@ def test_plan_separates_owned_conflicts_from_refused(rig: Rig) -> None:
 def test_plan_notes_when_prediction_is_unavailable(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(git_catch_up.git, "predict_merge_conflicts", lambda *a, **k: None)
+    monkeypatch.setattr(git_catch_up.git, "predict_merge", lambda *a, **k: None)
     plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=False))
     assert plan.predicted_conflicts is None
     assert plan.refused == []
-    assert plan.notes == ["conflict prediction unavailable (git < 2.38)"]
+    assert plan.notes == ["conflict prediction unavailable"]
 
 
 def test_plan_uses_the_configured_primary_remote(tmp_path: Path) -> None:
@@ -529,14 +534,26 @@ def test_many_dirty_files_are_summarised(rig: Rig) -> None:
 def test_gates_conflict_is_previewed_as_an_in_process_merge(
     rig: Rig, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    base = {"notes/": "notes"}
     (rig.work / ".rrt").mkdir()
     _commit(
-        rig.work, {".rrt/gates.toml": "base\n", ".rrt/docs.lock.toml": "base\n"}, "chore: gates"
+        rig.work,
+        {".rrt/gates.toml": render_gates(base), ".rrt/docs.lock.toml": "base\n"},
+        "chore: gates",
     )
     _git(rig.work, "push", "-q", "origin", "feat/x:main")
     _git(rig.other, "pull", "-q", "origin", "main")
-    rig.advance_origin({".rrt/gates.toml": "up\n", ".rrt/docs.lock.toml": "up\n"})
-    _commit(rig.work, {".rrt/gates.toml": "me\n", ".rrt/docs.lock.toml": "me\n"}, "chore: mine")
+    rig.advance_origin(
+        {
+            ".rrt/gates.toml": render_gates({**base, "scripts/": "tools"}),
+            ".rrt/docs.lock.toml": "up\n",
+        }
+    )
+    _commit(
+        rig.work,
+        {".rrt/gates.toml": render_gates({**base, "acme/": "demo"}), ".rrt/docs.lock.toml": "me\n"},
+        "chore: mine",
+    )
     assert cmd_catch_up(_args()) == 0
     out = capsys.readouterr().out
     assert "merge the exceptions of both sides: .rrt/gates.toml" in out
@@ -667,16 +684,16 @@ def test_json_lists_owned_conflicts_and_regenerated_paths(
 def test_json_reports_unavailable_prediction_as_a_warning(
     rig: Rig, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(git_catch_up.git, "predict_merge_conflicts", lambda *a, **k: None)
+    monkeypatch.setattr(git_catch_up.git, "predict_merge", lambda *a, **k: None)
     assert cmd_catch_up(_args("--json")) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["warnings"] == ["conflict prediction unavailable (git < 2.38)"]
+    assert payload["warnings"] == ["conflict prediction unavailable"]
 
 
 def test_text_preview_prints_the_unavailable_note(
     rig: Rig, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(git_catch_up.git, "predict_merge_conflicts", lambda *a, **k: None)
+    monkeypatch.setattr(git_catch_up.git, "predict_merge", lambda *a, **k: None)
     assert cmd_catch_up(_args()) == 0
     assert "conflict prediction unavailable" in capsys.readouterr().out
 
@@ -788,14 +805,900 @@ def test_a_local_base_is_not_fetched(rig: Rig, monkeypatch: pytest.MonkeyPatch) 
     assert not [cmd for cmd in seen if "fetch" in cmd]
 
 
-def test_apply_is_not_available_yet(rig: Rig) -> None:
-    before = _snapshot(rig.work)
-    with pytest.raises(NotImplementedError, match="--apply"):
-        cmd_catch_up(_args("--apply"))
-    assert _snapshot(rig.work) == before
-
-
 def test_catch_up_is_registered_with_its_flags() -> None:
     args = _args("--base", "origin/dev", "--no-fetch", "--json")
     assert (args.base, args.apply, args.no_fetch, args.json) == ("origin/dev", False, True, True)
     assert args.handler is cmd_catch_up
+
+
+# ---------------------------------------------------------------------------
+# Task 9: --apply
+# ---------------------------------------------------------------------------
+
+_APPLY_TOOLS = ("push", "rebase")
+
+
+def _rrt(root: Path, *argv: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run ``rrt <argv>`` in *root* with the interpreter of the test run."""
+    return subprocess.run(
+        [sys.executable, "-m", "repo_release_tools", *argv],
+        cwd=root,
+        check=check,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _parents(root: Path, rev: str = "HEAD") -> list[str]:
+    return _git(root, "rev-list", "--parents", "-n", "1", rev).split()[1:]
+
+
+def _merge_head(root: Path) -> Path:
+    return root / ".git" / "MERGE_HEAD"
+
+
+def _adjacent_pair(existing: list[str], prefix: str, suffix: str = "") -> tuple[str, str]:
+    """Return two new names that sort next to each other among *existing* by tree-lock key."""
+    ordered = sorted(existing, key=tree_lock_sort_key)
+
+    def slot(name: str) -> int:
+        return bisect.bisect(
+            [tree_lock_sort_key(item) for item in ordered], tree_lock_sort_key(name)
+        )
+
+    first = f"{prefix}0001{suffix}"
+    for number in range(2, 500):
+        second = f"{prefix}{number:04d}{suffix}"
+        if slot(second) == slot(first):
+            return first, second
+    raise AssertionError("no adjacent pair found")
+
+
+def _lock_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Rig:
+    """A rig whose ``main`` has a committed tree lock."""
+    built = _build_rig(tmp_path)
+    monkeypatch.chdir(built.work)
+    _rrt(built.work, "tree", "--snapshot")
+    _commit(built.work, {}, "chore: lock")
+    _git(built.work, "push", "-q", "origin", "feat/x:main")
+    _git(built.other, "pull", "-q", "origin", "main")
+    return built
+
+
+def _lock_paths(root: Path) -> list[str]:
+    data = tomllib.loads((root / ".rrt" / "tree.lock.toml").read_text(encoding="utf-8"))
+    paths: list[str] = data["snapshot"]["paths"]
+    return paths
+
+
+def _tree_lock_conflict(rig: Rig) -> tuple[str, str]:
+    """Add one file on each side so that both lock lines land in the same spot."""
+    ours, theirs = _adjacent_pair(_lock_paths(rig.work), "notes/")
+    (rig.other / "notes").mkdir(exist_ok=True)
+    _commit(rig.other, {theirs: "t\n"}, "feat: theirs")
+    _rrt(rig.other, "tree", "--snapshot")
+    _commit(rig.other, {}, "chore: theirs lock")
+    _git(rig.other, "push", "-q", "origin", "main")
+    _commit(rig.work, {ours: "o\n"}, "feat: ours")
+    _rrt(rig.work, "tree", "--snapshot")
+    _commit(rig.work, {}, "chore: ours lock")
+    _git(rig.work, "fetch", "-q", "origin")
+    assert git.predict_merge_conflicts(rig.work, "HEAD", "origin/main") == [".rrt/tree.lock.toml"]
+    return ours, theirs
+
+
+def test_clean_catch_up_creates_one_merge_commit(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    remote_before = _git(rig.origin, "rev-parse", "main")
+    head_before = _git(rig.work, "rev-parse", "HEAD")
+
+    assert cmd_catch_up(_args("--apply")) == 0
+
+    assert _parents(rig.work)[0] == head_before
+    assert len(_parents(rig.work)) == 2
+    assert _git(rig.work, "log", "-1", "--format=%s").startswith("Merge")
+    assert _git(rig.origin, "rev-parse", "main") == remote_before
+    assert _git(rig.work, "status", "--porcelain") == ""
+    assert not _merge_head(rig.work).exists()
+    assert "nothing pushed" in capsys.readouterr().out
+
+
+def test_tree_lock_conflict_is_regenerated_inside_the_merge_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig = _lock_rig(tmp_path, monkeypatch)
+    ours, theirs = _tree_lock_conflict(rig)
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["merged"] is True
+    assert payload["conflicts_resolved"] == [".rrt/tree.lock.toml"]
+    assert payload["regenerated"] == [".rrt/tree.lock.toml"]
+    assert payload["commit"] == _git(rig.work, "rev-parse", "HEAD")
+    assert ".rrt/tree.lock.toml" in _git(rig.work, "diff", "--name-only", "HEAD^1", "HEAD")
+    assert {ours, theirs} <= set(_lock_paths(rig.work))
+    assert _git(rig.work, "status", "--porcelain") == ""
+    assert _rrt(rig.work, "tree", "--check", "--strict", check=False).returncode == 0
+
+
+def test_tree_lock_that_only_the_base_has_is_regenerated(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (rig.other / "other.txt").write_text("o\n", encoding="utf-8")
+    _git(rig.other, "add", "other.txt")
+    _rrt(rig.other, "tree", "--snapshot")
+    _commit(rig.other, {}, "chore: theirs lock")
+    _git(rig.other, "push", "-q", "origin", "main")
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+
+    assert cmd_catch_up(_args()) == 0
+    assert "rrt tree --snapshot" in capsys.readouterr().out
+
+    assert cmd_catch_up(_args("--apply")) == 0
+    assert "mine.txt" in _lock_paths(rig.work)
+    assert "other.txt" in _lock_paths(rig.work)
+    assert _git(rig.work, "status", "--porcelain") == ""
+    assert _rrt(rig.work, "tree", "--check", "--strict", check=False).returncode == 0
+
+
+def test_non_rrt_conflict_refuses_and_aborts(rig: Rig, capsys: pytest.CaptureFixture[str]) -> None:
+    _readme_conflict(rig)
+    before = _snapshot(rig.work)
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["refused"] == ["README.md"]
+    assert payload["merged"] is False
+    assert payload["dry_run"] is False
+    assert payload["commit"] is None
+    assert not _merge_head(rig.work).exists()
+    assert _snapshot(rig.work) == before
+
+
+def test_refusal_in_text_mode_names_the_path_and_the_abort(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _readme_conflict(rig)
+    assert cmd_catch_up(_args("--apply")) == 1
+    captured = capsys.readouterr()
+    assert "README.md" in captured.out
+    assert "nothing was merged" in captured.err
+    assert "aborted" in captured.err
+
+
+def _gates_rig(rig: Rig) -> list[str]:
+    """Commit a gates file with one declared path on ``main`` and return its keys."""
+    (rig.work / ".rrt").mkdir()
+    base = {"notes/": "notes"}
+    _commit(rig.work, {".rrt/gates.toml": render_gates(base)}, "chore: gates")
+    _git(rig.work, "push", "-q", "origin", "feat/x:main")
+    _git(rig.other, "pull", "-q", "origin", "main")
+    return list(base)
+
+
+def test_gates_conflict_union_merged(rig: Rig, capsys: pytest.CaptureFixture[str]) -> None:
+    keys = _gates_rig(rig)
+    ours, theirs = _adjacent_pair(keys, "acme", "/")
+    rig.advance_origin({".rrt/gates.toml": render_gates({"notes/": "notes", theirs: "up"})})
+    _commit(
+        rig.work, {".rrt/gates.toml": render_gates({"notes/": "notes", ours: "me"})}, "chore: g"
+    )
+    _git(rig.work, "fetch", "-q", "origin")
+    assert git.predict_merge_conflicts(rig.work, "HEAD", "origin/main") == [".rrt/gates.toml"]
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["conflicts_resolved"] == [".rrt/gates.toml"]
+    assert payload["regenerated"] == []
+    assert read_gates(rig.work / ".rrt" / "gates.toml") == {
+        "notes/": "notes",
+        ours: "me",
+        theirs: "up",
+    }
+    assert len(_parents(rig.work)) == 2
+
+
+def _gates_purpose_conflict(rig: Rig) -> None:
+    _gates_rig(rig)
+    rig.advance_origin({".rrt/gates.toml": render_gates({"notes/": "up"})})
+    _commit(rig.work, {".rrt/gates.toml": render_gates({"notes/": "me"})}, "chore: g")
+
+
+def test_gates_conflicting_purpose_refused(rig: Rig, capsys: pytest.CaptureFixture[str]) -> None:
+    _gates_purpose_conflict(rig)
+    before = _snapshot(rig.work)
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+    assert json.loads(capsys.readouterr().out)["refused"] == [".rrt/gates.toml"]
+    assert not _merge_head(rig.work).exists()
+    assert _snapshot(rig.work) == before
+
+
+def _docs_map_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Rig:
+    """A rig whose ``main`` holds a generated purpose doc with a line of prose above it."""
+    built = _build_rig(tmp_path, _DOCS_MAP_CONFIG)
+    monkeypatch.chdir(built.work)
+    _commit(built.work, {"src/pkg/mod.py": '"""Mod."""\n'}, "feat: package")
+    _rrt(built.work, "docs", "map")
+    readme = built.work / "src" / "pkg" / "README.md"
+    _commit(
+        built.work,
+        {"src/pkg/README.md": "Intro: base\n\n" + readme.read_text("utf-8")},
+        "docs: map",
+    )
+    _git(built.work, "push", "-q", "origin", "feat/x:main")
+    _git(built.other, "pull", "-q", "origin", "main")
+    return built
+
+
+def _docs_map_anchor_conflict(rig: Rig) -> None:
+    _commit(rig.other, {"src/pkg/b.py": '"""B."""\n'}, "feat: b")
+    _rrt(rig.other, "docs", "map")
+    _commit(rig.other, {}, "docs: theirs map")
+    _git(rig.other, "push", "-q", "origin", "main")
+    _commit(rig.work, {"src/pkg/a.py": '"""A."""\n'}, "feat: a")
+    _rrt(rig.work, "docs", "map")
+    _commit(rig.work, {}, "docs: ours map")
+
+
+def _docs_map_prose_conflict(rig: Rig) -> None:
+    readme = "src/pkg/README.md"
+    for root, word in ((rig.other, "up"), (rig.work, "me")):
+        text = (root / readme).read_text(encoding="utf-8").replace("Intro: base", f"Intro: {word}")
+        _commit(root, {readme: text}, "docs: intro")
+    _git(rig.other, "push", "-q", "origin", "main")
+
+
+def test_docs_map_conflict_inside_anchor_regenerated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig = _docs_map_rig(tmp_path, monkeypatch)
+    _docs_map_anchor_conflict(rig)
+
+    assert cmd_catch_up(_args()) == 0
+    capsys.readouterr()
+    assert cmd_catch_up(_args("--apply", "--json")) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["conflicts_resolved"] == ["src/pkg/README.md"]
+    text = (rig.work / "src/pkg/README.md").read_text(encoding="utf-8")
+    assert "a.py" in text
+    assert "b.py" in text
+    assert "<<<<<<<" not in text
+    assert _git(rig.work, "status", "--porcelain") == ""
+    assert _rrt(rig.work, "docs", "map", "--check", check=False).returncode == 0
+
+
+def test_docs_map_conflict_in_prose_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig = _docs_map_rig(tmp_path, monkeypatch)
+    _docs_map_prose_conflict(rig)
+    before = _snapshot(rig.work)
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+    assert json.loads(capsys.readouterr().out)["refused"] == ["src/pkg/README.md"]
+    assert not _merge_head(rig.work).exists()
+    assert _snapshot(rig.work) == before
+
+
+@pytest.mark.parametrize("kind", ["gates", "docs-map"])
+def test_preview_and_apply_agree_on_a_refusal_the_owner_cannot_resolve(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if kind == "gates":
+        rig = _build_rig(tmp_path)
+        monkeypatch.chdir(rig.work)
+        _gates_purpose_conflict(rig)
+        path = ".rrt/gates.toml"
+    else:
+        rig = _docs_map_rig(tmp_path, monkeypatch)
+        _docs_map_prose_conflict(rig)
+        path = "src/pkg/README.md"
+
+    assert cmd_catch_up(_args("--json")) == 1
+    preview = json.loads(capsys.readouterr().out)
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+    applied = json.loads(capsys.readouterr().out)
+
+    assert preview["refused"] == applied["refused"] == [path]
+    assert preview["conflicts_resolved"] == []
+    assert preview["dry_run"] is True
+    assert applied["dry_run"] is False
+
+
+def test_preview_and_apply_agree_on_what_is_resolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig = _docs_map_rig(tmp_path, monkeypatch)
+    _docs_map_anchor_conflict(rig)
+    assert cmd_catch_up(_args("--json")) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert cmd_catch_up(_args("--apply", "--json")) == 0
+    applied = json.loads(capsys.readouterr().out)
+    assert preview["conflicts_resolved"] == applied["conflicts_resolved"]
+    assert preview["refused"] == applied["refused"] == []
+
+
+def test_generated_path_without_generator_takes_theirs_with_warning(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig.advance_origin({"gen/a.txt": "up\n"})
+    _commit(rig.work, {"gen/a.txt": "me\n"}, "docs: local")
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert (rig.work / "gen/a.txt").read_text(encoding="utf-8") == "up\n"
+    assert payload["warnings"] == [
+        "gen/a.txt: no generator configured; kept the default branch version"
+    ]
+    assert payload["conflicts_resolved"] == ["gen/a.txt"]
+    assert payload["regenerated"] == []
+
+
+def test_generated_path_with_a_generator_is_rebuilt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _PYPROJECT.replace(
+        '["python", "tools/gen_api.py"]', f'["{sys.executable}", "tools/gen_api.py"]'
+    )
+    rig = _build_rig(tmp_path, config)
+    monkeypatch.chdir(rig.work)
+    script = "from pathlib import Path\nPath('gen/api').mkdir(parents=True, exist_ok=True)\nPath('gen/api/x.txt').write_text('built\\n')\n"
+    _commit(rig.work, {"tools/gen_api.py": script, "gen/api/x.txt": "base\n"}, "chore: gen")
+    _git(rig.work, "push", "-q", "origin", "feat/x:main")
+    _git(rig.other, "pull", "-q", "origin", "main")
+    rig.advance_origin({"gen/api/x.txt": "up\n"})
+    _commit(rig.work, {"gen/api/x.txt": "me\n"}, "docs: local")
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert (rig.work / "gen/api/x.txt").read_text(encoding="utf-8") == "built\n"
+    assert payload["regenerated"] == ["gen/api/x.txt"]
+    assert payload["warnings"] == []
+    assert _git(rig.work, "status", "--porcelain") == ""
+
+
+def test_state_path_taken_from_the_base_is_warned_about(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (rig.work / ".rrt").mkdir()
+    _commit(rig.work, {".rrt/docs.lock.toml": "base\n"}, "chore: lock")
+    _git(rig.work, "push", "-q", "origin", "feat/x:main")
+    _git(rig.other, "pull", "-q", "origin", "main")
+    rig.advance_origin({".rrt/docs.lock.toml": "up\n"})
+    _commit(rig.work, {".rrt/docs.lock.toml": "me\n"}, "chore: mine")
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert (rig.work / ".rrt/docs.lock.toml").read_text(encoding="utf-8") == "up\n"
+    assert len(payload["warnings"]) == 1
+    assert payload["warnings"][0].startswith(".rrt/docs.lock.toml: ")
+
+
+def test_state_path_the_base_deleted_is_deleted(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (rig.work / ".rrt").mkdir()
+    _commit(rig.work, {".rrt/docs.lock.toml": "base\n"}, "chore: lock")
+    _git(rig.work, "push", "-q", "origin", "feat/x:main")
+    _git(rig.other, "pull", "-q", "origin", "main")
+    _git(rig.other, "rm", "-q", ".rrt/docs.lock.toml")
+    _git(rig.other, "commit", "-q", "-m", "chore: drop lock")
+    _git(rig.other, "push", "-q", "origin", "main")
+    _commit(rig.work, {".rrt/docs.lock.toml": "me\n"}, "chore: mine")
+
+    assert cmd_catch_up(_args("--apply")) == 0
+    capsys.readouterr()
+    assert not (rig.work / ".rrt/docs.lock.toml").exists()
+    assert _git(rig.work, "status", "--porcelain") == ""
+
+
+def test_regenerator_failure_aborts_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = _lock_rig(tmp_path, monkeypatch)
+    _tree_lock_conflict(rig)
+    before = _snapshot(rig.work)
+    plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=True))
+
+    outcome = git_catch_up.apply_catch_up(plan, runner=lambda argv, root: 1)
+
+    assert outcome.merged is False
+    assert outcome.error == "rrt tree --snapshot failed (exit 1)"
+    assert outcome.conflicts_resolved == []
+    assert not _merge_head(rig.work).exists()
+    assert _snapshot(rig.work) == before
+
+
+def test_abort_restores_files_a_writer_touched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _lock_rig(tmp_path, monkeypatch)
+    (rig.work / ".git" / "info" / "exclude").write_text("*.keep\n", encoding="utf-8")
+    rig.advance_origin({"other.txt": "o\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    before = _snapshot(rig.work)
+    plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=True))
+
+    def messy(argv: Sequence[str], root: Path) -> int:
+        (root / "mine.txt").write_text("changed\n", encoding="utf-8")
+        (root / "stray" / "deep").mkdir(parents=True)
+        (root / "stray" / "deep" / "new.txt").write_text("new\n", encoding="utf-8")
+        (root / "stray" / "cache.keep").write_text("ignored\n", encoding="utf-8")
+        (root / "empty").mkdir()
+        (root / "empty" / "new.txt").write_text("new\n", encoding="utf-8")
+        return 1
+
+    outcome = git_catch_up.apply_catch_up(plan, runner=messy)
+
+    assert outcome.error is not None
+    assert not (rig.work / "stray" / "deep").exists()
+    assert (rig.work / "stray" / "cache.keep").exists()
+    assert not (rig.work / "empty").exists()
+    assert (rig.work / "mine.txt").read_text(encoding="utf-8") == "m\n"
+    assert _snapshot(rig.work) == before
+
+
+def test_interrupt_aborts_the_merge_and_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _lock_rig(tmp_path, monkeypatch)
+    rig.advance_origin({"other.txt": "o\n"})
+    before = _snapshot(rig.work)
+    plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=True))
+
+    def interrupted(argv: Sequence[str], root: Path) -> int:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        git_catch_up.apply_catch_up(plan, runner=interrupted)
+    assert not _merge_head(rig.work).exists()
+    assert _snapshot(rig.work) == before
+
+
+def test_commit_hook_failure_aborts_merge(rig: Rig, capsys: pytest.CaptureFixture[str]) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    hook = rig.work / ".git" / "hooks" / "pre-merge-commit"
+    hook.write_text("#!/bin/sh\necho blocked >&2\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+    pre_commit = rig.work / ".git" / "hooks" / "pre-commit"
+    pre_commit.write_text("#!/bin/sh\necho blocked >&2\nexit 1\n", encoding="utf-8")
+    pre_commit.chmod(0o755)
+    before = _snapshot(rig.work)
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["merged"] is False
+    assert payload["commit"] is None
+    assert payload["error"].startswith("git commit failed: ")
+    assert not _merge_head(rig.work).exists()
+    assert _snapshot(rig.work) == before
+
+
+def test_already_up_to_date(rig: Rig, capsys: pytest.CaptureFixture[str]) -> None:
+    before = _snapshot(rig.work)
+    assert cmd_catch_up(_args("--apply", "--json")) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["merged"] is False
+    assert payload["commit"] is None
+    assert payload["error"] is None
+    assert _snapshot(rig.work) == before
+    assert cmd_catch_up(_args("--apply")) == 0
+    assert "up to date" in capsys.readouterr().out
+
+
+def test_never_pushes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig = _lock_rig(tmp_path, monkeypatch)
+    _tree_lock_conflict(rig)
+    refs_before = _git(rig.origin, "for-each-ref")
+    seen: list[list[str]] = []
+    real_run = subprocess.run
+
+    def spy(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        seen.append([str(item) for item in cmd])
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    assert cmd_catch_up(_args("--apply")) == 0
+    capsys.readouterr()
+
+    git_verbs = {cmd[1] for cmd in seen if cmd[0] == "git" and len(cmd) > 1}
+    assert {"merge", "commit"} <= git_verbs
+    assert not git_verbs & set(_APPLY_TOOLS)
+    assert _git(rig.origin, "for-each-ref") == refs_before
+
+
+def test_merge_is_committed_without_ever_opening_an_editor(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    seen: list[dict[str, str]] = []
+    real_run = subprocess.run
+
+    def spy(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if cmd[:2] == ["git", "commit"]:
+            seen.append(dict(kwargs["env"]))
+            assert "--no-edit" in cmd
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    assert cmd_catch_up(_args("--apply")) == 0
+    assert seen[0]["GIT_EDITOR"] == "true"
+
+
+def test_apply_json_shape(rig: Rig, capsys: pytest.CaptureFixture[str]) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    assert cmd_catch_up(_args("--apply", "--json")) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert list(payload) == [
+        "base",
+        "dry_run",
+        "merged",
+        "conflicts_resolved",
+        "refused",
+        "regenerated",
+        "warnings",
+        "commit",
+        "error",
+    ]
+    assert payload["merged"] is True
+    assert payload["dry_run"] is False
+    assert len(payload["commit"]) == 40
+    assert len(captured.out.splitlines()) == 1
+
+
+def test_apply_refuses_during_a_merge_it_did_not_start(rig: Rig) -> None:
+    _readme_conflict(rig)
+    _git(rig.work, "fetch", "-q", "origin")
+    _git(rig.work, "merge", "--no-commit", "--no-ff", "origin/main", check=False)
+    marked = (rig.work / "README.md").read_text(encoding="utf-8")
+    head = _merge_head(rig.work).read_text(encoding="utf-8")
+
+    assert cmd_catch_up(_args("--apply")) == 1
+
+    assert _merge_head(rig.work).read_text(encoding="utf-8") == head
+    assert (rig.work / "README.md").read_text(encoding="utf-8") == marked
+
+
+def test_apply_refuses_when_the_worktree_changed_after_planning(rig: Rig) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=True))
+    (rig.work / "stray.txt").write_text("x\n", encoding="utf-8")
+
+    outcome = git_catch_up.apply_catch_up(plan)
+
+    assert outcome.error is not None
+    assert "uncommitted changes" in outcome.error
+    assert "stray.txt" in outcome.error
+    assert not _merge_head(rig.work).exists()
+    assert (rig.work / "stray.txt").exists()
+
+
+def _unrelated_base(rig: Rig) -> None:
+    _git(rig.work, "switch", "-q", "--orphan", "island")
+    _commit(rig.work, {"island.txt": "i\n"}, "chore: island")
+    _git(rig.work, "switch", "-q", "feat/x")
+
+
+def test_unrelated_histories_are_blocked_in_preview_and_apply(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _unrelated_base(rig)
+    before = _snapshot(rig.work)
+
+    assert cmd_catch_up(_args("--base", "island", "--no-fetch")) == 1
+    out = capsys.readouterr().out
+    assert "unrelated histories" in out
+    assert "no changes made" in out
+
+    assert cmd_catch_up(_args("--base", "island", "--no-fetch", "--apply", "--json")) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["merged"] is False
+    assert "unrelated histories" in payload["error"]
+    assert _snapshot(rig.work) == before
+
+
+def test_a_failing_git_merge_is_an_error_and_changes_nothing(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    before = _snapshot(rig.work)
+    real = git_catch_up._git
+
+    def failing_merge(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+        if args[0] == "merge":
+            return subprocess.CompletedProcess(args, 1, b"", b"error: boom\n")
+        return real(root, *args)
+
+    monkeypatch.setattr(git_catch_up, "_git", failing_merge)
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "git merge failed: error: boom"
+    assert _snapshot(rig.work) == before
+
+
+def test_a_taken_file_that_holds_conflict_markers_is_never_committed(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    marked = "<<<<<<< a\none\n=======\ntwo\n>>>>>>> b\n"
+    rig.advance_origin({"gen/a.txt": marked})
+    _commit(rig.work, {"gen/a.txt": "me\n"}, "docs: local")
+    before = _snapshot(rig.work)
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["refused"] == ["gen/a.txt"]
+    assert "conflict markers" in payload["error"]
+    assert _snapshot(rig.work) == before
+
+
+def test_conflicts_left_unstaged_abort_the_merge(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig.advance_origin({"gen/a.txt": "up\n"})
+    _commit(rig.work, {"gen/a.txt": "me\n"}, "docs: local")
+    before = _snapshot(rig.work)
+    monkeypatch.setattr(git_catch_up, "_stage", lambda root, paths: None)
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["refused"] == ["gen/a.txt"]
+    assert payload["error"] == "Some conflicts are still unresolved."
+    assert _snapshot(rig.work) == before
+
+
+def test_a_failing_git_add_aborts_the_merge(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig.advance_origin({"gen/a.txt": "up\n"})
+    _commit(rig.work, {"gen/a.txt": "me\n"}, "docs: local")
+    before = _snapshot(rig.work)
+    real = git_catch_up._git
+
+    def failing_add(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+        if args[0] == "add":
+            return subprocess.CompletedProcess(args, 1, b"", b"fatal: boom\n")
+        return real(root, *args)
+
+    monkeypatch.setattr(git_catch_up, "_git", failing_add)
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "git add failed: fatal: boom"
+    assert _snapshot(rig.work) == before
+
+
+def test_a_failing_abort_is_reported_as_a_warning(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _readme_conflict(rig)
+    real = git_catch_up._git
+
+    def failing_abort(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+        if args[:2] == ("merge", "--abort"):
+            return subprocess.CompletedProcess(args, 1, b"", b"")
+        return real(root, *args)
+
+    monkeypatch.setattr(git_catch_up, "_git", failing_abort)
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["warnings"] == ["git merge --abort did not finish; check git status"]
+
+
+def test_git_failing_while_listing_conflicts_aborts_the_merge(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    before = _snapshot(rig.work)
+
+    def boom(cwd: Path) -> list[str]:
+        raise RuntimeError("git diff failed: boom")
+
+    monkeypatch.setattr(git_catch_up.git, "unmerged_paths", boom)
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "git diff failed: boom"
+    assert _snapshot(rig.work) == before
+
+
+def test_the_default_runners_report_a_missing_program(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert git_catch_up._run_command(["no-such-program-for-rrt"], rig.work) == 127
+    assert "no-such-program-for-rrt" in capsys.readouterr().err
+    assert git_catch_up._run_command([sys.executable, "-c", "print('hi')"], rig.work) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "hi" in captured.err
+
+
+# ---------------------------------------------------------------------------
+# preview output
+# ---------------------------------------------------------------------------
+
+
+def test_a_refused_preview_ends_with_the_dry_run_completion_line(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _readme_conflict(rig)
+    assert cmd_catch_up(_args()) == 1
+    lines = capsys.readouterr().out.rstrip().splitlines()
+    assert "The merge would be refused." in lines[-2]
+    assert lines[-1].endswith("no changes made")
+
+
+def test_shown_spells_out_control_characters_and_undecodable_bytes() -> None:
+    assert git_catch_up._shown("a\nb\tc\x1b") == "a\\nb\\tc\\x1b"
+    assert git_catch_up._shown("x\udcffy") == "x\\udcffy"
+    assert git_catch_up._shown("plain dir/ü.md") == "plain dir/ü.md"
+
+
+def test_a_conflict_path_with_a_newline_is_shown_on_one_line(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig.advance_origin({"a\nb.txt": "up\n"})
+    _commit(rig.work, {"a\nb.txt": "me\n"}, "docs: local")
+    assert cmd_catch_up(_args()) == 1
+    out = capsys.readouterr().out
+    assert "a\\nb.txt" in out
+    assert "a\nb.txt" not in out
+
+
+# ---------------------------------------------------------------------------
+# classifiers
+# ---------------------------------------------------------------------------
+
+_ANCHORED = (
+    "Intro\n<!-- rrt:auto:start:rrt-docs-map -->\n"
+    "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> origin/main\n"
+    "<!-- rrt:auto:end:rrt-docs-map -->\nOutro\n"
+)
+
+
+def test_has_conflict_markers() -> None:
+    assert git_catch_up.has_conflict_markers(_ANCHORED)
+    assert not git_catch_up.has_conflict_markers("Title\n=======\n")
+    assert not git_catch_up.has_conflict_markers("<<<<<<< only\n")
+    assert not git_catch_up.has_conflict_markers("=======\n>>>>>>> x\n<<<<<<< y\n")
+    assert not git_catch_up.has_conflict_markers("")
+
+
+def test_resolve_anchor_conflicts_keeps_ours_inside_the_anchor() -> None:
+    resolved = git_catch_up.resolve_anchor_conflicts(_ANCHORED, anchor_id="rrt-docs-map")
+    assert resolved == (
+        "Intro\n<!-- rrt:auto:start:rrt-docs-map -->\nours\n"
+        "<!-- rrt:auto:end:rrt-docs-map -->\nOutro\n"
+    )
+
+
+def test_resolve_anchor_conflicts_handles_diff3_and_crlf_hunks() -> None:
+    text = _ANCHORED.replace("=======\n", "||||||| base\nancestor\n=======\n")
+    assert "ancestor" not in (
+        git_catch_up.resolve_anchor_conflicts(text, anchor_id="rrt-docs-map") or "ancestor"
+    )
+    crlf = _ANCHORED.replace("\n", "\r\n")
+    assert git_catch_up.resolve_anchor_conflicts(crlf, anchor_id="rrt-docs-map") is not None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n",
+        "<!-- rrt:auto:start:rrt-docs-map -->\n<!-- rrt:auto:end:rrt-docs-map -->\n"
+        "<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n",
+        "plain\n",
+        "<!-- rrt:auto:start:rrt-docs-map -->\n<<<<<<< a\nx\n=======\ny\n",
+        "<!-- rrt:auto:start:rrt-docs-map -->\n<<<<<<< a\nx\ny\n>>>>>>> b\n",
+        "<!-- rrt:auto:start:rrt-docs-map -->\nx\n>>>>>>> b\n",
+        "<!-- rrt:auto:start:rrt-docs-map -->\n<<<<<<< a\n"
+        "<!-- rrt:auto:end:rrt-docs-map -->\n=======\ny\n>>>>>>> b\n",
+        "<!-- rrt:auto:start:rrt-docs-map -->\n<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n",
+    ],
+    ids=[
+        "outside",
+        "after-the-anchor",
+        "no-hunk",
+        "unclosed-hunk",
+        "no-separator",
+        "stray-close",
+        "marker-inside-hunk",
+        "unclosed-anchor",
+    ],
+)
+def test_resolve_anchor_conflicts_refuses_what_is_not_inside_the_anchor(text: str) -> None:
+    assert git_catch_up.resolve_anchor_conflicts(text, anchor_id="rrt-docs-map") is None
+
+
+def test_union_gates_merges_by_key_and_refuses_what_it_cannot() -> None:
+    base = render_gates({"a/": "one"}).encode()
+    ours = render_gates({"a/": "one", "b/": "two"}).encode()
+    theirs = render_gates({"a/": "one", "c/": "three"}).encode()
+    merged = git_catch_up.union_gates({1: base, 2: ours, 3: theirs})
+    assert merged == render_gates({"a/": "one", "b/": "two", "c/": "three"})
+    assert git_catch_up.union_gates({2: ours, 3: theirs}) == merged
+    mine = render_gates({"a/": "mine"}).encode()
+    clash = render_gates({"a/": "other"}).encode()
+    assert git_catch_up.union_gates({1: base, 2: mine, 3: clash}) is None
+    assert git_catch_up.union_gates({1: base, 2: ours}) is None
+    assert git_catch_up.union_gates({1: base, 3: theirs}) is None
+    assert git_catch_up.union_gates({1: base, 2: ours, 3: b"not = [valid"}) is None
+    assert git_catch_up.union_gates({1: base, 2: ours, 3: b"\xff"}) is None
+
+
+def test_docs_map_and_gates_resolution_reject_unreadable_input(rig: Rig) -> None:
+    assert git_catch_up._docs_map_resolution(None) is None
+    assert git_catch_up._docs_map_resolution(b"\xff\xfe") is None
+    assert git_catch_up._gates_resolution(rig.work, {2: "0" * 40, 3: "1" * 40}) is None
+
+
+def test_a_blob_the_prediction_cannot_read_is_refused(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _gates_purpose_conflict(rig)
+    monkeypatch.setattr(git_catch_up.git, "blob_bytes", lambda cwd, spec: None)
+    plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=False))
+    assert plan.refused == [".rrt/gates.toml"]
+
+
+# ---------------------------------------------------------------------------
+# workflow/git.py: the helpers task 9 adds
+# ---------------------------------------------------------------------------
+
+
+def test_predict_merge_returns_the_tree_and_the_stages(rig: Rig) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    _git(rig.work, "fetch", "-q", "origin")
+    clean = git.predict_merge(rig.work, "HEAD", "origin/main")
+    assert clean is not None
+    assert (clean.conflicts, clean.stages) == ([], {})
+    assert len(clean.tree) == 40
+
+    _readme_conflict(rig)
+    _git(rig.work, "fetch", "-q", "origin")
+    found = git.predict_merge(rig.work, "HEAD", "origin/main")
+    assert found is not None
+    assert found.conflicts == ["README.md"]
+    assert sorted(found.stages["README.md"]) == [1, 2, 3]
+    assert git.blob_bytes(rig.work, found.stages["README.md"][3]) == b"upstream\n"
+    marked = git.blob_bytes(rig.work, f"{found.tree}:README.md")
+    assert marked is not None
+    assert marked.startswith(b"<<<<<<< ")
+
+
+def test_blob_bytes_is_none_for_a_missing_object_or_an_option(rig: Rig) -> None:
+    assert git.blob_bytes(rig.work, "HEAD:README.md") == b"one\n"
+    assert git.blob_bytes(rig.work, "HEAD:no-such-file") is None
+    assert git.blob_bytes(rig.work, "--batch") is None
+
+
+def test_untracked_paths_lists_unignored_untracked_files(rig: Rig) -> None:
+    assert git.untracked_paths(rig.work) == []
+    (rig.work / "new.txt").write_text("x\n", encoding="utf-8")
+    (rig.work / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    (rig.work / "skip.log").write_text("x\n", encoding="utf-8")
+    assert sorted(git.untracked_paths(rig.work)) == [".gitignore", "new.txt"]
+
+
+def test_unmerged_stages_lists_every_stage_of_each_path(rig: Rig) -> None:
+    assert git.unmerged_stages(rig.work) == {}
+    _readme_conflict(rig)
+    _git(rig.work, "fetch", "-q", "origin")
+    _git(rig.work, "merge", "--no-commit", "--no-ff", "origin/main", check=False)
+    stages = git.unmerged_stages(rig.work)
+    assert list(stages) == ["README.md"]
+    assert sorted(stages["README.md"]) == [1, 2, 3]
+    with pytest.raises(RuntimeError, match="ls-files"):
+        git.unmerged_stages(rig.work / "missing-directory")

@@ -57,7 +57,7 @@ registration in dependency order.
 - **`rrt_changelog`** — Reads `CHANGELOG.md` and returns the entries for a given section
   (default: `"Unreleased"`). Returns a `ChangelogResponse`.
 
-### `git_tools` → `rrt_branch_new`, `rrt_git_dirty_tree`, `rrt_git_commits_since`, `rrt_git_land`
+### `git_tools` → `rrt_branch_new`, `rrt_git_dirty_tree`, `rrt_git_commits_since`, `rrt_git_land`, `rrt_git_catch_up`
 
 - **`rrt_branch_new`** — Creates (or previews) a conventional branch from a type + slug.
   Uses rrt branch naming helpers and runs `git checkout -b` when `dry_run=False`.
@@ -70,6 +70,10 @@ registration in dependency order.
 - **`rrt_git_land`** — Fast-forwards `onto`, removes the branch's worktree and deletes the
   branch in one call, sharing `plan_land` / `apply_land` with `rrt git land`. Always
   defaults to `dry_run=True`. Returns a `LandResult` with one entry per step.
+- **`rrt_git_catch_up`** — Merges the default branch into the current branch and rebuilds
+  rrt-owned files inside the merge commit, sharing `plan_catch_up` / `apply_catch_up` with
+  `rrt git catch-up`. A conflict rrt does not own aborts the merge and is listed in
+  `refused`. Never pushes. Always defaults to `dry_run=True`. Returns a `MergeCatchUpResult`.
 
 ### `gate_tools` → `rrt_gate_run`
 
@@ -136,7 +140,7 @@ Tools that can fail return an `error` field rather than raising an exception, so
 AI assistant can report the failure gracefully without a tool error traceback.
 
 All mutating tools (`rrt_bump`, `rrt_branch_new`, `rrt_publish_snapshot`,
-`rrt_git_land`, `rrt_gate_run`) default to `dry_run=True`.
+`rrt_git_land`, `rrt_git_catch_up`, `rrt_gate_run`) default to `dry_run=True`.
 
 ## Adding a new tool module
 

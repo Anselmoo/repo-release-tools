@@ -903,16 +903,82 @@ def unmerged_paths(cwd: Path) -> list[str]:
     return [os.fsdecode(item) for item in _run_bytes(cmd, cwd, "diff").split(b"\0") if item]
 
 
+def unmerged_stages(cwd: Path) -> dict[str, dict[int, str]]:
+    """Return, for every unmerged path, the blob id of each index stage it has.
+
+    Stage 1 is the common ancestor, stage 2 the current branch and stage 3 the
+    merged-in branch. A stage is absent when that side has no such file, as in
+    an add/add or a modify/delete conflict.
+
+    Raises:
+        RuntimeError: When git cannot run or fails.
+    """
+    raw = _run_bytes(["git", "ls-files", "--unmerged", "-z"], cwd, "ls-files")
+    return _parse_stage_entries(raw.split(b"\0"))
+
+
+def _parse_stage_entries(tokens: Iterable[bytes]) -> dict[str, dict[int, str]]:
+    """Group the unmerged-entry tokens of git into ``{path: {stage: oid}}``."""
+    stages: dict[str, dict[int, str]] = {}
+    for token in tokens:
+        info, tab, name = token.partition(b"\t")
+        fields = info.split(b" ")
+        if not tab or len(fields) != 3 or not fields[2].isdigit():
+            continue
+        stages.setdefault(os.fsdecode(name), {})[int(fields[2])] = fields[1].decode("ascii")
+    return stages
+
+
+def untracked_paths(cwd: Path) -> list[str]:
+    """Return the untracked paths that are not ignored, in git's order.
+
+    Raises:
+        RuntimeError: When git cannot run or fails.
+    """
+    cmd = ["git", "ls-files", "--others", "--exclude-standard", "-z"]
+    return [os.fsdecode(item) for item in _run_bytes(cmd, cwd, "ls-files").split(b"\0") if item]
+
+
+def blob_bytes(cwd: Path, spec: str) -> bytes | None:
+    """Return the content of the blob *spec* names, or ``None`` when there is none.
+
+    *spec* is an object id or a ``<rev>:<path>`` expression. A spec that starts
+    with ``-`` returns ``None`` without running git.
+    """
+    if spec.startswith("-"):
+        return None
+    try:
+        return _run_bytes(["git", "cat-file", "blob", spec], cwd, "cat-file")
+    except RuntimeError:
+        return None
+
+
 _OBJECT_ID = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
-def predict_merge_conflicts(cwd: Path, ours: str, theirs: str) -> list[str] | None:
-    """Predict which paths a merge of *theirs* into *ours* would leave conflicted.
+@dataclass(frozen=True)
+class MergePrediction:
+    """The result of a merge that was computed without being performed.
 
-    Runs ``git merge-tree --write-tree --name-only --no-messages -z``. It writes
-    only objects to the object database; the index, the worktree and every ref
-    stay as they are. Exit 0 means a clean merge and gives ``[]``. Exit 1 gives
-    the conflicted paths: the tokens after the result tree id.
+    Attributes:
+        tree: Id of the merged tree. A conflicted file holds its conflict markers.
+        conflicts: Conflicted paths, in git's order and without repeats.
+        stages: For each conflicted path, the blob id of every stage it has:
+            1 the ancestor, 2 the current side and 3 the merged-in side.
+    """
+
+    tree: str
+    conflicts: list[str]
+    stages: dict[str, dict[int, str]]
+
+
+def predict_merge(cwd: Path, ours: str, theirs: str) -> MergePrediction | None:
+    """Predict the merge of *theirs* into *ours* without performing it.
+
+    Runs ``git merge-tree --write-tree --no-messages -z``. It writes only
+    objects to the object database; the index, the worktree and every ref stay
+    as they are. Exit 0 means a clean merge. Exit 1 lists each conflicted file
+    once per stage, after the id of the result tree.
 
     Git also exits 1, with no tree id, for a ref it cannot merge. Any exit
     other than the two above, a git older than 2.38 that does not know
@@ -928,22 +994,33 @@ def predict_merge_conflicts(cwd: Path, ours: str, theirs: str) -> list[str] | No
         ValueError: When *ours* or *theirs* starts with ``-``.
     """
     _reject_option_like(ours, theirs)
-    cmd = ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", ours, theirs]
+    cmd = ["git", "merge-tree", "--write-tree", "--no-messages", "-z", ours, theirs]
     try:
         result = subprocess.run(cmd, cwd=cwd, capture_output=True, check=False)
     except OSError:
         return None
-    if result.returncode == 0:
-        return []
     tokens = result.stdout.split(b"\0")
+    if result.returncode == 0:
+        return MergePrediction(tokens[0].decode("ascii", "replace"), [], {})
     if result.returncode != 1 or not _OBJECT_ID.fullmatch(tokens[0]):
         return None
-    conflicted: list[str] = []
+    entries = []
     for token in tokens[1:]:
         if not token:
             break
-        conflicted.append(os.fsdecode(token))
-    return conflicted
+        entries.append(token)
+    stages = _parse_stage_entries(entries)
+    return MergePrediction(tokens[0].decode("ascii"), list(stages), stages)
+
+
+def predict_merge_conflicts(cwd: Path, ours: str, theirs: str) -> list[str] | None:
+    """Return the paths :func:`predict_merge` expects to conflict, or ``None`` when unavailable.
+
+    Raises:
+        ValueError: When *ours* or *theirs* starts with ``-``.
+    """
+    prediction = predict_merge(cwd, ours, theirs)
+    return None if prediction is None else prediction.conflicts
 
 
 def existing_directories(cwd: Path, rev: str, dirs: Iterable[str]) -> set[str]:

@@ -156,6 +156,14 @@ Result of `rrt_git_land`. One `LandStepModel` per step (`fast-forward`,
 `delete-branch`) with `status` one of `done`, `skipped`, `would-run`, `failed`,
 `not-run`. `details` lists precondition problems when nothing ran.
 
+### `MergeCatchUpResult`
+Result of `rrt_git_catch_up`, a preview or the applied merge of the default branch.
+`conflicts_resolved` lists the conflicted paths rrt resolves, `refused` the ones it
+does not (the merge is aborted), `regenerated` the paths a writer rebuilt and `warnings`
+what the caller should know, such as a path kept at the default branch version. `merged`
+is true only after a merge commit exists, and `commit` is its sha. `notes` holds context
+such as how far behind the base the branch is. `error` is set when the run stopped.
+
 ### `GateLineModel` / `GateRunResult`
 Result of `rrt_gate_run`: one `GateLineModel` per gate with `exit`, `expected_exit`
 and `ok`, so "failed as designed" is distinguishable from "failed". `exit` is `None`
@@ -481,6 +489,21 @@ class LandResult(BaseModel):
     cwd_removed: bool = False
     notes: list[str] = Field(default_factory=list)
     details: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
+class MergeCatchUpResult(BaseModel):
+    """Result of ``rrt_git_catch_up`` (preview or applied)."""
+
+    base: str | None
+    dry_run: bool
+    merged: bool = False
+    conflicts_resolved: list[str] = Field(default_factory=list)
+    refused: list[str] = Field(default_factory=list)
+    regenerated: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    commit: str | None = None
+    notes: list[str] = Field(default_factory=list)
     error: str | None = None
 
 

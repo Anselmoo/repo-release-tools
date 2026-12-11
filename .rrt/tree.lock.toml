@@ -178,6 +178,7 @@ paths = [
     "tests/core/test_platform_registry.py",
     "src/repo_release_tools/config/artifact_protection.py",
     "tests/mcp/test_apps.py",
+    "tests/mcp/test_git_catch_up_tool.py",
     "tests/mcp/test_git_land_tools.py",
     "tests/version/test_version_package.py",
     "tests/version/test_pep440.py",

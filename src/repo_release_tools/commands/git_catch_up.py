@@ -1,15 +1,17 @@
-"""`rrt git catch-up`: plan, preview and refuse a merge of the default branch.
+"""`rrt git catch-up`: merge the default branch and regenerate rrt-owned files.
 
 Catching up merges the default branch into the current branch and regenerates
 every rrt-owned file inside the merge commit, so a lock file that two branches
-both rewrote never needs a hand edit. This module holds the planning half. It
-checks every refusal before anything changes, predicts the conflicts of the
-merge without performing it, and decides which writer owns each conflicted path.
+both rewrote never needs a hand edit. The planning half checks every refusal
+before anything changes, predicts the conflicts of the merge without performing
+it, and decides which writer owns each conflicted path. The applying half runs
+the merge, resolves what rrt owns, runs the writers and commits.
 
-The planning half never prints and never writes. The CLI handler renders its
-plan, and the preview changes nothing apart from the fetch of the base. A merge
-or rebase that is already in progress is a refusal: it is never touched, never
-aborted and never continued.
+Planning never prints and never writes. The preview changes nothing apart from
+the fetch of the base. A merge or rebase that is already in progress is a
+refusal: it is never touched, never aborted and never continued. A merge that
+rrt started and cannot finish is aborted, and the worktree and index are
+restored to their state before the run. Nothing is ever pushed or rebased.
 
 rrt:docs-exempt — published through the `rrt git` topic doc in workflow/git.py.
 """
@@ -18,15 +20,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import posixpath
+import re
 import shlex
+import subprocess
 import sys
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Literal
 
 from repo_release_tools.commands._check_fix import add_json_flag, json_stdout_guard
+from repo_release_tools.commands.docs_map import MAP_ANCHOR_ID
 from repo_release_tools.commands.git_inspect import collect_generated_paths
 from repo_release_tools.config import RrtConfig, is_missing_tool_rrt_error, load_config
 from repo_release_tools.state import (
@@ -35,12 +41,17 @@ from repo_release_tools.state import (
     GATES_DEFAULT,
     HEALTH_LOCK_DEFAULT,
     TREE_LOCK_DEFAULT,
+    merge_gates,
+    parse_gates,
+    render_gates,
 )
+from repo_release_tools.tools.inject import ANCHOR_END_TOKEN, ANCHOR_START_TOKEN
 from repo_release_tools.ui import DryRunPrinter
 from repo_release_tools.workflow import git
 
 GIT_CATCH_UP_EXAMPLES = """\
   $ rrt git catch-up
+  $ rrt git catch-up --apply
   $ rrt git catch-up --base origin/develop --no-fetch
   $ rrt git catch-up --json"""
 
@@ -81,7 +92,8 @@ _ORDER: tuple[Owner, ...] = (
     "gates",
     "tree-lock",
 )
-_PREDICTION_UNAVAILABLE = "conflict prediction unavailable (git < 2.38)"
+_PREDICTION_UNAVAILABLE = "conflict prediction unavailable"
+_UNRELATED = "git refuses to merge unrelated histories: {base} shares no commit with HEAD"
 _DIRTY_LINES_SHOWN = 10
 
 
@@ -147,6 +159,9 @@ class CatchUpPlan:
         owned: Every rrt-owned path with its owner, sorted by path.
         regenerators: The writers to run, in order.
         notes: Warnings about the plan itself.
+        config: The rrt configuration the plan was made with, or ``None``.
+        blocked: Whether a real merge would fail outright, as for unrelated
+            histories. A blocked plan is never applied.
     """
 
     root: Path
@@ -159,6 +174,8 @@ class CatchUpPlan:
     owned: list[tuple[str, Owner]]
     regenerators: list[Regenerator]
     notes: list[str]
+    config: RrtConfig | None = None
+    blocked: bool = False
 
 
 def owner_of(path: str, sources: Mapping[str, str], config: RrtConfig | None) -> Owner | None:
@@ -186,6 +203,153 @@ def owner_of(path: str, sources: Mapping[str, str], config: RrtConfig | None) ->
     if config is not None and any(git.glob_match(path, item) for item in config.git.generated):
         return "git-generated"
     return None
+
+
+_MARK_OPEN = "<<<<<<< "
+_MARK_BASE = "||||||| "
+_MARK_MIDDLE = "======="
+_MARK_CLOSE = ">>>>>>> "
+
+
+def _is_middle(line: str) -> bool:
+    """Return whether *line* is the ``=======`` separator of a conflict hunk."""
+    return line.rstrip("\r\n") == _MARK_MIDDLE
+
+
+def has_conflict_markers(text: str) -> bool:
+    """Return whether *text* still holds an unresolved conflict hunk.
+
+    A hunk is a line starting ``<<<<<<< ``, a later line ``=======`` and a later
+    line starting ``>>>>>>> ``, all at column 0. A lone ``=======`` does not
+    count, because it is also the underline of a Markdown or reStructuredText heading.
+    """
+    stage = 0
+    for line in text.splitlines(keepends=True):
+        if stage == 0 and line.startswith(_MARK_OPEN):
+            stage = 1
+        elif stage == 1 and _is_middle(line):
+            stage = 2
+        elif stage == 2 and line.startswith(_MARK_CLOSE):
+            return True
+    return False
+
+
+def _anchor_marker(token: str, anchor_id: str) -> re.Pattern[str]:
+    """Return the matcher for the ``<!-- <token><anchor_id> -->`` marker line."""
+    return re.compile(rf"^\s*<!--\s*{re.escape(token + anchor_id)}\s*-->\s*$")
+
+
+def resolve_anchor_conflicts(text: str, *, anchor_id: str) -> str | None:
+    """Resolve conflict hunks that lie inside the *anchor_id* block, or return ``None``.
+
+    The docs map regenerates the anchored block, so a hunk inside it needs no
+    careful merge: each hunk is replaced by its "ours" side. Anything else is a
+    conflict in prose that rrt does not own, and it is never guessed.
+
+    The result is ``None`` when a hunk lies outside the anchors, when a hunk
+    holds an anchor marker line, when a hunk is not closed, when the anchor is
+    not closed, and when *text* holds no hunk at all, as in a modify/delete
+    conflict.
+
+    Args:
+        text: The conflicted file as git wrote it, for any conflict style.
+        anchor_id: Identifier of the generated block, for example ``rrt-docs-map``.
+    """
+    start = _anchor_marker(ANCHOR_START_TOKEN, anchor_id)
+    end = _anchor_marker(ANCHOR_END_TOKEN, anchor_id)
+    lines = text.splitlines(keepends=True)
+    kept: list[str] = []
+    inside = False
+    hunks = 0
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith(_MARK_OPEN):
+            close = _hunk_end(lines, index)
+            if not inside or close is None:
+                return None
+            body = lines[index + 1 : close]
+            if any(start.match(item) or end.match(item) for item in body):
+                return None
+            kept.extend(_ours_side(body))
+            hunks += 1
+            index = close + 1
+            continue
+        if line.startswith(_MARK_CLOSE):
+            return None
+        inside = (inside or bool(start.match(line))) and not end.match(line)
+        kept.append(line)
+        index += 1
+    return "".join(kept) if hunks and not inside else None
+
+
+def _hunk_end(lines: list[str], open_index: int) -> int | None:
+    """Return the index of the line that closes the hunk opened at *open_index*, if well formed."""
+    close = next(
+        (i for i in range(open_index + 1, len(lines)) if lines[i].startswith(_MARK_CLOSE)),
+        None,
+    )
+    if close is None or not any(_is_middle(item) for item in lines[open_index + 1 : close]):
+        return None
+    return close
+
+
+def _ours_side(body: list[str]) -> list[str]:
+    """Return the "ours" lines of a hunk *body*, which holds a ``=======`` line.
+
+    With ``merge.conflictStyle=diff3`` the "ours" side also ends at the
+    ``|||||||`` line that starts the ancestor.
+    """
+    cut = next(i for i, line in enumerate(body) if line.startswith(_MARK_BASE) or _is_middle(line))
+    return body[:cut]
+
+
+def union_gates(stages: Mapping[int, bytes]) -> str | None:
+    """Merge the exceptions of both sides of a conflicted gates file, or return ``None``.
+
+    Each key is merged on its own by :func:`repo_release_tools.state.merge_gates`.
+    The result is ``None`` when both sides changed one key to different
+    purposes, when a side deleted the file, or when a stage is not a valid
+    exceptions file. A missing ancestor stands for an empty file.
+
+    Args:
+        stages: File content by index stage: 1 ancestor, 2 ours, 3 theirs.
+
+    Returns:
+        The merged file text, ready to write.
+    """
+    if 2 not in stages or 3 not in stages:
+        return None
+    try:
+        base, ours, theirs = (parse_gates(stages.get(stage, b"")) for stage in (1, 2, 3))
+    except ValueError:
+        return None
+    merged, conflicts = merge_gates(base, ours, theirs)
+    return None if conflicts else render_gates(merged)
+
+
+def _decode(raw: bytes | None) -> str | None:
+    """Return *raw* as UTF-8 text, or ``None`` when it is missing or not UTF-8."""
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _docs_map_resolution(raw: bytes | None) -> str | None:
+    """Return the text of a conflicted docs-map file with its in-anchor hunks resolved."""
+    text = _decode(raw)
+    return None if text is None else resolve_anchor_conflicts(text, anchor_id=MAP_ANCHOR_ID)
+
+
+def _gates_resolution(root: Path, stages: Mapping[int, str]) -> str | None:
+    """Return the union of a conflicted gates file given its index *stages* (blob ids)."""
+    blobs = {stage: git.blob_bytes(root, oid) for stage, oid in stages.items()}
+    if any(blob is None for blob in blobs.values()):
+        return None
+    return union_gates({stage: blob for stage, blob in blobs.items() if blob is not None})
 
 
 def _generator_for(path: str, config: RrtConfig | None) -> tuple[str, ...] | None:
@@ -350,9 +514,12 @@ def _fetch_base(root: Path, base_ref: str) -> None:
 
 
 def _owned_paths(
-    root: Path, config: RrtConfig | None, conflicts: Sequence[str]
+    root: Path, config: RrtConfig | None, conflicts: Sequence[str], base_sha: str
 ) -> list[tuple[str, Owner]]:
     """Return every rrt-owned path of *root*, plus the owned paths among *conflicts*.
+
+    The tree lock counts as owned when the base has it, even if ``HEAD`` does
+    not: the merge brings it in and it must be regenerated.
 
     Raises:
         CatchUpError: When the owned paths cannot be listed.
@@ -367,7 +534,28 @@ def _owned_paths(
         owner = owner_of(path, sources, config)
         if owner is not None:
             owned.setdefault(path, owner)
+    if git.blob_bytes(root, f"{base_sha}:{TREE_LOCK_DEFAULT}") is not None:
+        owned.setdefault(TREE_LOCK_DEFAULT, "tree-lock")
     return sorted(owned.items())
+
+
+def _is_resolvable(
+    root: Path, prediction: git.MergePrediction, path: str, owner: Owner | None
+) -> bool:
+    """Return whether rrt resolves the predicted conflict on *path*, which *owner* owns.
+
+    A conflict on a path nobody owns is never resolvable. A docs-map file is
+    resolvable only when every conflict hunk lies inside the anchors, judged on
+    the conflicted blob in the predicted tree. A gates file is resolvable only
+    when both sides agree on every purpose, judged on the three stages.
+    """
+    if owner is None:
+        return False
+    if owner == "gates":
+        return _gates_resolution(root, prediction.stages[path]) is not None
+    if owner == "docs-map":
+        return _docs_map_resolution(git.blob_bytes(root, f"{prediction.tree}:{path}")) is not None
+    return True
 
 
 def plan_catch_up(cwd: Path, opts: CatchUpOptions) -> CatchUpPlan:
@@ -382,7 +570,10 @@ def plan_catch_up(cwd: Path, opts: CatchUpOptions) -> CatchUpPlan:
         opts: The parsed options.
 
     Returns:
-        The plan. ``refused`` holds the predicted conflicts no rrt writer owns.
+        The plan. ``refused`` holds the predicted conflicts rrt does not resolve:
+        those no writer owns, prose conflicts in a docs-map file and gates
+        conflicts where both sides gave one path different purposes. A base that
+        shares no commit with ``HEAD`` gives a blocked plan.
 
     Raises:
         CatchUpError: When *cwd* is not in a work tree, a merge or rebase is in
@@ -401,27 +592,390 @@ def plan_catch_up(cwd: Path, opts: CatchUpOptions) -> CatchUpPlan:
     if base_sha is None:
         raise CatchUpError(f"Cannot resolve the base {base_ref!r} to a commit.")
 
-    predicted = git.predict_merge_conflicts(root, head_sha, base_sha)
-    conflicts = predicted or []
-    owned = _owned_paths(root, config, conflicts)
+    unrelated = git.merge_base(root, head_sha, base_sha) is None
+    prediction = None if unrelated else git.predict_merge(root, head_sha, base_sha)
+    conflicts = prediction.conflicts if prediction else []
+    owned = _owned_paths(root, config, conflicts, base_sha)
     owners = dict(owned)
+    notes = [_UNRELATED.format(base=base_ref)] if unrelated else []
+    if prediction is None and not unrelated:
+        notes.append(_PREDICTION_UNAVAILABLE)
     return CatchUpPlan(
         root=root,
         base_ref=base_ref,
         base_sha=base_sha,
         head_sha=head_sha,
         behind=git.ahead_behind(root, base_sha)[1],
-        predicted_conflicts=predicted,
-        refused=[path for path in conflicts if path not in owners],
+        predicted_conflicts=None if prediction is None else conflicts,
+        refused=[
+            path
+            for path in conflicts
+            if prediction is not None
+            and not _is_resolvable(root, prediction, path, owners.get(path))
+        ],
         owned=owned,
         regenerators=regenerators_for(owned, config, conflicted=set(conflicts)),
-        notes=[_PREDICTION_UNAVAILABLE] if predicted is None else [],
+        notes=notes,
+        config=config,
+        blocked=unrelated,
     )
 
 
+# ---------------------------------------------------------------------------
+# Applying
+# ---------------------------------------------------------------------------
+
+Runner = Callable[[Sequence[str], Path], int]
+"""Runs *argv* in a directory and returns its exit code."""
+
+
+def _run_logged(argv: Sequence[str], root: Path) -> int:
+    """Run *argv* in *root* without a shell and return its exit code.
+
+    The output goes to stderr, so a ``--json`` object or an MCP stdio stream on
+    stdout stays clean. A program that cannot start gives 127.
+    """
+    try:
+        result = subprocess.run(list(argv), cwd=root, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 127
+    for text in (result.stdout, result.stderr):
+        if text:
+            sys.stderr.write(text)
+    return result.returncode
+
+
+def _run_rrt(argv: Sequence[str], root: Path) -> int:
+    """Run ``rrt <argv>`` in *root* through the interpreter that runs this process."""
+    return _run_logged([sys.executable, "-m", "repo_release_tools", *argv], root)
+
+
+def _run_command(argv: Sequence[str], root: Path) -> int:
+    """Run a configured generator command in *root*, exactly as configured."""
+    return _run_logged(argv, root)
+
+
+@dataclass
+class CatchUpOutcome:
+    """What ``apply_catch_up`` did, or what a preview would do.
+
+    Attributes:
+        base: The base as given or derived; ``None`` when the run failed before there was one.
+        dry_run: Whether this describes a preview.
+        merged: Whether a merge commit was created.
+        conflicts_resolved: Conflicted paths rrt resolved.
+        refused: Conflicted paths rrt does not resolve; the merge was aborted.
+        regenerated: Paths a writer with a command rebuilt.
+        warnings: Things the caller should know about, such as a kept base version.
+        commit: Sha of the merge commit, or ``None``.
+        error: Why the run stopped, or ``None``.
+    """
+
+    base: str | None
+    dry_run: bool
+    merged: bool = False
+    conflicts_resolved: list[str] = field(default_factory=list)
+    refused: list[str] = field(default_factory=list)
+    regenerated: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    commit: str | None = None
+    error: str | None = None
+
+
+class _Stop(Exception):
+    """The merge cannot be finished; the caller aborts it and reports *refused* and the message."""
+
+    def __init__(self, message: str, refused: Sequence[str] = ()) -> None:
+        """Store the *message* and the *refused* paths."""
+        super().__init__(message)
+        self.refused = list(refused)
+
+
+def _git_env() -> dict[str, str]:
+    """Return the environment of every git call: no editor can open, ever."""
+    return {**os.environ, "GIT_EDITOR": "true", "GIT_MERGE_AUTOEDIT": "no"}
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Run ``git <args>`` in *root*. Every git call of the applying half goes through here."""
+    return subprocess.run(
+        ["git", *args], cwd=root, env=_git_env(), capture_output=True, check=False
+    )
+
+
+def _tail(result: subprocess.CompletedProcess[bytes]) -> str:
+    """Return the last non-empty line git printed, for an error message."""
+    text = os.fsdecode(result.stderr or result.stdout)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else f"git exited with {result.returncode}"
+
+
+def _literal(paths: Sequence[str]) -> list[str]:
+    """Return *paths* as literal pathspecs, so a glob character or a leading ``:`` is plain."""
+    return [f":(literal){path}" for path in paths]
+
+
+def _take_theirs(root: Path, path: str) -> bool:
+    """Resolve *path* to the merged-in side, deleting it when that side deleted it."""
+    if _git(root, "checkout", "--theirs", "--", *_literal([path])).returncode == 0:
+        return True
+    return _git(root, "rm", "-q", "--", *_literal([path])).returncode == 0
+
+
+def _resolve_conflict(
+    root: Path, path: str, owner: Owner, stages: Mapping[str, Mapping[int, str]]
+) -> bool:
+    """Pre-resolve the conflicted *path* of *owner* in the worktree; return whether rrt could.
+
+    A gates file gets the union of both sides and a docs-map file its in-anchor
+    hunks resolved to "ours". Every other owned file takes the merged-in side;
+    a writer rebuilds it afterwards, where there is one.
+    """
+    if owner == "gates":
+        merged = _gates_resolution(root, stages.get(path, {}))
+        if merged is not None:
+            (root / path).write_text(merged, encoding="utf-8")
+        return merged is not None
+    if owner == "docs-map":
+        resolved = _docs_map_resolution((root / path).read_bytes())
+        if resolved is not None:
+            (root / path).write_text(resolved, encoding="utf-8")
+        return resolved is not None
+    return _take_theirs(root, path)
+
+
+def _stage(root: Path, paths: Sequence[str]) -> None:
+    """Stage the *paths* git can add: tracked ones, and untracked ones that are not ignored.
+
+    Raises:
+        _Stop: When ``git add`` fails.
+    """
+    listing = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--")
+    known = {os.fsdecode(item) for item in listing.stdout.split(b"\0") if item}
+    addable = [path for path in paths if path in known]
+    if addable:
+        added = _git(root, "add", "--", *_literal(addable))
+        if added.returncode != 0:
+            raise _Stop(f"git add failed: {_tail(added)}")
+
+
+def _warning_for(path: str, owner: Owner) -> str | None:
+    """Return the warning for *path* resolved to the base version with no writer, if any."""
+    if owner == "git-generated":
+        return f"{path}: no generator configured; kept the default branch version"
+    if owner == "rrt-state":
+        return (
+            f"{path}: rrt state file; kept the default branch version, re-run its command if needed"
+        )
+    return None
+
+
+def _run_regenerators(
+    root: Path,
+    regenerators: Sequence[Regenerator],
+    owners: Mapping[str, Owner],
+    outcome: CatchUpOutcome,
+    runners: tuple[Runner, Runner],
+) -> None:
+    """Run each writer in order and stage its paths; record what was kept or rebuilt.
+
+    Raises:
+        _Stop: When a writer exits non-zero or staging fails.
+    """
+    rrt_runner, command_runner = runners
+    for item in regenerators:
+        if item.argv is not None:
+            runner = command_runner if item.owner == "git-generated" else rrt_runner
+            code = runner(item.argv, root)
+            if code != 0:
+                raise _Stop(f"{_describe(item)} failed (exit {code})")
+        else:
+            outcome.warnings.extend(
+                warning
+                for path in item.paths
+                if (warning := _warning_for(path, owners[path])) is not None
+            )
+        _stage(root, item.paths)
+
+
+def _verify_resolved(root: Path, conflicts: Sequence[str]) -> None:
+    """Check that nothing is left unmerged and no resolved file holds conflict markers.
+
+    Raises:
+        _Stop: Naming the offending paths.
+    """
+    left = git.unmerged_paths(root)
+    if left:
+        raise _Stop("Some conflicts are still unresolved.", left)
+    for path in conflicts:
+        text = _decode(git.blob_bytes(root, f":0:{path}"))
+        if text is not None and has_conflict_markers(text):
+            raise _Stop(f"{path} still holds conflict markers.", [path])
+
+
+def _abort_merge(root: Path, untracked_before: set[str]) -> bool:
+    """Abort the merge rrt started and restore the worktree; return whether that worked.
+
+    ``git merge --abort`` keeps unstaged edits that a writer made to a file the
+    merge did not touch, and it keeps files a writer created. The worktree was
+    clean when the run began, so tracked files are restored from ``HEAD`` and
+    the untracked files that were not there before are removed.
+    """
+    aborted = _git(root, "merge", "--abort").returncode == 0
+    restored = _git(root, "restore", "--worktree", "--source=HEAD", "--", ".").returncode == 0
+    created = [path for path in git.untracked_paths(root) if path not in untracked_before]
+    cleaned = not created or _git(root, "clean", "-fdq", "--", *_literal(created)).returncode == 0
+    _remove_empty_parents(root, created)
+    return aborted and restored and cleaned
+
+
+def _remove_empty_parents(root: Path, paths: Sequence[str]) -> None:
+    """Remove the directories that removing *paths* left empty, up to but excluding *root*."""
+    for path in paths:
+        for parent in Path(path).parents:
+            if parent == Path("."):
+                break
+            try:
+                (root / parent).rmdir()
+            except OSError:
+                break
+
+
+def _conclude(plan: CatchUpPlan, outcome: CatchUpOutcome, runners: tuple[Runner, Runner]) -> None:
+    """Resolve, regenerate, verify and commit the merge that is waiting in the worktree.
+
+    Raises:
+        _Stop: When the merge cannot be finished.
+    """
+    root = plan.root
+    conflicts = git.unmerged_paths(root)
+    owners = dict(plan.owned)
+    for path in conflicts:
+        owner = owner_of(path, {}, plan.config)
+        if owner is not None:
+            owners.setdefault(path, owner)
+    if (root / TREE_LOCK_DEFAULT).exists():
+        owners.setdefault(TREE_LOCK_DEFAULT, "tree-lock")
+
+    stages = git.unmerged_stages(root)
+    refused = [
+        path
+        for path in conflicts
+        if path not in owners or not _resolve_conflict(root, path, owners[path], stages)
+    ]
+    if refused:
+        raise _Stop("Conflicts in files rrt does not own; nothing was merged.", refused)
+
+    regenerators = regenerators_for(sorted(owners.items()), plan.config, conflicted=set(conflicts))
+    _run_regenerators(root, regenerators, owners, outcome, runners)
+    outcome.conflicts_resolved = list(conflicts)
+    outcome.regenerated = _regenerated_in(regenerators)
+    _verify_resolved(root, conflicts)
+
+    committed = _git(root, "commit", "--no-edit")
+    if committed.returncode != 0:
+        raise _Stop(f"git commit failed: {_tail(committed)}")
+    outcome.commit = git.resolve_commit(root, "HEAD")
+    outcome.merged = True
+
+
+def apply_catch_up(
+    plan: CatchUpPlan,
+    *,
+    runner: Runner = _run_rrt,
+    generator_runner: Runner = _run_command,
+) -> CatchUpOutcome:
+    """Merge the base into the current branch, regenerate rrt-owned files and commit.
+
+    The steps run in this order, and every one that can fail happens before the
+    commit. ``git merge --no-commit --no-ff`` starts the merge. An already
+    up-to-date branch ends the run with ``merged=False``. Conflicts that no
+    writer owns, or that rrt cannot resolve safely, abort the merge and are
+    listed in ``refused``. The rest are resolved, the writers run in plan order
+    with their files staged, and ``git commit --no-edit`` makes the merge commit
+    with git's default message. A failure at any point aborts the merge and
+    restores the worktree and index. A merge or rebase that rrt did not start is
+    never touched. Nothing is pushed and nothing is rebased.
+
+    Args:
+        plan: The plan from :func:`plan_catch_up`.
+        runner: Runs an rrt writer; it receives the arguments that follow ``rrt``.
+        generator_runner: Runs a configured generator command, as configured.
+
+    Returns:
+        The outcome. ``error`` is set when the run stopped.
+    """
+    outcome = CatchUpOutcome(base=plan.base_ref, dry_run=False, warnings=list(plan.notes))
+    if plan.blocked:
+        outcome.error = "The merge cannot run: " + "; ".join(plan.notes)
+        return outcome
+    try:
+        untracked_before = set(_require_clean_and_untracked(plan.root))
+    except CatchUpError as exc:
+        outcome.error = " ".join([str(exc), *exc.details])
+        return outcome
+    started = _git(plan.root, "merge", "--no-commit", "--no-ff", plan.base_sha)
+    if git.in_progress_operation(plan.root) != "merge":
+        if started.returncode != 0:
+            outcome.error = f"git merge failed: {_tail(started)}"
+        return outcome
+    try:
+        _conclude(plan, outcome, (runner, generator_runner))
+    except (_Stop, RuntimeError, OSError) as exc:
+        _fail(plan.root, outcome, exc, untracked_before)
+    except BaseException:
+        _abort_merge(plan.root, untracked_before)
+        raise
+    return outcome
+
+
+def _require_clean_and_untracked(root: Path) -> list[str]:
+    """Re-check that the worktree is clean and return its untracked paths.
+
+    Raises:
+        CatchUpError: When a merge or rebase is in progress or the worktree is dirty.
+    """
+    _require_clean_repository(root)
+    return git.untracked_paths(root)
+
+
+def _fail(
+    root: Path,
+    outcome: CatchUpOutcome,
+    exc: _Stop | RuntimeError | OSError,
+    untracked_before: set[str],
+) -> None:
+    """Abort the merge and turn *exc* into the error and refused paths of *outcome*."""
+    outcome.conflicts_resolved = []
+    outcome.regenerated = []
+    outcome.refused = exc.refused if isinstance(exc, _Stop) else []
+    outcome.error = str(exc)
+    if not _abort_merge(root, untracked_before):
+        outcome.warnings.append("git merge --abort did not finish; check git status")
+
+
+def _regenerated_in(regenerators: Sequence[Regenerator]) -> list[str]:
+    """Return the paths a writer with a command rebuilds, without repeats."""
+    seen: dict[str, None] = {}
+    for item in regenerators:
+        if item.argv is not None:
+            seen.update(dict.fromkeys(item.paths))
+    return list(seen)
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+
 def _shown(text: str) -> str:
-    """Return *text* with undecodable name bytes spelled out, so printing cannot raise."""
-    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+    """Return *text* safe to print: undecodable bytes and control characters are spelled out."""
+    raw = text.encode("utf-8", "backslashreplace").decode("utf-8")
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in raw
+    )
 
 
 def _describe(item: Regenerator) -> str:
@@ -440,60 +994,59 @@ def _owned_conflicts(plan: CatchUpPlan) -> list[str]:
     return [path for path in plan.predicted_conflicts or [] if path not in plan.refused]
 
 
-def _regenerated_paths(plan: CatchUpPlan) -> list[str]:
-    """Return the paths a writer with a command rebuilds, without repeats."""
-    seen: dict[str, None] = {}
-    for item in plan.regenerators:
-        if item.argv is not None:
-            seen.update(dict.fromkeys(item.paths))
-    return list(seen)
+def preview_outcome(plan: CatchUpPlan) -> CatchUpOutcome:
+    """Return what applying *plan* would do, as an outcome with ``dry_run=True``.
 
-
-def _preview_payload(plan: CatchUpPlan) -> dict[str, object]:
-    """Return the ``--json`` object of a preview.
-
-    ``conflicts_resolved`` and ``regenerated`` list what would happen, and
-    ``merged`` is false because a preview merges nothing.
+    ``merged`` is false because a preview merges nothing, and the plan notes
+    are the warnings.
     """
+    return CatchUpOutcome(
+        base=plan.base_ref,
+        dry_run=True,
+        conflicts_resolved=_owned_conflicts(plan),
+        refused=list(plan.refused),
+        regenerated=_regenerated_in(plan.regenerators),
+        warnings=list(plan.notes),
+    )
+
+
+def outcome_payload(outcome: CatchUpOutcome) -> dict[str, object]:
+    """Return the ``--json`` object of *outcome*."""
     return {
-        "base": plan.base_ref,
-        "dry_run": True,
-        "merged": False,
-        "conflicts_resolved": _owned_conflicts(plan),
-        "refused": plan.refused,
-        "regenerated": _regenerated_paths(plan),
-        "warnings": plan.notes,
-        "commit": None,
-        "error": None,
+        "base": outcome.base,
+        "dry_run": outcome.dry_run,
+        "merged": outcome.merged,
+        "conflicts_resolved": outcome.conflicts_resolved,
+        "refused": outcome.refused,
+        "regenerated": outcome.regenerated,
+        "warnings": outcome.warnings,
+        "commit": outcome.commit,
+        "error": outcome.error,
     }
 
 
 def _error_payload(base: str | None, message: str) -> dict[str, object]:
     """Return the ``--json`` object of a run that stopped before it had a plan."""
-    return {
-        "base": base,
-        "dry_run": True,
-        "merged": False,
-        "conflicts_resolved": [],
-        "refused": [],
-        "regenerated": [],
-        "warnings": [],
-        "commit": None,
-        "error": message,
-    }
+    return outcome_payload(CatchUpOutcome(base=base, dry_run=True, error=message))
+
+
+def _behind_text(plan: CatchUpPlan) -> str:
+    """Return the ``Behind`` header value of *plan*."""
+    return f"{plan.behind} commit{'' if plan.behind == 1 else 's'}"
 
 
 def render_preview(p: DryRunPrinter, plan: CatchUpPlan) -> None:
     """Print a preview in the house dry-run layout.
 
     It shows the base, the behind count, the predicted conflicts split into the
-    ones rrt regenerates and the ones it refuses, and the writer commands.
+    ones rrt regenerates and the ones it refuses, and the writer commands. A
+    refused preview ends with the same dry-run completion line as a clean one.
     """
     p.blank_line()
     p.header(
         f"Catch up with {_shown(plan.base_ref)}",
         Base=f"{_shown(plan.base_ref)} ({plan.base_sha[:12]})",
-        Behind=f"{plan.behind} commit{'' if plan.behind == 1 else 's'}",
+        Behind=_behind_text(plan),
     )
     if plan.behind == 0:
         p.ok("Already up to date; there is nothing to merge.")
@@ -506,7 +1059,7 @@ def render_preview(p: DryRunPrinter, plan: CatchUpPlan) -> None:
         p.section("Conflicts refused")
         for path in plan.refused:
             p.file_entry("conflict", _shown(path))
-        p.warn("rrt never resolves conflicts in files it does not own; resolve them yourself.")
+        p.warn("rrt never resolves conflicts it does not own; resolve them yourself.")
     if plan.regenerators:
         p.section("Regenerators")
         for item in plan.regenerators:
@@ -515,11 +1068,45 @@ def render_preview(p: DryRunPrinter, plan: CatchUpPlan) -> None:
             else:
                 p.would_run(_describe(item))
     for note in plan.notes:
-        p.warn(note)
-    if plan.refused:
+        p.warn(_shown(note))
+    if plan.refused or plan.blocked:
         p.line("The merge would be refused.", ok=False)
+        p.completion()
     else:
         p.footer("Preview only; pass --apply to merge.")
+
+
+def render_outcome(p: DryRunPrinter, plan: CatchUpPlan, outcome: CatchUpOutcome) -> None:
+    """Print the result of ``--apply``: what was resolved, rebuilt, kept and committed."""
+    p.blank_line()
+    p.header(
+        f"Catch up with {_shown(plan.base_ref)}",
+        Base=f"{_shown(plan.base_ref)} ({plan.base_sha[:12]})",
+        Behind=_behind_text(plan),
+    )
+    if outcome.refused:
+        p.section("Conflicts refused")
+        for path in outcome.refused:
+            p.file_entry("conflict", _shown(path))
+    if outcome.conflicts_resolved:
+        p.section("Conflicts resolved by rrt")
+        for path in outcome.conflicts_resolved:
+            p.file_entry("conflict", _shown(path))
+    if outcome.regenerated:
+        p.section("Regenerated")
+        for path in outcome.regenerated:
+            p.file_entry("update", _shown(path))
+    for warning in outcome.warnings:
+        p.warn(_shown(warning))
+    if outcome.error is not None:
+        p.line(_shown(outcome.error), ok=False, stream=sys.stderr)
+        p.line("The merge was aborted; the worktree is as it was.", ok=False, stream=sys.stderr)
+    elif outcome.merged:
+        p.footer(
+            f"Merged {_shown(plan.base_ref)} as {(outcome.commit or '')[:12]}; nothing pushed."
+        )
+    else:
+        p.footer("Already up to date; nothing to merge.")
 
 
 def _report_error(p: DryRunPrinter, exc: CatchUpError) -> None:
@@ -535,19 +1122,16 @@ def _write_json(out: IO[str], payload: Mapping[str, object]) -> None:
 
 
 def cmd_catch_up(args: argparse.Namespace) -> int:
-    """Preview merging the default branch into the current branch.
+    """Preview or perform merging the default branch into the current branch.
 
-    Exit 1 when a refusal is predicted or a precondition fails, otherwise 0.
-    With ``--json`` stdout carries one object and human lines go to stderr.
-
-    Raises:
-        NotImplementedError: With ``--apply``, which has no implementation yet.
+    Without ``--apply`` this previews and exits 1 when a refusal is predicted or
+    a precondition fails. With ``--apply`` it merges, regenerates and commits,
+    and exits 1 when it refused or stopped. Either way, with ``--json`` stdout
+    carries one object and human lines go to stderr.
     """
     opts = CatchUpOptions(base=args.base, apply=bool(args.apply), fetch=not args.no_fetch)
-    if opts.apply:
-        raise NotImplementedError("rrt git catch-up --apply is not available yet; run a preview.")
     as_json = bool(getattr(args, "json", False))
-    p = DryRunPrinter(True, verbose=getattr(args, "verbose", 0) or 0)
+    p = DryRunPrinter(not opts.apply, verbose=getattr(args, "verbose", 0) or 0)
     with json_stdout_guard(as_json) as json_out:
         try:
             plan = plan_catch_up(Path.cwd(), opts)
@@ -557,22 +1141,29 @@ def cmd_catch_up(args: argparse.Namespace) -> int:
             if as_json:
                 _write_json(json_out, _error_payload(opts.base, str(error)))
             return 1
-        render_preview(p, plan)
+        if not opts.apply:
+            render_preview(p, plan)
+            if as_json:
+                _write_json(json_out, outcome_payload(preview_outcome(plan)))
+            return 1 if plan.refused or plan.blocked else 0
+        outcome = apply_catch_up(plan)
+        render_outcome(p, plan, outcome)
         if as_json:
-            _write_json(json_out, _preview_payload(plan))
-    return 1 if plan.refused else 0
+            _write_json(json_out, outcome_payload(outcome))
+    return 1 if outcome.error is not None else 0
 
 
 def register_catch_up(git_sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Register ``rrt git catch-up``."""
     parser = git_sub.add_parser(
         "catch-up",
-        help="Preview merging the default branch into this branch and regenerating rrt files.",
+        help="Merge the default branch into this branch and regenerate rrt files (preview by default).",
         description=(
-            "Preview merging the default branch into the current branch. rrt-owned files "
-            "that conflict are regenerated inside the merge; a conflict in any other file "
-            "is refused. A merge or rebase already in progress and a dirty worktree are "
-            "refused before anything changes. Never pushes."
+            "Merge the default branch into the current branch. Without --apply this only "
+            "previews. rrt-owned files that conflict are regenerated inside the merge commit; "
+            "a conflict in any other file is refused and the merge is aborted. A merge or "
+            "rebase already in progress and a dirty worktree are refused before anything "
+            "changes. Never pushes and never rebases."
         ),
         epilog=GIT_CATCH_UP_EXAMPLES,
     )
@@ -586,7 +1177,7 @@ def register_catch_up(git_sub: argparse._SubParsersAction[argparse.ArgumentParse
         "--apply",
         action="store_true",
         default=False,
-        help="Perform the merge instead of previewing it.",
+        help="Perform the merge and commit it instead of previewing.",
     )
     parser.add_argument(
         "--no-fetch",
