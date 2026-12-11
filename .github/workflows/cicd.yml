@@ -308,7 +308,21 @@ jobs:
           name: python-package-distributions
           path: dist/
 
+      # The public Sigstore transparency log (Rekor v1) fails uploads now and then
+      # (5xx). One delayed retry rides out a short outage without a full rerun.
       - name: Generate provenance attestation
+        id: attest
+        continue-on-error: true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4
+        with:
+          subject-path: dist/*
+
+      - name: Wait before retrying the attestation
+        if: steps.attest.outcome == 'failure'
+        run: sleep 60
+
+      - name: Retry provenance attestation
+        if: steps.attest.outcome == 'failure'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4
         with:
           subject-path: dist/*
@@ -427,8 +441,22 @@ jobs:
       - name: Authenticate to MCP Registry
         run: ./mcp-publisher login github-oidc
 
+      # A rerun after a partial release must not fail on a version that is already
+      # published: the registry refuses duplicates, so treat that answer as done.
       - name: Publish to MCP Registry
-        run: ./mcp-publisher publish
+        run: |
+          set +e
+          output=$(./mcp-publisher publish 2>&1)
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            if printf '%s' "$output" | grep -q "cannot publish duplicate version"; then
+              echo "::notice::This version is already in the MCP Registry; nothing to publish."
+              exit 0
+            fi
+            exit "$status"
+          fi
 
   github-release:
     name: 🎁 Create GitHub release
@@ -438,25 +466,44 @@ jobs:
     permissions:
       contents: write
     steps:
+      # A published release is immutable, so a rerun cannot replace its assets.
+      # When the release already exists, the job has nothing left to do.
+      - name: Check for an existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>&1; then
+            echo "::notice::Release $TAG already exists; skipping."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download distribution artifacts
+        if: steps.existing.outputs.exists != 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8
         with:
           name: python-package-distributions
           path: dist/
 
       - name: Download SBOM artifact
+        if: steps.existing.outputs.exists != 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8
         with:
           name: sbom
           path: .
 
       - name: Download .mcpb artifact
+        if: steps.existing.outputs.exists != 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8
         with:
           name: mcpb-package
           path: dist/
 
       - name: Create GitHub release
+        if: steps.existing.outputs.exists != 'true'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3
         with:
           generate_release_notes: true
