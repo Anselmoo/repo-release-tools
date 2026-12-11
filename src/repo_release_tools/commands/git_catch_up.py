@@ -32,15 +32,21 @@ from pathlib import Path
 from typing import IO, Literal
 
 from repo_release_tools.commands._check_fix import add_json_flag, json_stdout_guard
+from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands.docs_map import MAP_ANCHOR_ID
 from repo_release_tools.commands.git_inspect import collect_generated_paths
 from repo_release_tools.config import RrtConfig, is_missing_tool_rrt_error, load_config
 from repo_release_tools.state import (
+    ARCH_BASELINE_DEFAULT,
     ARTIFACTS_LOCK_DEFAULT,
+    DOCS_LOCK_DEFAULT,
+    DOCS_MAP_LOCK_DEFAULT,
     DRIFT_LOCK_DEFAULT,
     GATES_DEFAULT,
     HEALTH_LOCK_DEFAULT,
     TREE_LOCK_DEFAULT,
+    TREE_MANIFEST_GZ_NAME,
+    TREE_MANIFEST_NAME,
     merge_gates,
     parse_gates,
     render_gates,
@@ -51,6 +57,7 @@ from repo_release_tools.workflow import git
 
 GIT_CATCH_UP_EXAMPLES = """\
   $ rrt git catch-up
+  $ rrt git catch-up --dry-run
   $ rrt git catch-up --apply
   $ rrt git catch-up --base origin/develop --no-fetch
   $ rrt git catch-up --json"""
@@ -74,6 +81,15 @@ _LOCK_OWNERS: dict[str, Owner] = {
     DRIFT_LOCK_DEFAULT: "drift-lock",
     HEALTH_LOCK_DEFAULT: "health-lock",
 }
+_STATE_FILES: frozenset[str] = frozenset(
+    {
+        DOCS_LOCK_DEFAULT,
+        DOCS_MAP_LOCK_DEFAULT,
+        ARCH_BASELINE_DEFAULT,
+        _STATE_PREFIX + TREE_MANIFEST_NAME,
+        _STATE_PREFIX + TREE_MANIFEST_GZ_NAME,
+    }
+)
 _COMMANDS: dict[Owner, tuple[str, ...]] = {
     "tree-lock": ("tree", "--snapshot"),
     "docs-map": ("docs", "map"),
@@ -182,10 +198,12 @@ class CatchUpPlan:
 def owner_of(path: str, sources: Mapping[str, str], config: RrtConfig | None) -> Owner | None:
     """Return the rrt writer that owns *path*, or ``None`` for a path rrt never touches.
 
-    Anything under ``.rrt/`` is rrt state: the tree, artifacts, drift and health
-    locks and the gates file have their own owner and every other file is
-    ``rrt-state``. Outside ``.rrt/``, a docs-map target is ``docs-map``, and a
-    path that ``[tool.rrt.git].generated`` names is ``git-generated``. The
+    Under ``.rrt/`` only generated state is owned: the tree, artifacts, drift and
+    health locks and the gates file have their own owner, and the remaining
+    state files rrt writes (the docs lock, the tree manifest and the architecture
+    baseline) are ``rrt-state``. Any other ``.rrt/`` path, such as a hand-written
+    template, is not owned. Outside ``.rrt/``, a docs-map target is ``docs-map``,
+    and a path that ``[tool.rrt.git].generated`` names is ``git-generated``. The
     patterns also claim a path that *sources* lacks, such as a file only the
     other side added.
 
@@ -194,8 +212,10 @@ def owner_of(path: str, sources: Mapping[str, str], config: RrtConfig | None) ->
         sources: ``{path: source}`` from :func:`collect_generated_paths`.
         config: The loaded rrt configuration, or ``None`` without one.
     """
-    if path.startswith(_STATE_PREFIX):
-        return _LOCK_OWNERS.get(path, "rrt-state")
+    if path in _LOCK_OWNERS:
+        return _LOCK_OWNERS[path]
+    if path in _STATE_FILES:
+        return "rrt-state"
     source = sources.get(path)
     if source == "docs-map":
         return "docs-map"
@@ -919,10 +939,13 @@ def _verify_resolved(root: Path, conflicts: Sequence[str]) -> None:
             raise _Stop(f"{path} still holds conflict markers.", [path])
 
 
-def _abort_merge(plan: CatchUpPlan, untracked_before: set[str]) -> tuple[bool, list[str]]:
+def _abort_merge(
+    plan: CatchUpPlan, untracked_before: set[str]
+) -> tuple[bool, list[str], list[str]]:
     """Abort the merge rrt started and restore the worktree.
 
-    Returns whether that worked and the new untracked paths that were left in place.
+    Returns whether that worked, the new untracked paths that were left in
+    place, and the warnings about a cleanup that could not run.
 
     ``git merge --abort`` keeps unstaged edits that a writer made to a file the
     merge did not touch, and it keeps files a writer created. The worktree was
@@ -932,6 +955,8 @@ def _abort_merge(plan: CatchUpPlan, untracked_before: set[str]) -> tuple[bool, l
     stays and the caller names it. Ownership is read from the merged worktree
     before the abort, because a directory the merge brought in is gone afterwards.
     When it cannot be read, for any reason, nothing is removed and the abort still runs.
+    A cleanup that cannot list the untracked files or run ``git clean`` counts as
+    not done: it never raises, so the caller still reports the original error.
     """
     root = plan.root
     try:
@@ -940,13 +965,16 @@ def _abort_merge(plan: CatchUpPlan, untracked_before: set[str]) -> tuple[bool, l
         owned = set()
     aborted = _git(root, "merge", "--abort").returncode == 0
     restored = _git(root, "restore", "--worktree", "--source=HEAD", "--", ".").returncode == 0
-    created = [path for path in git.untracked_paths(root) if path not in untracked_before]
-    removable = [path for path in created if path in owned]
-    cleaned = (
-        not removable or _git(root, "clean", "-fdq", "--", *_literal(removable)).returncode == 0
-    )
+    try:
+        created = [path for path in git.untracked_paths(root) if path not in untracked_before]
+        removable = [path for path in created if path in owned]
+        cleaned = (
+            not removable or _git(root, "clean", "-fdq", "--", *_literal(removable)).returncode == 0
+        )
+    except (RuntimeError, OSError) as exc:
+        return False, [], [f"could not clean up the new files after the abort: {exc}"]
     _remove_empty_parents(root, removable)
-    return aborted and restored and cleaned, [path for path in created if path not in owned]
+    return aborted and restored and cleaned, [path for path in created if path not in owned], []
 
 
 def _owned_in_merge(plan: CatchUpPlan, untracked_before: Collection[str]) -> set[str]:
@@ -1062,7 +1090,7 @@ def _conclude(
         shown = ", ".join(_shown(path) for path in left)
         raise _Stop(f"Regenerated files would be missing from the merge commit: {shown}")
 
-    committed = _git(root, "commit", "--no-edit")
+    committed = _git(root, "commit", "--no-edit", "--cleanup=strip")
     if committed.returncode != 0:
         raise _Stop(_commit_failure(committed))
     outcome.commit = git.resolve_commit(root, "HEAD")
@@ -1082,7 +1110,8 @@ def apply_catch_up(
     up-to-date branch ends the run with ``merged=False``. Conflicts that no
     writer owns, or that rrt cannot resolve safely, abort the merge and are
     listed in ``refused``. The rest are resolved, the writers run in plan order
-    with their files staged, and ``git commit --no-edit`` makes the merge commit.
+    with their files staged, and ``git commit --no-edit --cleanup=strip`` makes the
+    merge commit, so git's ``# Conflicts:`` comment block never reaches the message.
     Its subject is the one git writes for merging the base by name, such as
     ``Merge remote-tracking branch 'origin/main'``. A failure at any point aborts the merge and
     restores the worktree and index. A merge or rebase that rrt did not start is
@@ -1098,7 +1127,7 @@ def apply_catch_up(
     """
     outcome = CatchUpOutcome(base=plan.base_ref, dry_run=False, warnings=list(plan.notes))
     if plan.blocked:
-        outcome.error = "The merge cannot run: " + "; ".join(plan.notes)
+        outcome.error = _blocked_error(plan)
         return outcome
     try:
         untracked_before = set(_require_clean_and_untracked(plan.root))
@@ -1120,6 +1149,11 @@ def apply_catch_up(
         _abort_merge(plan, untracked_before)
         raise
     return outcome
+
+
+def _blocked_error(plan: CatchUpPlan) -> str:
+    """Return the reason a blocked *plan* cannot be merged, from its notes."""
+    return "The merge cannot run: " + "; ".join(plan.notes)
 
 
 def _require_clean_and_untracked(root: Path) -> list[str]:
@@ -1149,7 +1183,8 @@ def _fail(
     outcome.warnings = list(plan.notes)
     outcome.refused = exc.refused if isinstance(exc, _Stop) else []
     outcome.error = str(exc)
-    restored, kept = _abort_merge(plan, untracked_before)
+    restored, kept, problems = _abort_merge(plan, untracked_before)
+    outcome.warnings.extend(problems)
     if not restored:
         outcome.warnings.append("git merge --abort did not finish; check git status")
     if kept:
@@ -1202,7 +1237,8 @@ def preview_outcome(plan: CatchUpPlan) -> CatchUpOutcome:
     """Return what applying *plan* would do, as an outcome with ``dry_run=True``.
 
     ``merged`` is false because a preview merges nothing, and the plan notes
-    are the warnings.
+    are the warnings. A blocked plan also sets ``error`` to the blocking reason,
+    exactly as applying it would.
     """
     return CatchUpOutcome(
         base=plan.base_ref,
@@ -1211,6 +1247,7 @@ def preview_outcome(plan: CatchUpPlan) -> CatchUpOutcome:
         refused=list(plan.refused),
         regenerated=_regenerated_in(plan.regenerators),
         warnings=list(plan.notes),
+        error=_blocked_error(plan) if plan.blocked else None,
     )
 
 
@@ -1229,9 +1266,13 @@ def outcome_payload(outcome: CatchUpOutcome) -> dict[str, object]:
     }
 
 
-def _error_payload(base: str | None, message: str) -> dict[str, object]:
-    """Return the ``--json`` object of a run that stopped before it had a plan."""
-    return outcome_payload(CatchUpOutcome(base=base, dry_run=True, error=message))
+def _error_payload(base: str | None, message: str, *, dry_run: bool) -> dict[str, object]:
+    """Return the ``--json`` object of a run that stopped before it had a plan.
+
+    *dry_run* is false when ``--apply`` was given, so the object never claims a
+    preview for a run that was meant to merge.
+    """
+    return outcome_payload(CatchUpOutcome(base=base, dry_run=dry_run, error=message))
 
 
 def _behind_text(plan: CatchUpPlan) -> str:
@@ -1346,7 +1387,7 @@ def cmd_catch_up(args: argparse.Namespace) -> int:
             error = exc if isinstance(exc, CatchUpError) else CatchUpError(str(exc))
             _report_error(p, error)
             if as_json:
-                _write_json(json_out, _error_payload(opts.base, str(error)))
+                _write_json(json_out, _error_payload(opts.base, str(error), dry_run=not opts.apply))
             return 1
         if not opts.apply:
             render_preview(p, plan)
@@ -1380,11 +1421,16 @@ def register_catch_up(git_sub: argparse._SubParsersAction[argparse.ArgumentParse
         default=None,
         help="Ref to merge in (default: <primary_remote>/<default branch>).",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--apply",
         action="store_true",
         default=False,
         help="Perform the merge and commit it instead of previewing.",
+    )
+    add_dry_run_flag(
+        mode,
+        help_text="Preview the merge without changing anything (the default); not with --apply.",
     )
     parser.add_argument(
         "--no-fetch",
