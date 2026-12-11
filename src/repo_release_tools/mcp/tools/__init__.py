@@ -72,7 +72,7 @@ registration in dependency order.
   defaults to `dry_run=True`. Returns a `LandResult` with one entry per step.
 - **`rrt_git_catch_up`** — Merges the default branch into the current branch and rebuilds
   rrt-owned files inside the merge commit, sharing `plan_catch_up` / `apply_catch_up` with
-  `rrt git catch-up`. A conflict rrt does not own aborts the merge and is listed in
+  `rrt git catch-up`. A conflict rrt cannot resolve aborts the merge and is listed in
   `refused`. Never pushes. Always defaults to `dry_run=True`. Returns a `MergeCatchUpResult`.
 
 ### `gate_tools` → `rrt_gate_run`

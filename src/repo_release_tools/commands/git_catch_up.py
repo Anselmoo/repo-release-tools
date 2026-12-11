@@ -777,8 +777,14 @@ def _run_regenerators(
     owners: Mapping[str, Owner],
     outcome: CatchUpOutcome,
     runners: tuple[Runner, Runner],
+    owned_now: Callable[[], Sequence[str]],
 ) -> None:
-    """Run each writer in order and stage its paths; record what was kept or rebuilt.
+    """Run each writer in order and stage everything rrt owns afterwards.
+
+    A writer can create a file nobody owned before it ran, such as the purpose
+    doc of a directory the merge brought in. After each writer, its own paths and
+    every path ``owned_now`` reports are staged, so no regenerated file is left
+    out of the merge commit.
 
     Raises:
         _Stop: When a writer exits non-zero or staging fails.
@@ -796,7 +802,20 @@ def _run_regenerators(
                 for path in item.paths
                 if (warning := _warning_for(path, owners[path])) is not None
             )
-        _stage(root, item.paths)
+        _stage(root, [*item.paths, *owned_now()])
+
+
+def _left_out(root: Path, touched: set[str]) -> list[str]:
+    """Return the *touched* paths that are modified but unstaged, or untracked and not ignored."""
+    unstaged = _git(root, "diff", "--name-only", "-z", "--")
+    untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--")
+    found = {
+        os.fsdecode(item)
+        for result in (unstaged, untracked)
+        for item in result.stdout.split(b"\0")
+        if item
+    }
+    return sorted(found & touched)
 
 
 def _verify_resolved(root: Path, conflicts: Sequence[str]) -> None:
@@ -842,8 +861,31 @@ def _remove_empty_parents(root: Path, paths: Sequence[str]) -> None:
                 break
 
 
+def _merged_ownership(
+    plan: CatchUpPlan, conflicts: Sequence[str]
+) -> tuple[list[tuple[str, Owner]], RrtConfig | None]:
+    """Return the rrt-owned paths of the merged worktree and the configuration it carries.
+
+    The merge can bring in configuration, a lock or a source directory the plan
+    did not know, so ownership is read again from the worktree as it is now.
+
+    Raises:
+        _Stop: When the merged configuration or the owned paths cannot be read.
+    """
+    try:
+        config = _load_config(plan.root)
+        return _owned_paths(plan.root, config, conflicts, plan.base_sha), config
+    except CatchUpError as exc:
+        raise _Stop(str(exc)) from exc
+
+
 def _conclude(plan: CatchUpPlan, outcome: CatchUpOutcome, runners: tuple[Runner, Runner]) -> None:
     """Resolve, regenerate, verify and commit the merge that is waiting in the worktree.
+
+    Ownership is recomputed after the conflicts are resolved and again after every
+    writer. Everything rrt owns then is staged, and a path rrt touched that is still
+    unstaged or untracked before the commit aborts the run instead of leaving a
+    partial merge commit.
 
     Raises:
         _Stop: When the merge cannot be finished.
@@ -865,13 +907,25 @@ def _conclude(plan: CatchUpPlan, outcome: CatchUpOutcome, runners: tuple[Runner,
         if path not in owners or not _resolve_conflict(root, path, owners[path], stages)
     ]
     if refused:
-        raise _Stop("Conflicts in files rrt does not own; nothing was merged.", refused)
+        raise _Stop("Conflicts rrt cannot resolve; nothing was merged.", refused)
 
-    regenerators = regenerators_for(sorted(owners.items()), plan.config, conflicted=set(conflicts))
-    _run_regenerators(root, regenerators, owners, outcome, runners)
+    merged_owned, config = _merged_ownership(plan, conflicts)
+    owners.update(merged_owned)
+    regenerators = regenerators_for(sorted(owners.items()), config, conflicted=set(conflicts))
+
+    def owned_now() -> list[str]:
+        return [path for path, _ in _merged_ownership(plan, conflicts)[0]]
+
+    _run_regenerators(root, regenerators, owners, outcome, runners, owned_now)
     outcome.conflicts_resolved = list(conflicts)
     outcome.regenerated = _regenerated_in(regenerators)
     _verify_resolved(root, conflicts)
+
+    touched = {*conflicts, *owned_now(), *(path for item in regenerators for path in item.paths)}
+    left = _left_out(root, touched)
+    if left:
+        shown = ", ".join(_shown(path) for path in left)
+        raise _Stop(f"Regenerated files would be missing from the merge commit: {shown}")
 
     committed = _git(root, "commit", "--no-edit")
     if committed.returncode != 0:
@@ -923,7 +977,7 @@ def apply_catch_up(
     try:
         _conclude(plan, outcome, (runner, generator_runner))
     except (_Stop, RuntimeError, OSError) as exc:
-        _fail(plan.root, outcome, exc, untracked_before)
+        _fail(plan.root, outcome, exc, untracked_before, plan.notes)
     except BaseException:
         _abort_merge(plan.root, untracked_before)
         raise
@@ -945,10 +999,16 @@ def _fail(
     outcome: CatchUpOutcome,
     exc: _Stop | RuntimeError | OSError,
     untracked_before: set[str],
+    notes: Sequence[str],
 ) -> None:
-    """Abort the merge and turn *exc* into the error and refused paths of *outcome*."""
+    """Abort the merge and turn *exc* into the error and refused paths of *outcome*.
+
+    The warnings a run added, such as "kept the default branch version", describe
+    work that is now undone, so only the plan *notes* stay.
+    """
     outcome.conflicts_resolved = []
     outcome.regenerated = []
+    outcome.warnings = list(notes)
     outcome.refused = exc.refused if isinstance(exc, _Stop) else []
     outcome.error = str(exc)
     if not _abort_merge(root, untracked_before):
@@ -1059,7 +1119,7 @@ def render_preview(p: DryRunPrinter, plan: CatchUpPlan) -> None:
         p.section("Conflicts refused")
         for path in plan.refused:
             p.file_entry("conflict", _shown(path))
-        p.warn("rrt never resolves conflicts it does not own; resolve them yourself.")
+        p.warn("rrt cannot resolve these conflicts; resolve them yourself.")
     if plan.regenerators:
         p.section("Regenerators")
         for item in plan.regenerators:

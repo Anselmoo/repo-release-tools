@@ -292,7 +292,7 @@ def register(mcp: FastMCP) -> None:
         """Merge the default branch into the current branch and regenerate rrt-owned files.
 
         Lock files and generated files that both branches changed are rebuilt inside the
-        merge commit. A conflict in any file rrt does not own, a prose conflict in a docs
+        merge commit. A conflict in a file rrt does not own, a prose conflict in a docs
         map file and a gates conflict with different purposes are refused: the merge is
         aborted and the worktree is as before. A merge or rebase already in progress and a
         dirty worktree are refused. Local only — never pushes, never rebases. base defaults

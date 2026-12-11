@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import dataclasses
 import json
 import os
 import subprocess
@@ -618,6 +619,8 @@ def test_preview_lists_regenerators_and_conflict_groups(
     assert "refused" in captured.out
     assert "README.md" in captured.out
     assert "take the base branch version" in captured.out
+    assert "rrt cannot resolve these conflicts" in captured.out + captured.err
+    assert "does not own" not in captured.out + captured.err
 
 
 def test_preview_shows_the_regenerator_commands(
@@ -812,7 +815,7 @@ def test_catch_up_is_registered_with_its_flags() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Task 9: --apply
+# --apply
 # ---------------------------------------------------------------------------
 
 _APPLY_TOOLS = ("push", "rebase")
@@ -967,7 +970,7 @@ def test_refusal_in_text_mode_names_the_path_and_the_abort(
     assert cmd_catch_up(_args("--apply")) == 1
     captured = capsys.readouterr()
     assert "README.md" in captured.out
-    assert "nothing was merged" in captured.err
+    assert "Conflicts rrt cannot resolve; nothing was merged." in captured.err
     assert "aborted" in captured.err
 
 
@@ -1125,6 +1128,95 @@ def test_preview_and_apply_agree_on_what_is_resolved(
     applied = json.loads(capsys.readouterr().out)
     assert preview["conflicts_resolved"] == applied["conflicts_resolved"]
     assert preview["refused"] == applied["refused"] == []
+
+
+def _docs_map_new_directory(rig: Rig) -> None:
+    """Add a directory on ``main`` that has sources but no purpose doc, and a local commit."""
+    rig.advance_origin({"src/pkg/sub/c.py": '"""C."""\n'}, "feat: sub package")
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+
+
+def test_a_purpose_doc_for_a_directory_the_base_added_is_in_the_merge_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig = _docs_map_rig(tmp_path, monkeypatch)
+    _docs_map_new_directory(rig)
+    head_before = _git(rig.work, "rev-parse", "HEAD")
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["merged"] is True
+    readme = "src/pkg/sub/README.md"
+    assert (rig.work / readme).is_file()
+    assert _parents(rig.work)[0] == head_before
+    assert readme in _git(rig.work, "diff", "--name-only", "HEAD^1", "HEAD").splitlines()
+    assert _git(rig.work, "status", "--porcelain") == ""
+    assert _rrt(rig.work, "docs", "map", "--check", check=False).returncode == 0
+
+
+def test_a_regenerated_file_that_is_not_staged_aborts_before_the_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rig = _docs_map_rig(tmp_path, monkeypatch)
+    _docs_map_new_directory(rig)
+    before = _snapshot(rig.work)
+    monkeypatch.setattr(git_catch_up, "_stage", lambda root, paths: None)
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["merged"] is False
+    assert payload["commit"] is None
+    assert payload["error"].startswith("Regenerated files would be missing from the merge commit")
+    assert "src/pkg/sub/README.md" in payload["error"]
+    assert "src/pkg/README.md" in payload["error"]
+    assert payload["refused"] == []
+    assert not _merge_head(rig.work).exists()
+    assert not (rig.work / "src/pkg/sub/README.md").exists()
+    assert _snapshot(rig.work) == before
+
+
+def test_a_configuration_the_merge_broke_aborts_the_merge(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig.advance_origin({"pyproject.toml": _PYPROJECT + "\n[tool.rrt.git]\ngenerated = 3\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    before = _snapshot(rig.work)
+    plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=True))
+
+    outcome = git_catch_up.apply_catch_up(plan)
+
+    assert outcome.merged is False
+    assert outcome.error is not None
+    assert outcome.error.startswith("Failed to load rrt configuration")
+    assert not _merge_head(rig.work).exists()
+    assert _snapshot(rig.work) == before
+    capsys.readouterr()
+
+
+def test_a_failed_run_drops_the_warnings_it_added_and_keeps_the_plan_notes(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig.advance_origin({"gen/a.txt": "up\n"})
+    _commit(rig.work, {"gen/a.txt": "me\n"}, "docs: local")
+    for name in ("pre-merge-commit", "pre-commit"):
+        hook = rig.work / ".git" / "hooks" / name
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+    plan = dataclasses.replace(
+        plan_catch_up(rig.work, CatchUpOptions(base=None, apply=True)), notes=["a plan note"]
+    )
+
+    outcome = git_catch_up.apply_catch_up(plan)
+
+    assert outcome.error is not None
+    assert outcome.error.startswith("git commit failed")
+    assert outcome.warnings == ["a plan note"]
+    assert (rig.work / "gen/a.txt").read_text(encoding="utf-8") == "me\n"
+    capsys.readouterr()
 
 
 def test_generated_path_without_generator_takes_theirs_with_warning(
@@ -1654,7 +1746,7 @@ def test_a_blob_the_prediction_cannot_read_is_refused(
 
 
 # ---------------------------------------------------------------------------
-# workflow/git.py: the helpers task 9 adds
+# workflow/git.py: the helpers the apply step uses
 # ---------------------------------------------------------------------------
 
 
