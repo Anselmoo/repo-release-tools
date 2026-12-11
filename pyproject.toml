@@ -1,6 +1,6 @@
 [project]
 name = "repo-release-tools"
-version = "1.20.0"
+version = "2.0.0"
 description = "Config-driven branch and release helpers for Git repositories"
 readme = "README.md"
 license = "MIT"
@@ -67,7 +67,7 @@ dev = [
     "pytest>=8.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.14.0",
-    "ty>=0.0.26",
+    "ty>=1.4.0",
     "libcst>=0.4.0",
     "packaging>=24",
 ]
@@ -575,7 +575,7 @@ output-format = "full"
 possibly-unresolved-reference = "error"
 import-not-found = "error"
 missing-argument = "error"
-invalid-return-type = "error"
+invalid-explicit-return = "error"
 unused-ignore-comment = "warn"
 
 [tool.pytest.ini_options]

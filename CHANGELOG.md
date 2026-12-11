@@ -1,7 +1,11 @@
 ## [Unreleased]
 
-### Changed
-- **tree**: migrate by running `rrt tree --snapshot` on the default branch and merging it into open branches, then `git rm .rrt/docs_map.lock.toml` and optionally register the `rrt-tree-lock` merge driver
+## [2.0.0] - 2026-12-11
+### Breaking Changes
+- **tree**: `.rrt/tree.lock.toml` uses schema 2: git-tracked leaf paths only, hash-ordered, no timestamps or totals. rrt 1.x cannot read it, so every clone and CI job needs rrt 2.0
+- **tree**: the lock lists symlinks as leaves and leaves out untracked files and implied parent directories, so the first `rrt tree --snapshot` rewrites most of the file
+- **docs**: `.rrt/docs_map.lock.toml` is retired. `rrt docs map --check` compares the target files directly, and `[tool.rrt.docs.map].lock_file` is accepted but ignored
+- **migration**: upgrade rrt to 2.0 everywhere, run `rrt tree --snapshot` on the default branch and merge it into open branches, then `git rm .rrt/docs_map.lock.toml`. Optionally add `.rrt/tree.lock.toml merge=rrt-tree-lock` to `.gitattributes` and register the driver per clone: `git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"`
 
 ### Fixed
 - **tree**: list a symlink as a leaf and report unreadable drift and artifact files as errors
