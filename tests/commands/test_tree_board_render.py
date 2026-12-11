@@ -913,23 +913,41 @@ def test_a_forbidden_rename_is_undone_and_not_declarable() -> None:
     assert row.alt_fix is None
 
 
-def test_a_forbidden_row_with_a_non_utf8_name_carries_the_byte_glob_hint() -> None:
+@pytest.mark.parametrize(
+    ("entry", "reason", "hint"),
+    [
+        (
+            "src/acme/bad\udce9dir/mod.py",
+            "arch-undeclared",
+            "declare it as a unit in [tool.rrt.architecture]",
+        ),
+        (
+            "src/acme/core/bad\udce9.py",
+            "arch-unplaced",
+            "place unit 'core' in [tool.rrt.architecture].layers",
+        ),
+    ],
+)
+def test_a_forbidden_row_with_a_non_utf8_name_carries_the_byte_glob_hint(
+    entry: str, reason: str, hint: str
+) -> None:
     from repo_release_tools.config.arch_config import _load_architecture_config
 
     arch = _load_architecture_config(
-        {"root": "src/acme", "top_level_files": [], "layers": [], "units": [{"name": "core"}]}
+        {
+            "root": "src/acme",
+            "top_level_files": [],
+            "layers": ["other"],
+            "units": [{"name": "core"}, {"name": "other"}],
+        }
     )
-    board = make_board(
-        [DiffEntry("added", "src/acme/bad\udce9dir/mod.py")], policy=make_policy(arch=arch)
-    )
+    board = make_board([DiffEntry("added", entry)], policy=make_policy(arch=arch))
 
     row = board.rows[0]
-    assert row.reason == "arch-undeclared"
-    assert row.hint == (
-        "declare it as a unit in [tool.rrt.architecture]; "
-        "name is not valid UTF-8 (shown escaped); "
-        "remove it with a byte glob such as git rm -- 'src/acme/bad?dir/mod.py'"
-    )
+    assert row.reason == reason
+    assert row.fix is not None and row.fix.command.startswith("git rm -- ")
+    assert row.alt_fix is None
+    assert row.hint is not None and row.hint.startswith(f"{hint}; name is not valid UTF-8 (")
 
 
 def test_a_failing_rename_with_a_non_utf8_name_falls_back_to_git_rm() -> None:

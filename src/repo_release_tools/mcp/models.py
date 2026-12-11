@@ -173,8 +173,9 @@ for a dry run, a missing executable, or a timeout.
 Result of `rrt_tree_board`: the arrivals board of the branch. `TreeBoardResult` carries the
 `status` (`ok`, `undeclared`, `forbidden-gate`, `base-unreachable` or `error`), the CLI
 `exit_code`, the `counts`, one `TreeBoardRowModel` per file and the untracked paths. Each
-row names its `gate`, `reason` and, when it fails, a `CheckFixModel` with the `command`
-that cures it and the files that command `touches`. `TreeBoardBaseModel` says how the
+row names its `gate`, `reason` and, when it fails and a command cures it, a `CheckFixModel`
+with that `command` and the files it `touches`. A row that only a config edit cures has a
+`hint` and no fix. `TreeBoardBaseModel` says how the
 base commit was resolved. The rename source of a row is `from_path`, because Pydantic
 cannot name a field `from`; the CLI's `--json` object calls it `from`.
 

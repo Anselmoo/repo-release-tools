@@ -22,8 +22,9 @@ Declarations come from `.rrt/gates.toml` and apply even without rrt config.
 
 The board turns a list of diff entries into rows, grouped as arrivals,
 departures, gate changes and regenerated paths. Building is pure: it reads no
-file and runs no git command. A departure is never a violation. Each failing
-row carries the command that cures it, and a second one where two cures exist.
+file and runs no git command. A departure is never a violation. A failing row
+carries the command that cures it, and a second one where two cures exist.
+Where only a config edit cures it, the row carries a hint and no command.
 A `"."` key in `[tool.rrt.docs.map].purpose` is ignored, because only
 directories below the map root carry a purpose.
 
