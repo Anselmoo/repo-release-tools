@@ -180,6 +180,7 @@ paths = [
     "tests/mcp/test_apps.py",
     "tests/mcp/test_git_catch_up_tool.py",
     "tests/mcp/test_git_land_tools.py",
+    "src/repo_release_tools/commands/_tree_board_args.py",
     "tests/version/test_version_package.py",
     "tests/version/test_pep440.py",
     "docs/src/styles/tokens/fonts.css",

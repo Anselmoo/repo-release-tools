@@ -709,8 +709,12 @@ def test_failure_after_the_base_resolves_keeps_base_head_and_untracked(
 def test_head_failure_gives_an_error_board_with_the_base(
     repo: Path, base: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def boom(*_args: object, **_kwargs: object) -> None:
-        raise OSError("cannot read HEAD")
+    real = tree_board.git.resolve_commit
+
+    def boom(cwd: Path, ref: str) -> str | None:
+        if ref == "HEAD":
+            raise OSError("cannot read HEAD")
+        return real(cwd, ref)
 
     monkeypatch.setattr(tree_board.git, "resolve_commit", boom)
 
@@ -721,6 +725,7 @@ def test_head_failure_gives_an_error_board_with_the_base(
     assert board.status == "error"
     assert board.error == "cannot read HEAD"
     assert board.head is None
+    assert board.base.sha == base
 
 
 def test_run_board_at_finds_the_root_from_a_subdirectory(repo: Path, base: str) -> None:

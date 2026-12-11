@@ -36,7 +36,7 @@ from dataclasses import replace
 from pathlib import Path, PurePath
 
 from repo_release_tools.architecture.core import arch_root_prefix
-from repo_release_tools.commands._check_fix import add_json_flag, json_stdout_guard
+from repo_release_tools.commands._check_fix import json_stdout_guard
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._tree_board import (
     BaseResolution,
@@ -46,6 +46,7 @@ from repo_release_tools.commands._tree_board import (
     load_gate_policy,
     resolve_base,
 )
+from repo_release_tools.commands._tree_board_args import add_tree_board_arguments
 from repo_release_tools.commands._tree_board_render import (
     board_to_json,
     oneline,
@@ -477,48 +478,6 @@ def cmd_tree_board(args: argparse.Namespace) -> int:
     return code
 
 
-def add_tree_board_arguments(parser: argparse.ArgumentParser) -> None:
-    """Add the `board` arguments and set its handler.
-
-    ``--json`` and ``--markdown`` exclude each other. ``--strict`` and
-    ``--no-strict`` default to ``None``, which reads the config value.
-    """
-    parser.add_argument("--base", metavar="SHA", help="Diff against this commit.")
-    parser.add_argument(
-        "--strict",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Exit 1 on violations (default: [tool.rrt.tree].board_strict, else advisory).",
-    )
-    output = parser.add_mutually_exclusive_group()
-    add_json_flag(output)
-    output.add_argument(
-        "--markdown",
-        action="store_true",
-        default=False,
-        help="Emit a Markdown note with a stable first line.",
-    )
-    parser.add_argument(
-        "--full",
-        action="store_true",
-        default=False,
-        help="With --markdown, show the full board inline instead of inside <details>.",
-    )
-    parser.add_argument(
-        "--staged",
-        action="store_true",
-        default=False,
-        help="Diff the index instead of HEAD, so staged changes appear.",
-    )
-    parser.add_argument(
-        "--allow-unreachable-base",
-        action="store_true",
-        default=False,
-        help="Exit 0 with a warning when the base cannot be resolved (for advisory hooks).",
-    )
-    parser.set_defaults(handler=cmd_tree_board)
-
-
 def _add_declare_arguments(parser: argparse.ArgumentParser) -> None:
     """Add the `declare` arguments: the path, its purpose and `--dry-run`."""
     parser.add_argument("path", metavar="PATH", help="File or folder (end with / for a folder).")
@@ -545,9 +504,9 @@ def install_tree_verbs(
     verbs = tree_parser.add_subparsers(
         dest="tree_action", metavar="[VERB]", required=False, title="Verbs", prog=tree_parser.prog
     )
-    add_tree_board_arguments(
-        verbs.add_parser("board", help="Compare the working tree against a base.")
-    )
+    board_parser = verbs.add_parser("board", help="Compare the working tree against a base.")
+    add_tree_board_arguments(board_parser)
+    board_parser.set_defaults(handler=cmd_tree_board)
     declare_parser = verbs.add_parser(
         "declare", help=f"Declare a root file or folder in {GATES_DEFAULT}."
     )

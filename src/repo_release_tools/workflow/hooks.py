@@ -1502,11 +1502,11 @@ def main(argv: list[str] | None = None) -> int:
         "tree-board",
         help="Show the files this branch adds, removes or renames (rrt tree board).",
     )
-    # Flags are shared with commands/tree_board.py, so the hook and `rrt tree board`
-    # cannot drift apart. argparse needs them before parsing, so the import runs for
-    # every hook (about 8 ms once hooks.py is loaded) and cannot be module-level:
-    # commands.git_inspect imports this module.
-    from repo_release_tools.commands.tree_board import add_tree_board_arguments
+    # Flags are shared with `rrt tree board`, so the hook and the command cannot drift
+    # apart. argparse needs them before parsing, so the import runs for every hook. It
+    # loads only the small flags module, never the board engine, and cannot be
+    # module-level: commands.git_inspect imports this module.
+    from repo_release_tools.commands._tree_board_args import add_tree_board_arguments
 
     add_tree_board_arguments(tree_board_parser)
     arch_check_parser = subparsers.add_parser(

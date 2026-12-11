@@ -535,6 +535,28 @@ def test_hook_parser_shares_cli_spec(capsys: pytest.CaptureFixture[str]) -> None
     assert hook == cli
 
 
+def test_hook_parser_does_not_load_the_board_engine() -> None:
+    code = (
+        "import sys\n"
+        "from repo_release_tools.workflow import hooks\n"
+        "try:\n"
+        "    hooks.main(['tree-board', '--help'])\n"
+        "except SystemExit:\n"
+        "    pass\n"
+        "heavy = ('_tree_board', 'tree_board', '_tree_board_render', 'git_inspect', 'docs_map')\n"
+        "loaded = [n for n in heavy if f'repo_release_tools.commands.{n}' in sys.modules]\n"
+        "print(loaded)\n"
+        "assert 'repo_release_tools.commands._tree_board_args' in sys.modules\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == "[]"
+
+
 def test_hook_namespace_matches_the_cli_namespace(
     board_repo: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

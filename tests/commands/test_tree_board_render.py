@@ -575,6 +575,27 @@ def test_non_utf8_and_markdown_hostile_paths_render_safely(
     )
 
 
+def test_text_mode_shows_newline_and_tab_in_paths_and_fixes_escaped(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    board = make_board(
+        [DiffEntry("added", "NOTES\n.md"), DiffEntry("added", "tests/a\tb.py")],
+        untracked=("tmp\tx\n.txt",),
+    )
+    row = row_at(board, "NOTES\n.md")
+    assert row.fix is not None and "\n" in row.fix.command
+
+    out = text_of(board, capsys)
+
+    assert "NOTES\\n.md" in out
+    assert "tests/a\\tb.py" in out
+    assert "rrt tree declare 'NOTES\\n.md'" in out
+    assert "git rm -- 'NOTES\\n.md'" in out
+    assert "tmp\\tx\\n.txt" in out
+    assert "\t" not in out
+    assert not any(line.startswith(".md") for line in out.splitlines())
+
+
 def test_a_name_with_a_space_is_quoted_in_the_fix() -> None:
     row = make_board([DiffEntry("added", "a b.md")]).rows[0]
     assert row.alt_fix is not None
