@@ -279,7 +279,7 @@ class _FakeThread:
         self.join_timeout: float | None = None
 
     def start(self) -> None:
-        self._target()  # ty:ignore[call-non-callable]
+        self._target()  # ty:ignore[not-callable]
 
     def join(self, timeout: float | None = None) -> None:
         self.join_timeout = timeout
