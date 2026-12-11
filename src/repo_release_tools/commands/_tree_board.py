@@ -22,8 +22,9 @@ Declarations come from `.rrt/gates.toml` and apply even without rrt config.
 
 The board turns a list of diff entries into rows, grouped as arrivals,
 departures, gate changes and regenerated paths. Building is pure: it reads no
-file and runs no git command. A departure is never a violation. Each failing
-row carries the command that cures it, and a second one where two cures exist.
+file and runs no git command. A departure is never a violation. A failing row
+carries the command that cures it, and a second one where two cures exist.
+Where only a config edit cures it, the row carries a hint and no command.
 A `"."` key in `[tool.rrt.docs.map].purpose` is ignored, because only
 directories below the map root carry a purpose.
 
@@ -619,26 +620,28 @@ def _fixes_for(
     path inside a directory that is new on this branch declares the
     shallowest such directory once, so every arrival under it shares one fix.
     Any other path is declared by itself. ``git rm`` is the alternative.
-    Commands quote the displayed path, so they never raise.
+    Commands quote the path, so they never raise. A name that is not valid
+    UTF-8 gets no command at all, since an escaped name matches no file: its
+    hint gives a byte glob to review instead.
     """
     path = entry.path
     if verdict.allowed:
         return None, None, verdict.hint
-    shown = display_path(path)
+    if not _is_utf8(path):
+        hint = "; ".join(item for item in (verdict.hint, _non_utf8_hint(path)) if item)
+        return None, None, hint
+    shown = path
     remove = CheckFix(f"git rm -- {shlex.quote(shown)}", (shown,))
     undo: CheckFix | None = None
     origin = entry.from_path
-    if entry.change == "renamed" and origin is not None and _is_utf8(origin) and _is_utf8(path):
-        old = display_path(origin)
-        undo = CheckFix(f"git mv -- {shlex.quote(shown)} {shlex.quote(old)}", (old, shown))
+    if entry.change == "renamed" and origin is not None and _is_utf8(origin):
+        undo = CheckFix(f"git mv -- {shlex.quote(shown)} {shlex.quote(origin)}", (origin, shown))
     if verdict.reason in FORBIDDEN_REASONS:
         return undo or remove, None, verdict.hint
-    if not _is_utf8(path):
-        return remove, None, _non_utf8_hint(path)
     target = shown
     folder = _shallowest_new_dir(path, new_dirs) if verdict.reason == "outside-gates" else None
     if folder is not None:
-        target = f"{display_path(folder)}/"
+        target = f"{folder}/"
     declare = CheckFix(
         f'rrt tree declare {shlex.quote(target)} "<purpose>"',
         (".rrt/gates.toml",),
@@ -691,8 +694,8 @@ def _is_map_target(directory: str, config: MapConfig) -> bool:
 
     Mirrors the directory filter of ``rrt docs map`` without touching the disk.
     """
-    root = config.root.strip("/")
-    if root not in ("", "."):
+    root = PurePosixPath(config.root.strip("/")).as_posix()
+    if root != ".":
         if not directory.startswith(f"{root}/"):
             return False
         relative = directory[len(root) + 1 :]
@@ -704,6 +707,35 @@ def _is_map_target(directory: str, config: MapConfig) -> bool:
     if any(fnmatch(directory, pattern) for pattern in config.exclude):
         return False
     return not config.include or any(fnmatch(directory, pattern) for pattern in config.include)
+
+
+def inside_arch_root(path: str, arch: ArchitectureConfig) -> bool:
+    """Return whether *path* lies where the architecture model decides.
+
+    Mirrors the board's classification: a sibling such as `src/acme2` is
+    outside the root `src/acme`, and with a root of `.` repo-root files stay
+    declarable because the board handles them before the architecture.
+    """
+    _root, prefix = arch_root_prefix(arch)
+    return path.startswith(prefix) and (bool(prefix) or "/" in path)
+
+
+def _purpose_fix(directory: str, policy: GatePolicy) -> tuple[CheckFix | None, str]:
+    """Return the fix and the hint of a new docs-map directory that lacks a purpose.
+
+    Only a declaration or a ``[tool.rrt.docs.map.purpose]`` entry clears the
+    row; ``rrt docs map`` does not. Inside the architecture root `rrt tree
+    declare` refuses, and a name that is not UTF-8 cannot be declared, so
+    those rows carry the hint alone.
+    """
+    shown = display_path(directory)
+    key = f'add [tool.rrt.docs.map.purpose] "{shown}"'
+    if not _is_utf8(directory):
+        return None, f"{key}; {_non_utf8_hint(directory)}"
+    if policy.arch is not None and inside_arch_root(f"{directory}/", policy.arch):
+        return None, key
+    command = f'rrt tree declare {shlex.quote(f"{shown}/")} "<purpose>"'
+    return CheckFix(command, (".rrt/gates.toml",)), f"or {key}"
 
 
 def _new_dir_rows(
@@ -730,9 +762,7 @@ def _new_dir_rows(
             continue
         if config.purpose.get(directory, "").strip() or f"{directory}/" in policy.exceptions:
             continue
-        shown = display_path(directory)
-        fix = CheckFix("rrt docs map", (f"{shown}/{config.file_name}",))
-        hint = f'add [tool.rrt.docs.map.purpose] "{shown}"'
+        fix, hint = _purpose_fix(directory, policy)
         gate = classify_path(arrived[directory], policy).gate
         rows.append(
             BoardRow(

@@ -428,10 +428,68 @@ def test_purpose_missing_row_for_new_target_dir() -> None:
         "purpose-missing",
         False,
     )
-    assert row.fix == CheckFix("rrt docs map", ("src/acme/new/README.md",))
-    assert row.hint == 'add [tool.rrt.docs.map.purpose] "src/acme/new"'
+    assert row.fix == CheckFix('rrt tree declare src/acme/new/ "<purpose>"', (".rrt/gates.toml",))
+    assert row.alt_fix is None
+    assert row.hint == 'or add [tool.rrt.docs.map.purpose] "src/acme/new"'
     assert board.status == "undeclared"
     assert board.counts["undeclared"] == 1
+
+
+def test_purpose_missing_fix_is_the_same_in_text_json_and_markdown(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    board = make_board(
+        [DiffEntry("added", "src/acme/new/mod.py")],
+        policy=map_policy(),
+        new_dirs=frozenset({"src/acme/new"}),
+    )
+    command = 'rrt tree declare src/acme/new/ "<purpose>"'
+
+    assert command in text_of(board, capsys)
+    assert board_to_json(board)["rows"][0]["fix"]["command"] == command
+    assert command in render_board_markdown(board)
+    assert "rrt docs map" not in text_of(board, capsys) + render_board_markdown(board)
+
+
+def test_purpose_missing_inside_the_architecture_root_names_only_the_config(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from repo_release_tools.config.arch_config import _load_architecture_config
+
+    arch = _load_architecture_config(
+        {"root": "src/acme", "top_level_files": [], "layers": [], "units": [{"name": "core"}]}
+    )
+    policy = make_policy(
+        arch=arch, map_config=MapConfig(root="src", purpose={}), gate_globs=("src/**",)
+    )
+    board = make_board(
+        [DiffEntry("added", "src/acme/core/sub/mod.py")],
+        policy=policy,
+        new_dirs=frozenset({"src/acme/core/sub"}),
+    )
+
+    row = row_at(board, "src/acme/core/sub/")
+    assert row.reason == "purpose-missing"
+    assert row.fix is None and row.alt_fix is None
+    assert row.hint == 'add [tool.rrt.docs.map.purpose] "src/acme/core/sub"'
+    text = text_of(board, capsys)
+    assert "rrt docs map" not in text and "rrt tree declare" not in text
+    payload_row = next(
+        item for item in board_to_json(board)["rows"] if item["path"] == "src/acme/core/sub/"
+    )
+    assert payload_row["fix"] is None
+
+
+def test_purpose_missing_for_a_non_utf8_directory_offers_no_declaration() -> None:
+    board = make_board(
+        [DiffEntry("added", "src/bad\udce9dir/mod.py")],
+        policy=map_policy(),
+        new_dirs=frozenset({"src/bad\udce9dir"}),
+    )
+
+    row = row_at(board, "src/bad\udce9dir/")
+    assert row.fix is None
+    assert row.hint is not None and "not valid UTF-8" in row.hint
 
 
 @pytest.mark.parametrize(
@@ -480,6 +538,15 @@ def test_new_dir_declared_in_exceptions_needs_no_purpose_row() -> None:
         new_dirs=frozenset({"src/acme/new"}),
     )
     assert [row.reason for row in board.rows] == ["declared"]
+
+
+def test_a_dot_slash_map_root_matches_like_the_plain_root() -> None:
+    board = make_board(
+        [DiffEntry("added", "src/new/mod.py")],
+        policy=map_policy(root="./src"),
+        new_dirs=frozenset({"src/new"}),
+    )
+    assert [row.path for row in board.rows if row.reason == "purpose-missing"] == ["src/new/"]
 
 
 def test_new_dir_rows_need_a_map_config() -> None:
@@ -556,7 +623,7 @@ def test_non_utf8_and_markdown_hostile_paths_render_safely(
     text_of(board, capsys).encode("utf-8")
 
     bad = row_at(board, SURROGATE)
-    assert bad.fix == CheckFix("git rm -- 'bad\\xe9name.md'", ("bad\\xe9name.md",))
+    assert bad.fix is None
     assert bad.alt_fix is None
     assert bad.hint == (
         "name is not valid UTF-8 (shown escaped); "
@@ -846,8 +913,62 @@ def test_a_forbidden_rename_is_undone_and_not_declarable() -> None:
     assert row.alt_fix is None
 
 
-def test_a_failing_rename_with_a_non_utf8_name_falls_back_to_git_rm() -> None:
+@pytest.mark.parametrize(
+    ("entry", "reason", "hint"),
+    [
+        (
+            "src/acme/bad\udce9dir/mod.py",
+            "arch-undeclared",
+            "declare it as a unit in [tool.rrt.architecture]",
+        ),
+        (
+            "src/acme/core/bad\udce9.py",
+            "arch-unplaced",
+            "place unit 'core' in [tool.rrt.architecture].layers",
+        ),
+    ],
+)
+def test_a_forbidden_row_with_a_non_utf8_name_carries_the_byte_glob_hint(
+    entry: str, reason: str, hint: str
+) -> None:
+    from repo_release_tools.config.arch_config import _load_architecture_config
+
+    arch = _load_architecture_config(
+        {
+            "root": "src/acme",
+            "top_level_files": [],
+            "layers": ["other"],
+            "units": [{"name": "core"}, {"name": "other"}],
+        }
+    )
+    board = make_board([DiffEntry("added", entry)], policy=make_policy(arch=arch))
+
+    row = board.rows[0]
+    assert row.reason == reason
+    assert row.fix is None and row.alt_fix is None
+    assert row.hint is not None and row.hint.startswith(f"{hint}; name is not valid UTF-8 (")
+
+
+def test_a_failing_rename_with_a_non_utf8_name_offers_a_hint_and_no_command() -> None:
     board = make_board([DiffEntry("renamed", f"{SURROGATE}", "tests/old.md", 90)])
 
-    assert board.rows[0].fix is not None
-    assert board.rows[0].fix.command.startswith("git rm --")
+    row = board.rows[0]
+    assert (row.fix, row.alt_fix) == (None, None)
+    assert row.hint is not None and "git rm -- 'bad?name.md'" in row.hint
+
+
+def test_no_row_prints_a_command_built_from_an_escaped_name() -> None:
+    entries = [
+        DiffEntry("added", SURROGATE),
+        DiffEntry("added", f"stray/{SURROGATE}"),
+        DiffEntry("renamed", f"stray/{SURROGATE}", "tests/old.md", 90),
+        DiffEntry("renamed", "stray/new.md", f"tests/{SURROGATE}", 90),
+    ]
+    board = make_board(entries, new_dirs=frozenset({"stray"}))
+
+    for row in board.rows:
+        for fix in (row.fix, row.alt_fix):
+            assert fix is None or "\\x" not in fix.command
+    clean = row_at(board, "stray/new.md")
+    assert clean.fix is not None and clean.fix.command == 'rrt tree declare stray/ "<purpose>"'
+    assert clean.alt_fix is not None and clean.alt_fix.command == "git rm -- stray/new.md"

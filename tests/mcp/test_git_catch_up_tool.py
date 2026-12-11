@@ -143,6 +143,21 @@ def test_mcp_catch_up_reports_a_refusal_in_the_result(
     assert (work / "mine.txt").read_text(encoding="utf-8") == "m\n"
 
 
+def test_mcp_catch_up_preview_of_a_blocked_merge_carries_the_reason(
+    tools: dict[str, Any], work: Path
+) -> None:
+    _git(work, "switch", "-q", "--orphan", "island")
+    _commit(work, "island.txt", "i\n", "chore: island")
+    _git(work, "switch", "-q", "feat/x")
+
+    result = _call(tools, work, base="island", fetch=False)
+
+    assert result.dry_run is True
+    assert result.error is not None
+    assert result.error.startswith("The merge cannot run: ")
+    assert "unrelated histories" in result.error
+
+
 def test_mcp_catch_up_precondition_error_carries_details(tools: dict[str, Any], work: Path) -> None:
     (work / "stray.txt").write_text("x\n", encoding="utf-8")
     result = _call(tools, work, base="origin/main")

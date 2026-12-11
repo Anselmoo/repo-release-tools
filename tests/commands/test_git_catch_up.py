@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -257,7 +257,12 @@ def test_owner_of_maps_every_source() -> None:
         ".rrt/health.lock.toml": "health-lock",
         ".rrt/docs.lock.toml": "rrt-state",
         ".rrt/docs_map.lock.toml": "rrt-state",
-        ".rrt/nested/anything.json": "rrt-state",
+        ".rrt/architecture.baseline.toml": "rrt-state",
+        ".rrt/tree.manifest.json": "rrt-state",
+        ".rrt/tree.manifest.json.gz": "rrt-state",
+        ".rrt/templates/unit.py.tmpl": None,
+        ".rrt/nested/anything.json": None,
+        ".rrt/custom.toml": None,
         "docs/README.md": "docs-map",
         "gen/a.txt": "git-generated",
         "README.md": None,
@@ -272,6 +277,44 @@ def test_owner_of_falls_back_to_configured_patterns(rig: Rig) -> None:
     assert owner_of("gen/new.txt", {}, config) == "git-generated"
     assert owner_of("README.md", {}, config) is None
     assert owner_of("gen/new.txt", {}, None) is None
+
+
+@pytest.mark.parametrize(
+    ("lock_file", "owned", "not_owned"),
+    [
+        ("custom-docs.lock.toml", ".rrt/custom-docs.lock.toml", ".rrt/docs.lock.toml.bak"),
+        (".rrt/moved/docs.lock.toml", ".rrt/moved/docs.lock.toml", ".rrt/moved/other.toml"),
+        ("../escape.toml", None, "escape.toml"),
+    ],
+)
+def test_owner_of_claims_a_configured_docs_lock_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lock_file: str,
+    owned: str | None,
+    not_owned: str,
+) -> None:
+    pyproject = _PYPROJECT + f'\n[tool.rrt.docs]\nlock_file = "{lock_file}"\n'
+    rig = _build_rig(tmp_path, pyproject)
+    monkeypatch.chdir(rig.work)
+    config = _config(rig)
+
+    if owned is not None:
+        assert owner_of(owned, {}, config) == "rrt-state"
+    assert owner_of(not_owned, {}, config) is None
+    assert owner_of(".rrt/custom-docs.lock.toml", {}, None) is None
+
+
+def test_owner_of_claims_a_configured_retired_docs_map_lock_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pyproject = (
+        _PYPROJECT + '\n[tool.rrt.docs.map]\nroot = "src"\nlock_file = "old-map.lock.toml"\n'
+    )
+    rig = _build_rig(tmp_path, pyproject)
+    monkeypatch.chdir(rig.work)
+
+    assert owner_of(".rrt/old-map.lock.toml", {}, _config(rig)) == "rrt-state"
 
 
 _ALL_OWNED: list[tuple[str, Owner]] = [
@@ -736,6 +779,21 @@ def test_refuses_dirty_worktree_through_the_command(
     assert (rig.work / "README.md").read_text(encoding="utf-8") == "dirty\n"
 
 
+def test_an_apply_that_fails_while_planning_reports_dry_run_false(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (rig.work / "README.md").write_text("dirty\n", encoding="utf-8")
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+    applied = json.loads(capsys.readouterr().out)
+    assert cmd_catch_up(_args("--json")) == 1
+    previewed = json.loads(capsys.readouterr().out)
+
+    assert applied["dry_run"] is False
+    assert "uncommitted changes" in applied["error"]
+    assert previewed["dry_run"] is True
+
+
 def test_error_in_text_mode_prints_details_on_stderr(
     rig: Rig, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -807,6 +865,28 @@ def test_a_local_base_is_not_fetched(rig: Rig, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(subprocess, "run", spy)
     plan_catch_up(rig.work, CatchUpOptions(base="main", apply=False))
     assert not [cmd for cmd in seen if "fetch" in cmd]
+
+
+def test_dry_run_is_an_explicit_preview(rig: Rig, capsys: pytest.CaptureFixture[str]) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    before = _snapshot(rig.work)
+
+    args = _args("--dry-run", "--json")
+    assert (args.dry_run, args.apply) == (True, False)
+    assert cmd_catch_up(args) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is True
+    assert payload["merged"] is False
+    assert _snapshot(rig.work) == before
+
+
+def test_dry_run_and_apply_are_mutually_exclusive(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _args("--dry-run", "--apply")
+
+    assert exc.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
 
 
 def test_catch_up_is_registered_with_its_flags() -> None:
@@ -927,6 +1007,19 @@ def test_tree_lock_conflict_is_regenerated_inside_the_merge_commit(
     assert {ours, theirs} <= set(_lock_paths(rig.work))
     assert _git(rig.work, "status", "--porcelain") == ""
     assert _rrt(rig.work, "tree", "--check", "--strict", check=False).returncode == 0
+
+
+def test_a_resolved_conflict_leaves_no_comment_lines_in_the_merge_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _lock_rig(tmp_path, monkeypatch)
+    _tree_lock_conflict(rig)
+
+    assert cmd_catch_up(_args("--apply")) == 0
+
+    message = _git(rig.work, "log", "-1", "--format=%B")
+    assert message.startswith("Merge")
+    assert [line for line in message.splitlines() if line.startswith("#")] == []
 
 
 def test_tree_lock_that_only_the_base_has_is_regenerated(
@@ -1454,6 +1547,26 @@ def test_state_path_taken_from_the_base_is_warned_about(
     assert payload["warnings"][0].startswith(".rrt/docs.lock.toml: ")
 
 
+def test_hand_written_rrt_file_conflict_is_refused_not_overwritten(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    template = ".rrt/templates/unit.py.tmpl"
+    _commit(rig.work, {template: "base\n"}, "chore: template")
+    _git(rig.work, "push", "-q", "origin", "feat/x:main")
+    _git(rig.other, "pull", "-q", "origin", "main")
+    rig.advance_origin({template: "up\n"})
+    _commit(rig.work, {template: "me\n"}, "chore: mine")
+    before = _snapshot(rig.work)
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["refused"] == [template]
+    assert payload["merged"] is False
+    assert (rig.work / template).read_text(encoding="utf-8") == "me\n"
+    assert _snapshot(rig.work) == before
+
+
 def test_state_path_the_base_deleted_is_deleted(
     rig: Rig, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1500,7 +1613,7 @@ def test_abort_removes_what_rrt_owns_and_keeps_every_other_new_file(
     def messy(argv: Sequence[str], root: Path) -> int:
         (root / "mine.txt").write_text("changed\n", encoding="utf-8")
         (root / ".rrt").mkdir(exist_ok=True)
-        (root / ".rrt" / "extra.toml").write_text("owned\n", encoding="utf-8")
+        (root / ".rrt" / "docs.lock.toml").write_text("owned\n", encoding="utf-8")
         (root / "gen" / "deep").mkdir(parents=True)
         (root / "gen" / "deep" / "made.txt").write_text("owned\n", encoding="utf-8")
         (root / "stray" / "deep").mkdir(parents=True)
@@ -1513,7 +1626,7 @@ def test_abort_removes_what_rrt_owns_and_keeps_every_other_new_file(
     outcome = git_catch_up.apply_catch_up(plan, runner=messy)
 
     assert outcome.error is not None
-    assert not (rig.work / ".rrt" / "extra.toml").exists()
+    assert not (rig.work / ".rrt" / "docs.lock.toml").exists()
     assert not (rig.work / "gen" / "deep").exists()
     assert (rig.work / "stray" / "deep" / "new.txt").read_text(
         encoding="utf-8"
@@ -1524,7 +1637,7 @@ def test_abort_removes_what_rrt_owns_and_keeps_every_other_new_file(
     (warning,) = [item for item in outcome.warnings if "left in place" in item]
     assert "stray/deep/new.txt" in warning
     assert "other/new.txt" in warning
-    assert "extra.toml" not in warning
+    assert "docs.lock.toml" not in warning
     assert "gen/deep" not in warning
     assert "cache.keep" not in warning
     assert _git(rig.work, "status", "--porcelain").splitlines() == ["?? other/", "?? stray/"]
@@ -1904,6 +2017,24 @@ def test_unrelated_histories_are_blocked_in_preview_and_apply(
     assert _snapshot(rig.work) == before
 
 
+def test_a_blocked_preview_carries_the_blocking_reason_as_its_error(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _unrelated_base(rig)
+
+    outcome = git_catch_up.preview_outcome(
+        plan_catch_up(rig.work, CatchUpOptions(base="island", apply=False, fetch=False))
+    )
+    assert outcome.error is not None
+    assert outcome.error.startswith("The merge cannot run: ")
+    assert "unrelated histories" in outcome.error
+
+    assert cmd_catch_up(_args("--base", "island", "--no-fetch", "--json")) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is True
+    assert payload["error"] == outcome.error
+
+
 def test_a_failing_git_merge_is_an_error_and_changes_nothing(
     rig: Rig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1988,6 +2119,83 @@ def test_a_failing_abort_is_reported_as_a_warning(
     assert cmd_catch_up(_args("--apply", "--json")) == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["warnings"] == ["git merge --abort did not finish; check git status"]
+
+
+def test_a_cleanup_that_cannot_list_untracked_files_still_reports_the_original_error(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _readme_conflict(rig)
+    real_git = git_catch_up._git
+    real_untracked = git_catch_up.git.untracked_paths
+    aborted: list[bool] = []
+
+    def spy(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+        if args[:2] == ("merge", "--abort"):
+            aborted.append(True)
+        return real_git(root, *args)
+
+    def failing_after_the_abort(root: Path) -> list[str]:
+        if aborted:
+            raise RuntimeError("git status failed: boom")
+        return real_untracked(root)
+
+    monkeypatch.setattr(git_catch_up, "_git", spy)
+    monkeypatch.setattr(git_catch_up.git, "untracked_paths", failing_after_the_abort)
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["refused"] == ["README.md"]
+    assert payload["error"] == "Conflicts rrt cannot resolve; nothing was merged."
+    assert payload["merged"] is False
+    assert payload["warnings"] == [
+        "could not list the new untracked files, so none were removed: git status failed: boom"
+    ]
+
+
+def _failed_writer_rig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Rig, CatchUpPlan, Callable[[Sequence[str], Path], int]]:
+    """Return a rig, its plan and a writer that fails after leaving two new untracked files."""
+    rig = _lock_rig(tmp_path, monkeypatch)
+    rig.advance_origin({"other.txt": "o\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=True))
+
+    def writer(argv: Sequence[str], root: Path) -> int:
+        (root / ".rrt").mkdir(exist_ok=True)
+        (root / ".rrt" / "docs.lock.toml").write_text("owned\n", encoding="utf-8")
+        (root / "stray.txt").write_text("another process\n", encoding="utf-8")
+        return 1
+
+    return rig, plan, writer
+
+
+@pytest.mark.parametrize("failure", ["missing", "nonzero"])
+def test_a_failed_git_clean_names_the_step_and_keeps_the_left_in_place_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    rig, plan, writer = _failed_writer_rig(tmp_path, monkeypatch)
+    real = git_catch_up._git
+
+    def broken_clean(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+        if args[0] != "clean":
+            return real(root, *args)
+        if failure == "missing":
+            raise FileNotFoundError("git")
+        return subprocess.CompletedProcess(args, 1, b"", b"")
+
+    monkeypatch.setattr(git_catch_up, "_git", broken_clean)
+
+    outcome = git_catch_up.apply_catch_up(plan, runner=writer)
+
+    assert outcome.merged is False
+    assert outcome.error == "rrt tree --snapshot failed (exit 1)"
+    assert not _merge_head(rig.work).exists()
+    assert not any("git merge --abort did not finish" in item for item in outcome.warnings)
+    assert len([item for item in outcome.warnings if "git clean" in item]) == 1
+    (left,) = [item for item in outcome.warnings if "left in place" in item]
+    assert "stray.txt" in left and "docs.lock.toml" not in left
 
 
 def test_git_failing_while_listing_conflicts_aborts_the_merge(

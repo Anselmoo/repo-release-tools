@@ -240,6 +240,22 @@ def test_new_file_in_an_existing_ungated_folder_is_declared_as_a_file(
     assert row["fix"]["command"] == 'rrt tree declare tools/new.sh "<purpose>"'
 
 
+def test_new_subfolder_of_an_existing_ungated_folder_declares_only_the_subfolder(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(repo, "scripts/old.sh")
+    base_sha = _commit_all(repo, "scripts")
+    _git(repo, "switch", "-q", "-c", "feat/tools")
+    _write(repo, "scripts/tools/run.sh")
+    _commit_all(repo, "more scripts")
+
+    assert _run("--base", base_sha, "--json") == 0
+    (row,) = _rows(_json(capsys))
+
+    assert row["path"] == "scripts/tools/run.sh"
+    assert row["fix"]["command"] == 'rrt tree declare scripts/tools/ "<purpose>"'
+
+
 def test_advisory_default_exits_zero_with_same_rows(
     repo: Path, base: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -627,6 +643,28 @@ def test_new_source_directory_without_a_purpose_fails(
 
     reasons = {row["path"]: row["reason"] for row in _rows(payload)}
     assert reasons["src/acme/extra/"] == "purpose-missing"
+
+
+def test_the_declare_fix_of_a_purpose_missing_row_clears_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path.resolve() / "mapped"
+    config = _CONFIG + '[tool.rrt.docs.map]\nroot = "src"\n'
+    fork = _make_repo(root, config)
+    monkeypatch.chdir(root)
+    _write(root, "src/other/pkg/mod.py")
+    _commit_all(root, "other")
+    assert _run("--base", fork, "--json") == 0
+    (row,) = [r for r in _rows(_json(capsys)) if r["reason"] == "purpose-missing"]
+    assert row["fix"] == {
+        "command": 'rrt tree declare src/other/pkg/ "<purpose>"',
+        "touches": [".rrt/gates.toml"],
+    }
+
+    assert declare(root, "src/other/pkg/", "Other package", arch=None, dry_run=False)
+    assert _run("--base", fork, "--json") == 0
+
+    assert [r for r in _rows(_json(capsys)) if r["reason"] == "purpose-missing"] == []
 
 
 def test_docs_map_alone_still_reports_a_missing_purpose(

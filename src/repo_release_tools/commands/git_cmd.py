@@ -88,6 +88,7 @@ $ rrt git purge-cache --dry-run
 $ rrt git backport-from-target demo
 $ rrt git land feat/parser --restore-generated --dry-run
 $ rrt git catch-up
+$ rrt git catch-up --dry-run
 $ rrt git catch-up --apply
 $ rrt git commits-since v1.2.0 --exclude-generated --count
 $ rrt git generated --json

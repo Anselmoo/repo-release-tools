@@ -80,6 +80,7 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 - `rrt git commits-since v1.2.0 --exclude HANDOFF.md --count`
 - `rrt git check-dirty-tree --ignore-generated`
 - `rrt git catch-up`
+- `rrt git catch-up --dry-run`
 - `rrt git catch-up --apply`
 - `rrt git catch-up --base origin/develop --no-fetch --json`
 
@@ -99,7 +100,8 @@ Git does the matching on every surface, so a pattern means the same everywhere.
   Build metadata never decides precedence; equal versions fall back to tag name.
 - `land` is local only and never pushes. It deletes the branch with `-D` only
   after checking that `--onto` contains it, because `-d` checks against HEAD.
-- `catch-up` previews by default, and only `--apply` merges. It never pushes
+- `catch-up` previews by default, and only `--apply` merges. `--dry-run` spells
+  out the default and cannot be combined with `--apply`. It never pushes
   and never rebases.
 - `catch-up` refuses a dirty worktree. Untracked files count, whatever
   `status.showUntrackedFiles` says. It also refuses a merge or rebase in progress.
@@ -107,13 +109,16 @@ Git does the matching on every surface, so a pattern means the same everywhere.
   takes the union of both sides. In a docs-map file it takes the current
   branch's side of each conflict hunk inside the `rrt-docs-map` anchors.
   `rrt docs map` then regenerates those blocks.
-- Any other `.rrt/` state file and any path in `[tool.rrt.git].generated` take
+- Any other rrt state file (the docs lock, the tree manifest and the
+  architecture baseline) and any path in `[tool.rrt.git].generated` take
   the default-branch version. A writer rebuilds it only where one exists.
   The tree lock and the docs map always have one. The artifacts, drift and health
   locks have one when they conflicted. A generated path has one when a generator is
-  configured. Other `.rrt/` files, such as `.rrt/architecture.baseline.toml`, and
-  generated paths without a generator keep the default-branch version and print a warning.
-- `catch-up` refuses a conflict in a file rrt does not own. It also refuses
+  configured. State files that no writer rebuilds, such as
+  `.rrt/architecture.baseline.toml`, and generated paths without a generator
+  keep the default-branch version and print a warning.
+- `catch-up` refuses a conflict in a file rrt does not own. That includes
+  hand-written `.rrt/` files such as `.rrt/templates/**`. It also refuses
   gates entries with different purposes and docs-map prose outside the anchors.
 - `catch-up --apply` always runs the tree-lock and docs-map writers once the
   repository has them. The artifacts, drift and health writers run only when
@@ -1077,8 +1082,10 @@ def predict_merge_conflicts(cwd: Path, ours: str, theirs: str) -> list[str] | No
 def existing_directories(cwd: Path, rev: str, dirs: Iterable[str]) -> set[str]:
     """Return the subset of *dirs* that exist as directories at *rev*.
 
-    Runs ``git ls-tree -d -z --name-only`` with literal, root-anchored
+    Runs ``git ls-tree -d -t -z --name-only`` with literal, root-anchored
     pathspecs, so glob characters and spaces in a name match only themselves.
+    ``-t`` keeps a queried parent in the output when a queried child below it
+    is also listed; without it git prints only the child.
     A trailing ``/`` on an input is ignored for matching; the input string is
     returned unchanged. Empty input returns an empty set without running git.
 
@@ -1094,6 +1101,7 @@ def existing_directories(cwd: Path, rev: str, dirs: Iterable[str]) -> set[str]:
         "git",
         "ls-tree",
         "-d",
+        "-t",
         "-z",
         "--name-only",
         "--full-name",

@@ -53,8 +53,9 @@ def register(mcp: FastMCP) -> None:
         """Show the files this branch adds, removes or renames, with the fix for each bad one.
 
         Use before adding a root file or a new folder, and before a PR: the board
-        says whether the path is declared, outside the gates or forbidden, and each
-        failing row carries the command that cures it (`fix`, sometimes `alt_fix`).
+        says whether the path is declared, outside the gates or forbidden, and a
+        failing row carries the command that cures it (`fix`, sometimes `alt_fix`)
+        or, where only a config edit cures it, a `hint` and no command.
         `base` is a commit; omitted, the base comes from the CI variables, else the
         merge-base with the default branch. A base that cannot be resolved gives
         `status="base-unreachable"` and an `error` naming the fetch. `strict=None`
