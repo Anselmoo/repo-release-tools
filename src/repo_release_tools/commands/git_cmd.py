@@ -51,6 +51,9 @@ summary first, followed by the details needed to act on the result.
 - `land` fast-forwards `--onto`, removes the branch's worktree and deletes the
   branch in one process. All checks run before any change, and a re-run after a
   failure skips the steps that already finished.
+- `catch-up` previews a merge of the default branch into the current branch.
+  `--apply` merges it and regenerates the rrt-owned files in the merge commit.
+  It never pushes and never rebases.
 
 ### Publish
 
@@ -84,6 +87,8 @@ $ rrt git rebootstrap --yes-i-know-this-destroys-history --dry-run
 $ rrt git purge-cache --dry-run
 $ rrt git backport-from-target demo
 $ rrt git land feat/parser --restore-generated --dry-run
+$ rrt git catch-up
+$ rrt git catch-up --apply
 $ rrt git commits-since v1.2.0 --exclude-generated --count
 $ rrt git generated --json
 ```
@@ -98,6 +103,8 @@ $ rrt git generated --json
   configured remotes unless explicitly allowed.
 - `land` never pushes and never uses `--force`; `--restore-generated` only
   discards paths listed in `[tool.rrt.git].generated`.
+- `catch-up` refuses a dirty worktree and any conflict rrt cannot resolve. When a
+  merge it started cannot finish, it aborts and restores the repository.
 """
 
 from __future__ import annotations

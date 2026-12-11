@@ -151,6 +151,33 @@ base fails the step and the summary names the `git fetch` that cures it.
 docs map block with the block stored in its target file. No lock file is read.
 Fix a failure with `rrt docs map`.
 
+## Tree board in CI
+
+`check-tree-board` compares the branch with its base commit, so the job needs
+the full history. Check out with `fetch-depth: 0`, as in the minimal workflow.
+A shallow clone cannot reach the base. The step then fails with
+`base-unreachable`, and the job summary names the `git fetch` that cures it.
+
+On GitLab, run `rrt tree board --markdown` in a merge request pipeline and post
+the note yourself. The first line of the note is stable, so a later run can
+find and update it. Set `GIT_DEPTH` to `0` for the same reason as above.
+
+```yaml
+tree-board:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - status=0
+    - uvx --from repo-release-tools rrt tree board --markdown --strict > tree-board.md || status=$?
+    - >
+      curl --fail --request POST --header "PRIVATE-TOKEN: $NOTE_TOKEN"
+      --data-urlencode "body@tree-board.md"
+      "$CI_API_V4_URL/projects/$CI_PROJECT_ID/merge_requests/$CI_MERGE_REQUEST_IID/notes"
+    - exit $status
+```
+
 ## Outputs
 
 | Output | Description |
@@ -175,7 +202,8 @@ version. The output is empty when no version target can be read.
   instead of forcing one changelog policy everywhere.
 - Only `check-branch-name`, `check-commit-subject` and `check-changelog`
   default to `"true"`. Every other check is opt-in, including dirty-tree,
-  doctor, release-health, eol, docs, folder, artifacts, tree and docs map.
+  doctor, release-health, eol, docs, folder, artifacts, tree, tree board and
+  docs map.
 - The version pin in each example tracks the current release. Pin the tag you
   actually want.
 

@@ -46,6 +46,39 @@ The command exits non-zero when:
 
 Unreadable subdirectories are reported as warnings and do not fail the command.
 
+## Arrivals board
+
+`rrt tree board` compares the working tree with a base commit. It lists what the
+branch adds, removes and renames, and checks each new file against its gate.
+
+A new file lands in the first gate that matches:
+
+- A generated path is exempt and listed as regenerated.
+- A file in the repository root needs a declaration.
+- A path inside the architecture root follows `[tool.rrt.architecture]`. A declaration never overrides it.
+- Any other path is allowed by a declaration or by a glob in `[tool.rrt.tree].gates`.
+- A path that matches none of these is outside every gate.
+
+Declare the folders outside your architecture root as gates:
+
+```toml
+[tool.rrt.tree]
+gates = ["tests/**", "docs/**", ".github/**"]
+board_strict = false
+```
+
+Declare each new root file once. `rrt tree declare PATH PURPOSE` writes the
+declaration into `.rrt/gates.toml`. Add `--dry-run` to preview it.
+
+The board is advisory and exits 0 unless you ask for more. `--strict` or
+`board_strict = true` exits 1 on undeclared or forbidden files. `--no-strict`
+overrides the config. The `status` is `ok`, `undeclared`, `forbidden-gate`,
+`base-unreachable` or `error`.
+
+Pick one output. The default is text, with the fix under each failing row.
+`--json` prints one object with `status`, `exit_code` and the rows. `--markdown`
+prints a note with a stable first line, which a pipeline can post as a comment.
+
 ## Examples
 
 ```bash
@@ -157,6 +190,21 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     exit code. `--staged` compares the index instead of `HEAD`.
 - A first argument named `board` or `declare` is read as a verb. Write
     `rrt tree ./board` to render a directory with that name.
+- The verb must follow `tree` directly. In `rrt tree --root src board`, the word
+    `board` is read as a directory name.
+- The base needs history. In CI check out with `actions/checkout` and
+    `fetch-depth: 0`, or the board reports `base-unreachable`.
+- A name that is not valid UTF-8 cannot be declared. The board shows it
+    escaped and offers only `git rm`.
+- New in this release: `rrt tree board` lists what a branch adds, removes and
+    renames, and checks each new file against its gate. It is advisory unless you
+    pass --strict or set [tool.rrt.tree].board_strict = true. Declare the folders
+    outside your architecture root as gates, for example
+    [tool.rrt.tree] gates = ["tests/**", "docs/**", ".github/**"].
+    Declare each new root file once with `rrt tree declare <path> "<purpose>"`;
+    the declaration lives in .rrt/gates.toml. CI needs full history for the base
+    (actions/checkout fetch-depth: 0). `rrt git catch-up` previews a merge of the
+    default branch; add --apply to merge and regenerate rrt-owned files.
 
 ## Related docs
 
