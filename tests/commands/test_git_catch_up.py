@@ -12,6 +12,7 @@ import bisect
 import dataclasses
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -1289,8 +1290,14 @@ def test_a_writer_that_leaves_a_file_outside_every_owned_glob_aborts_the_merge(
     expected = "stray/new.txt" if kind == "untracked" else "mine.txt"
     assert outcome.error == f"Regenerated files would be missing from the merge commit: {expected}"
     assert not _merge_head(rig.work).exists()
-    assert not (rig.work / "stray").exists()
     assert (rig.work / "mine.txt").read_text(encoding="utf-8") == "m\n"
+    if kind == "untracked":
+        # rrt does not own the file, so the abort leaves it in place and says so.
+        assert (rig.work / "stray" / "new.txt").read_text(encoding="utf-8") == "left out\n"
+        assert any("stray/new.txt" in warning for warning in outcome.warnings)
+        shutil.rmtree(rig.work / "stray")
+    else:
+        assert not any("left in place" in warning for warning in outcome.warnings)
     assert _snapshot(rig.work) == before
     assert _git(rig.work, "status", "--porcelain") == ""
 
@@ -1480,7 +1487,7 @@ def test_regenerator_failure_aborts_merge(tmp_path: Path, monkeypatch: pytest.Mo
     assert _snapshot(rig.work) == before
 
 
-def test_abort_restores_files_a_writer_touched(
+def test_abort_removes_what_rrt_owns_and_keeps_every_other_new_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rig = _lock_rig(tmp_path, monkeypatch)
@@ -1492,21 +1499,80 @@ def test_abort_restores_files_a_writer_touched(
 
     def messy(argv: Sequence[str], root: Path) -> int:
         (root / "mine.txt").write_text("changed\n", encoding="utf-8")
+        (root / ".rrt").mkdir(exist_ok=True)
+        (root / ".rrt" / "extra.toml").write_text("owned\n", encoding="utf-8")
+        (root / "gen" / "deep").mkdir(parents=True)
+        (root / "gen" / "deep" / "made.txt").write_text("owned\n", encoding="utf-8")
         (root / "stray" / "deep").mkdir(parents=True)
-        (root / "stray" / "deep" / "new.txt").write_text("new\n", encoding="utf-8")
+        (root / "stray" / "deep" / "new.txt").write_text("another process\n", encoding="utf-8")
         (root / "stray" / "cache.keep").write_text("ignored\n", encoding="utf-8")
-        (root / "empty").mkdir()
-        (root / "empty" / "new.txt").write_text("new\n", encoding="utf-8")
+        (root / "other").mkdir()
+        (root / "other" / "new.txt").write_text("another process\n", encoding="utf-8")
         return 1
 
     outcome = git_catch_up.apply_catch_up(plan, runner=messy)
 
     assert outcome.error is not None
-    assert not (rig.work / "stray" / "deep").exists()
+    assert not (rig.work / ".rrt" / "extra.toml").exists()
+    assert not (rig.work / "gen" / "deep").exists()
+    assert (rig.work / "stray" / "deep" / "new.txt").read_text(
+        encoding="utf-8"
+    ) == "another process\n"
     assert (rig.work / "stray" / "cache.keep").exists()
-    assert not (rig.work / "empty").exists()
+    assert (rig.work / "other" / "new.txt").exists()
     assert (rig.work / "mine.txt").read_text(encoding="utf-8") == "m\n"
+    (warning,) = [item for item in outcome.warnings if "left in place" in item]
+    assert "stray/deep/new.txt" in warning
+    assert "other/new.txt" in warning
+    assert "extra.toml" not in warning
+    assert "gen/deep" not in warning
+    assert "cache.keep" not in warning
+    assert _git(rig.work, "status", "--porcelain").splitlines() == ["?? other/", "?? stray/"]
+    shutil.rmtree(rig.work / "stray")
+    shutil.rmtree(rig.work / "other")
     assert _snapshot(rig.work) == before
+
+
+def test_empty_parents_are_removed_up_to_but_never_including_the_root(tmp_path: Path) -> None:
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "kept").mkdir()
+    (tmp_path / "kept" / "file.txt").write_text("x\n", encoding="utf-8")
+
+    git_catch_up._remove_empty_parents(tmp_path, ["a/b/gone.txt", "kept/gone.txt", "top.txt"])
+
+    assert not (tmp_path / "a").exists()
+    assert (tmp_path / "kept" / "file.txt").exists()
+    assert tmp_path.exists()
+
+
+def test_abort_keeps_everything_new_when_ownership_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _lock_rig(tmp_path, monkeypatch)
+    rig.advance_origin({"other.txt": "o\n"})
+    plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=True))
+    real = git_catch_up.collect_generated_paths
+    broken = {"now": False}
+
+    def listing(root: Path) -> Any:
+        if broken["now"]:
+            raise RuntimeError("git ls-files failed: boom")
+        return real(root)
+
+    def writer(argv: Sequence[str], root: Path) -> int:
+        (root / "gen" / "made.txt").write_text("owned, but unreadable now\n", encoding="utf-8")
+        broken["now"] = True
+        return 0
+
+    monkeypatch.setattr(git_catch_up, "collect_generated_paths", listing)
+
+    outcome = git_catch_up.apply_catch_up(plan, runner=writer)
+
+    assert outcome.error == "git ls-files failed: boom"
+    assert not _merge_head(rig.work).exists()
+    assert (rig.work / "gen" / "made.txt").exists()
+    (warning,) = [item for item in outcome.warnings if "left in place" in item]
+    assert "gen/made.txt" in warning
 
 
 def test_interrupt_aborts_the_merge_and_propagates(
@@ -1545,6 +1611,135 @@ def test_commit_hook_failure_aborts_merge(rig: Rig, capsys: pytest.CaptureFixtur
     assert payload["error"].startswith("git commit failed: ")
     assert not _merge_head(rig.work).exists()
     assert _snapshot(rig.work) == before
+
+
+def _failing_hook(rig: Rig, name: str) -> None:
+    """Install a hook that prints on both streams, including an escape character, and fails."""
+    hook = rig.work / ".git" / "hooks" / name
+    hook.write_text(
+        "#!/bin/sh\n"
+        "echo 'hook: formatter changed 2 files'\n"
+        "echo 'hook: run it again' >&2\n"
+        "printf 'hook: colour \\033[31mred\\033[0m\\n' >&2\n"
+        "echo 'hook: files were modified by this hook' >&2\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+
+
+@pytest.mark.parametrize("name", ["commit-msg", "pre-commit"])
+def test_a_failing_commit_hook_shows_its_full_output(
+    name: str, rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    _failing_hook(rig, name)
+    before = _snapshot(rig.work)
+
+    assert cmd_catch_up(_args("--apply")) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out.count("hook:") == 0
+    assert "git commit failed: hook: files were modified by this hook" in captured.err
+    assert "Output of the commit and its hooks:" in captured.err
+    for line in ("formatter changed 2 files", "run it again", "colour \\x1b[31mred\\x1b[0m"):
+        assert f"hook: {line}" in captured.err
+    assert "\x1b" not in captured.err
+    assert not _merge_head(rig.work).exists()
+    assert _snapshot(rig.work) == before
+
+
+def test_a_failing_commit_hook_error_carries_the_output_in_json(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    _failing_hook(rig, "commit-msg")
+
+    assert cmd_catch_up(_args("--apply", "--json")) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    lines = payload["error"].splitlines()
+    assert lines[0] == "git commit failed: hook: files were modified by this hook"
+    assert "  hook: formatter changed 2 files" in lines
+    assert "  hook: run it again" in lines
+    assert not any("\x1b" in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("base", "subject"),
+    [
+        ("origin/main", "Merge remote-tracking branch 'origin/main' into feat/x"),
+        ("side", "Merge branch 'side' into feat/x"),
+        ("v9", "Merge tag 'v9' into feat/x"),
+    ],
+)
+def test_the_merge_commit_gets_gits_usual_subject_and_merges_the_exact_sha(
+    base: str, subject: str, rig: Rig
+) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    _git(rig.work, "fetch", "-q", "origin")
+    tip = _git(rig.work, "rev-parse", "origin/main")
+    _git(rig.work, "branch", "side", tip)
+    _git(rig.work, "tag", "v9", tip)
+
+    assert cmd_catch_up(_args("--apply", "--no-fetch", "--base", base)) == 0
+
+    assert _git(rig.work, "log", "-1", "--format=%s") == subject
+    assert _parents(rig.work)[1] == tip
+    assert _git(rig.work, "status", "--porcelain") == ""
+
+
+def test_a_base_that_is_not_a_named_ref_keeps_gits_own_subject(rig: Rig) -> None:
+    rig.advance_origin({"other.txt": "o\n"})
+    _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
+    _git(rig.work, "fetch", "-q", "origin")
+    tip = _git(rig.work, "rev-parse", "origin/main")
+
+    assert cmd_catch_up(_args("--apply", "--no-fetch", "--base", tip)) == 0
+
+    assert _git(rig.work, "log", "-1", "--format=%s") == f"Merge commit '{tip}' into feat/x"
+    assert _parents(rig.work)[1] == tip
+
+
+def test_an_up_to_date_preview_lists_no_writers_and_does_not_ask_for_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig = _lock_rig(tmp_path, monkeypatch)
+    plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=False))
+    assert plan.behind == 0
+    assert plan.regenerators == []
+
+    assert cmd_catch_up(_args()) == 0
+
+    out = capsys.readouterr().out
+    assert "Already up to date" in out
+    assert "Nothing to merge." in out
+    assert "Would run" not in out
+    assert "Regenerators" not in out
+    assert "rrt tree --snapshot" not in out
+    assert "--apply" not in out
+    assert "no changes made" in out
+
+
+def preview_outcome_of(rig: Rig) -> git_catch_up.CatchUpOutcome:
+    return git_catch_up.preview_outcome(
+        plan_catch_up(rig.work, CatchUpOptions(base=None, apply=False))
+    )
+
+
+def test_an_up_to_date_json_preview_regenerates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig = _lock_rig(tmp_path, monkeypatch)
+    assert cmd_catch_up(_args("--json")) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["regenerated"] == []
+    assert payload["merged"] is False
+    assert payload["error"] is None
+    assert preview_outcome_of(rig).regenerated == []
 
 
 def test_already_up_to_date(rig: Rig, capsys: pytest.CaptureFixture[str]) -> None:

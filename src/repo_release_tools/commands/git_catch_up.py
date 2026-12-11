@@ -1,8 +1,8 @@
 """`rrt git catch-up`: merge the default branch and regenerate rrt-owned files.
 
-Catching up merges the default branch into the current branch and regenerates
-every rrt-owned file inside the merge commit, so a lock file that two branches
-both rewrote never needs a hand edit. The planning half checks every refusal
+Catching up merges the default branch into the current branch and rebuilds the
+rrt-owned files the merge made stale inside the merge commit, so a lock file that
+two branches both rewrote never needs a hand edit. The planning half checks every refusal
 before anything changes, predicts the conflicts of the merge without performing
 it, and decides which writer owns each conflicted path. The applying half runs
 the merge, resolves what rrt owns, runs the writers and commits.
@@ -157,7 +157,8 @@ class CatchUpPlan:
             ``None`` when the git in use cannot predict.
         refused: Predicted conflicts that no rrt writer owns.
         owned: Every rrt-owned path with its owner, sorted by path.
-        regenerators: The writers to run, in order.
+        regenerators: The writers to run, in order; empty when the branch is
+            already up to date, because ``--apply`` then merges and writes nothing.
         notes: Warnings about the plan itself.
         config: The rrt configuration the plan was made with, or ``None``.
         blocked: Whether a real merge would fail outright, as for unrelated
@@ -613,12 +614,13 @@ def plan_catch_up(cwd: Path, opts: CatchUpOptions) -> CatchUpPlan:
     notes = [_UNRELATED.format(base=base_ref)] if unrelated else []
     if prediction is None and not unrelated:
         notes.append(_PREDICTION_UNAVAILABLE)
+    behind = git.ahead_behind(root, base_sha)[1]
     return CatchUpPlan(
         root=root,
         base_ref=base_ref,
         base_sha=base_sha,
         head_sha=head_sha,
-        behind=git.ahead_behind(root, base_sha)[1],
+        behind=behind,
         predicted_conflicts=None if prediction is None else conflicts,
         refused=[
             path
@@ -627,7 +629,9 @@ def plan_catch_up(cwd: Path, opts: CatchUpOptions) -> CatchUpPlan:
             and not _is_resolvable(root, prediction, path, owners.get(path))
         ],
         owned=owned,
-        regenerators=regenerators_for(owned, config, conflicted=set(conflicts)),
+        regenerators=[]
+        if behind == 0
+        else regenerators_for(owned, config, conflicted=set(conflicts)),
         notes=notes,
         config=config,
         blocked=unrelated,
@@ -722,6 +726,56 @@ def _tail(result: subprocess.CompletedProcess[bytes]) -> str:
     text = os.fsdecode(result.stderr or result.stdout)
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     return lines[-1] if lines else f"git exited with {result.returncode}"
+
+
+_REF_KINDS: tuple[tuple[str, str], ...] = (
+    ("refs/remotes/", "remote-tracking branch"),
+    ("refs/heads/", "branch"),
+    ("refs/tags/", "tag"),
+)
+"""Ref namespaces and the word git's default merge message uses for each."""
+
+
+def _commit_failure(result: subprocess.CompletedProcess[bytes]) -> str:
+    """Return the error for a failed ``git commit``, with everything it and its hooks printed.
+
+    The headline keeps git's last line. When there is more than that line, each
+    line of stdout and stderr follows, escaped for display, because a commit hook
+    explains itself there and the last line is often only "files were modified".
+    """
+    text = os.fsdecode(result.stdout) + "\n" + os.fsdecode(result.stderr)
+    lines = [_shown(line.rstrip()) for line in text.splitlines() if line.strip()]
+    headline = f"git commit failed: {_tail(result)}"
+    if len(lines) < 2:
+        return headline
+    return "\n".join(
+        [headline, "Output of the commit and its hooks:", *(f"  {line}" for line in lines)]
+    )
+
+
+def _merge_message(plan: CatchUpPlan) -> str | None:
+    """Return git's usual merge subject for the base, or ``None`` to use git's own.
+
+    The merge names an exact sha so a ref that moves cannot change what is merged,
+    and git would then call it ``Merge commit '<sha>'``. For a branch, a
+    remote-tracking branch or a tag this asks ``git fmt-merge-msg`` for the subject
+    that merging the ref by name would give, for example
+    ``Merge remote-tracking branch 'origin/main' into feat/x``.
+    """
+    full = os.fsdecode(_git(plan.root, "rev-parse", "--symbolic-full-name", plan.base_ref).stdout)
+    kind = next((word for prefix, word in _REF_KINDS if full.startswith(prefix)), None)
+    if kind is None:
+        return None
+    line = f"{plan.base_sha}\t\t{kind} '{plan.base_ref}' of .\n"
+    result = subprocess.run(
+        ["git", "fmt-merge-msg"],
+        cwd=plan.root,
+        env=_git_env(),
+        input=line.encode(),
+        capture_output=True,
+        check=False,
+    )
+    return os.fsdecode(result.stdout).strip() or None
 
 
 def _literal(paths: Sequence[str]) -> list[str]:
@@ -857,20 +911,48 @@ def _verify_resolved(root: Path, conflicts: Sequence[str]) -> None:
             raise _Stop(f"{path} still holds conflict markers.", [path])
 
 
-def _abort_merge(root: Path, untracked_before: set[str]) -> bool:
-    """Abort the merge rrt started and restore the worktree; return whether that worked.
+def _abort_merge(plan: CatchUpPlan, untracked_before: set[str]) -> tuple[bool, list[str]]:
+    """Abort the merge rrt started and restore the worktree.
+
+    Returns whether that worked and the new untracked paths that were left in place.
 
     ``git merge --abort`` keeps unstaged edits that a writer made to a file the
     merge did not touch, and it keeps files a writer created. The worktree was
-    clean when the run began, so tracked files are restored from ``HEAD`` and
-    the untracked files that were not there before are removed.
+    clean when the run began, so tracked files are restored from ``HEAD``. Of the
+    untracked files that were not there before, only those rrt owns are removed:
+    a file another process created during the run is not rrt's to delete, so it
+    stays and the caller names it. Ownership is read from the merged worktree
+    before the abort, because a directory the merge brought in is gone afterwards.
+    When it cannot be read, nothing is removed.
     """
+    root = plan.root
+    owned = _owned_in_merge(plan, untracked_before)
     aborted = _git(root, "merge", "--abort").returncode == 0
     restored = _git(root, "restore", "--worktree", "--source=HEAD", "--", ".").returncode == 0
     created = [path for path in git.untracked_paths(root) if path not in untracked_before]
-    cleaned = not created or _git(root, "clean", "-fdq", "--", *_literal(created)).returncode == 0
-    _remove_empty_parents(root, created)
-    return aborted and restored and cleaned
+    removable = [path for path in created if path in owned]
+    cleaned = (
+        not removable or _git(root, "clean", "-fdq", "--", *_literal(removable)).returncode == 0
+    )
+    _remove_empty_parents(root, removable)
+    return aborted and restored and cleaned, [path for path in created if path not in owned]
+
+
+def _owned_in_merge(plan: CatchUpPlan, untracked_before: Collection[str]) -> set[str]:
+    """Return the paths rrt owns in the merged worktree, or none when they cannot be read.
+
+    The merged configuration is used when it loads, so a directory the merge made
+    a docs-map target counts; otherwise the configuration the plan was made with.
+    """
+    try:
+        config = _load_config(plan.root)
+    except CatchUpError:
+        config = plan.config
+    try:
+        owned = _owned_paths(plan.root, config, [], plan.base_sha, untracked_before)
+    except CatchUpError:
+        return set()
+    return {path for path, _ in owned}
 
 
 def _remove_empty_parents(root: Path, paths: Sequence[str]) -> None:
@@ -971,7 +1053,7 @@ def _conclude(
 
     committed = _git(root, "commit", "--no-edit")
     if committed.returncode != 0:
-        raise _Stop(f"git commit failed: {_tail(committed)}")
+        raise _Stop(_commit_failure(committed))
     outcome.commit = git.resolve_commit(root, "HEAD")
     outcome.merged = True
 
@@ -989,8 +1071,9 @@ def apply_catch_up(
     up-to-date branch ends the run with ``merged=False``. Conflicts that no
     writer owns, or that rrt cannot resolve safely, abort the merge and are
     listed in ``refused``. The rest are resolved, the writers run in plan order
-    with their files staged, and ``git commit --no-edit`` makes the merge commit
-    with git's default message. A failure at any point aborts the merge and
+    with their files staged, and ``git commit --no-edit`` makes the merge commit.
+    Its subject is the one git writes for merging the base by name, such as
+    ``Merge remote-tracking branch 'origin/main'``. A failure at any point aborts the merge and
     restores the worktree and index. A merge or rebase that rrt did not start is
     never touched. Nothing is pushed and nothing is rebased.
 
@@ -1011,7 +1094,9 @@ def apply_catch_up(
     except CatchUpError as exc:
         outcome.error = " ".join([str(exc), *exc.details])
         return outcome
-    started = _git(plan.root, "merge", "--no-commit", "--no-ff", plan.base_sha)
+    message = _merge_message(plan)
+    named = ["-m", message] if message else []
+    started = _git(plan.root, "merge", "--no-commit", "--no-ff", *named, plan.base_sha)
     if git.in_progress_operation(plan.root) != "merge":
         if started.returncode != 0:
             outcome.error = f"git merge failed: {_tail(started)}"
@@ -1019,9 +1104,9 @@ def apply_catch_up(
     try:
         _conclude(plan, outcome, (runner, generator_runner), untracked_before)
     except (_Stop, RuntimeError, OSError) as exc:
-        _fail(plan.root, outcome, exc, untracked_before, plan.notes)
+        _fail(plan, outcome, exc, untracked_before)
     except BaseException:
-        _abort_merge(plan.root, untracked_before)
+        _abort_merge(plan, untracked_before)
         raise
     return outcome
 
@@ -1037,24 +1122,30 @@ def _require_clean_and_untracked(root: Path) -> list[str]:
 
 
 def _fail(
-    root: Path,
+    plan: CatchUpPlan,
     outcome: CatchUpOutcome,
     exc: _Stop | RuntimeError | OSError,
     untracked_before: set[str],
-    notes: Sequence[str],
 ) -> None:
     """Abort the merge and turn *exc* into the error and refused paths of *outcome*.
 
     The warnings a run added, such as "kept the default branch version", describe
-    work that is now undone, so only the plan *notes* stay.
+    work that is now undone, so only the plan notes stay. A new untracked file that
+    rrt does not own is left in place and named in a warning.
     """
     outcome.conflicts_resolved = []
     outcome.regenerated = []
-    outcome.warnings = list(notes)
+    outcome.warnings = list(plan.notes)
     outcome.refused = exc.refused if isinstance(exc, _Stop) else []
     outcome.error = str(exc)
-    if not _abort_merge(root, untracked_before):
+    restored, kept = _abort_merge(plan, untracked_before)
+    if not restored:
         outcome.warnings.append("git merge --abort did not finish; check git status")
+    if kept:
+        shown = ", ".join(_shown(path) for path in kept)
+        outcome.warnings.append(
+            f"left in place, because rrt does not own them and they appeared during the run: {shown}"
+        )
 
 
 def _regenerated_in(regenerators: Sequence[Regenerator]) -> list[str]:
@@ -1174,6 +1265,8 @@ def render_preview(p: DryRunPrinter, plan: CatchUpPlan) -> None:
     if plan.refused or plan.blocked:
         p.line("The merge would be refused.", ok=False)
         p.completion()
+    elif plan.behind == 0:
+        p.footer("Nothing to merge.")
     else:
         p.footer("Preview only; pass --apply to merge.")
 
@@ -1201,7 +1294,10 @@ def render_outcome(p: DryRunPrinter, plan: CatchUpPlan, outcome: CatchUpOutcome)
     for warning in outcome.warnings:
         p.warn(_shown(warning))
     if outcome.error is not None:
-        p.line(_shown(outcome.error), ok=False, stream=sys.stderr)
+        first, *rest = outcome.error.splitlines() or [""]
+        p.line(_shown(first), ok=False, stream=sys.stderr)
+        for extra in rest:
+            p.action(_shown(extra), stream=sys.stderr)
         p.line("The merge was aborted; the worktree is as it was.", ok=False, stream=sys.stderr)
     elif outcome.merged:
         p.footer(

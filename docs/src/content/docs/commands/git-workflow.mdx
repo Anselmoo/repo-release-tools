@@ -381,15 +381,32 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 - `catch-up` refuses a dirty worktree. Untracked files count, whatever
   `status.showUntrackedFiles` says. It also refuses a merge or rebase in progress.
 - `catch-up` resolves a conflict in an rrt-owned file. In `.rrt/gates.toml` it
-  takes the union of both sides. In a docs-map file it keeps the generated
-  blocks and resolves hunks inside anchors.
-- Any other `.rrt/` state file, such as the tree, artifacts, drift and health
-  locks, and any path in `[tool.rrt.git].generated`, takes the merged-in side.
-  A writer then regenerates it.
+  takes the union of both sides. In a docs-map file it takes the current
+  branch's side of each conflict hunk inside the `rrt-docs-map` anchors.
+  `rrt docs map` then regenerates those blocks.
+- Any other `.rrt/` state file and any path in `[tool.rrt.git].generated` take
+  the default-branch version. A writer rebuilds it only where one exists.
+  The tree lock and the docs map always have one. The artifacts, drift and health
+  locks have one when they conflicted. A generated path has one when a generator is
+  configured. Other `.rrt/` files, such as `.rrt/architecture.baseline.toml`, and
+  generated paths without a generator keep the default-branch version and print a warning.
 - `catch-up` refuses a conflict in a file rrt does not own. It also refuses
   gates entries with different purposes and docs-map prose outside the anchors.
-- `catch-up --apply` regenerates every rrt-owned file and stages new generator
-  output. If anything would miss the merge commit, it aborts and restores the repo.
+- `catch-up --apply` always runs the tree-lock and docs-map writers once the
+  repository has them. The artifacts, drift and health writers run only when
+  their lock conflicted. A configured generator runs only when its generated path
+  conflicted. Files these writers create are staged into the merge commit. If
+  anything would miss the merge commit, it aborts and restores the repo.
+- The merge commit carries the subject git writes for merging the base by name,
+  such as `Merge remote-tracking branch 'origin/main'`. It still merges the exact
+  commit the plan resolved.
+- A commit hook that fails during `--apply` aborts the merge. The error shows the
+  full hook output. A hook that edits files must be run and its fixes committed
+  first.
+- An abort removes only the new untracked files that rrt owns. Another file that
+  appeared during the run stays in place and is named in a warning.
+- On a branch that is already up to date, the preview lists no writers and
+  does not ask for `--apply`, and `regenerated` is empty.
 - The `catch-up` preview predicts with the pre-merge config. `--apply` plans
   from the merged config, so a merge that changes `[tool.rrt]` can regenerate
   more than the preview listed.
