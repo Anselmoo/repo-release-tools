@@ -37,7 +37,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePath
 
-from repo_release_tools.architecture.core import arch_root_prefix
 from repo_release_tools.commands._check_fix import json_stdout_guard
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._tree_board import (
@@ -45,6 +44,7 @@ from repo_release_tools.commands._tree_board import (
     Board,
     GatePolicy,
     build_board,
+    inside_arch_root,
     load_gate_policy,
     resolve_base,
 )
@@ -125,17 +125,6 @@ def _check_purpose(purpose: str) -> None:
         raise ValueError("purpose must be one line without control characters")
 
 
-def _inside_arch_root(path: str, arch: ArchitectureConfig) -> bool:
-    """Return whether *path* lies where the architecture model decides.
-
-    Mirrors the board's classification: a sibling such as `src/acme2` is
-    outside the root `src/acme`, and with a root of `.` repo-root files stay
-    declarable because the board handles them before the architecture.
-    """
-    _root, prefix = arch_root_prefix(arch)
-    return path.startswith(prefix) and (bool(prefix) or "/" in path)
-
-
 def declare(
     repo_root: Path,
     path: str,
@@ -165,7 +154,7 @@ def declare(
     if _has_surrogate(path):
         raise ValueError(_NOT_UTF8)
     _check_purpose(purpose)
-    if arch is not None and _inside_arch_root(path, arch):
+    if arch is not None and inside_arch_root(path, arch):
         raise ValueError(
             f"{path} is inside the architecture root; declare it in [tool.rrt.architecture] instead"
         )

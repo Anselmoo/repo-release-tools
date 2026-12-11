@@ -208,6 +208,16 @@ def test_existing_directories_at_rev(repo: Path) -> None:
     assert existing_directories(repo, "HEAD", ["src/new"]) == {"src/new"}
 
 
+def test_existing_directories_reports_parent_and_child_together(repo: Path) -> None:
+    _write(repo, "src/a/b.py", "x = 1\n")
+    _write(repo, "src/other.py", "x = 1\n")
+    _commit_all(repo, "base")
+
+    found = existing_directories(repo, "HEAD", ["src", "src/a", "src/a/missing", "src/b"])
+
+    assert found == {"src", "src/a"}
+
+
 def test_existing_directories_ignores_files(repo: Path) -> None:
     _write(repo, "docs/readme.md", "x\n")
     _commit_all(repo, "base")

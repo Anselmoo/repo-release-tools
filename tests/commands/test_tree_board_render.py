@@ -428,10 +428,68 @@ def test_purpose_missing_row_for_new_target_dir() -> None:
         "purpose-missing",
         False,
     )
-    assert row.fix == CheckFix("rrt docs map", ("src/acme/new/README.md",))
-    assert row.hint == 'add [tool.rrt.docs.map.purpose] "src/acme/new"'
+    assert row.fix == CheckFix('rrt tree declare src/acme/new/ "<purpose>"', (".rrt/gates.toml",))
+    assert row.alt_fix is None
+    assert row.hint == 'or add [tool.rrt.docs.map.purpose] "src/acme/new"'
     assert board.status == "undeclared"
     assert board.counts["undeclared"] == 1
+
+
+def test_purpose_missing_fix_is_the_same_in_text_json_and_markdown(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    board = make_board(
+        [DiffEntry("added", "src/acme/new/mod.py")],
+        policy=map_policy(),
+        new_dirs=frozenset({"src/acme/new"}),
+    )
+    command = 'rrt tree declare src/acme/new/ "<purpose>"'
+
+    assert command in text_of(board, capsys)
+    assert board_to_json(board)["rows"][0]["fix"]["command"] == command
+    assert command in render_board_markdown(board)
+    assert "rrt docs map" not in text_of(board, capsys) + render_board_markdown(board)
+
+
+def test_purpose_missing_inside_the_architecture_root_names_only_the_config(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from repo_release_tools.config.arch_config import _load_architecture_config
+
+    arch = _load_architecture_config(
+        {"root": "src/acme", "top_level_files": [], "layers": [], "units": [{"name": "core"}]}
+    )
+    policy = make_policy(
+        arch=arch, map_config=MapConfig(root="src", purpose={}), gate_globs=("src/**",)
+    )
+    board = make_board(
+        [DiffEntry("added", "src/acme/core/sub/mod.py")],
+        policy=policy,
+        new_dirs=frozenset({"src/acme/core/sub"}),
+    )
+
+    row = row_at(board, "src/acme/core/sub/")
+    assert row.reason == "purpose-missing"
+    assert row.fix is None and row.alt_fix is None
+    assert row.hint == 'add [tool.rrt.docs.map.purpose] "src/acme/core/sub"'
+    text = text_of(board, capsys)
+    assert "rrt docs map" not in text and "rrt tree declare" not in text
+    payload_row = next(
+        item for item in board_to_json(board)["rows"] if item["path"] == "src/acme/core/sub/"
+    )
+    assert payload_row["fix"] is None
+
+
+def test_purpose_missing_for_a_non_utf8_directory_offers_no_declaration() -> None:
+    board = make_board(
+        [DiffEntry("added", "src/bad\udce9dir/mod.py")],
+        policy=map_policy(),
+        new_dirs=frozenset({"src/bad\udce9dir"}),
+    )
+
+    row = row_at(board, "src/bad\udce9dir/")
+    assert row.fix is None
+    assert row.hint is not None and "not valid UTF-8" in row.hint
 
 
 @pytest.mark.parametrize(
@@ -480,6 +538,15 @@ def test_new_dir_declared_in_exceptions_needs_no_purpose_row() -> None:
         new_dirs=frozenset({"src/acme/new"}),
     )
     assert [row.reason for row in board.rows] == ["declared"]
+
+
+def test_a_dot_slash_map_root_matches_like_the_plain_root() -> None:
+    board = make_board(
+        [DiffEntry("added", "src/new/mod.py")],
+        policy=map_policy(root="./src"),
+        new_dirs=frozenset({"src/new"}),
+    )
+    assert [row.path for row in board.rows if row.reason == "purpose-missing"] == ["src/new/"]
 
 
 def test_new_dir_rows_need_a_map_config() -> None:
@@ -844,6 +911,25 @@ def test_a_forbidden_rename_is_undone_and_not_declarable() -> None:
         "git mv -- src/acme/stray/mod.py tools/mod.py", ("tools/mod.py", "src/acme/stray/mod.py")
     )
     assert row.alt_fix is None
+
+
+def test_a_forbidden_row_with_a_non_utf8_name_carries_the_byte_glob_hint() -> None:
+    from repo_release_tools.config.arch_config import _load_architecture_config
+
+    arch = _load_architecture_config(
+        {"root": "src/acme", "top_level_files": [], "layers": [], "units": [{"name": "core"}]}
+    )
+    board = make_board(
+        [DiffEntry("added", "src/acme/bad\udce9dir/mod.py")], policy=make_policy(arch=arch)
+    )
+
+    row = board.rows[0]
+    assert row.reason == "arch-undeclared"
+    assert row.hint == (
+        "declare it as a unit in [tool.rrt.architecture]; "
+        "name is not valid UTF-8 (shown escaped); "
+        "remove it with a byte glob such as git rm -- 'src/acme/bad?dir/mod.py'"
+    )
 
 
 def test_a_failing_rename_with_a_non_utf8_name_falls_back_to_git_rm() -> None:

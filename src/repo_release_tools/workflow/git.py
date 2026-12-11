@@ -1077,8 +1077,10 @@ def predict_merge_conflicts(cwd: Path, ours: str, theirs: str) -> list[str] | No
 def existing_directories(cwd: Path, rev: str, dirs: Iterable[str]) -> set[str]:
     """Return the subset of *dirs* that exist as directories at *rev*.
 
-    Runs ``git ls-tree -d -z --name-only`` with literal, root-anchored
+    Runs ``git ls-tree -d -t -z --name-only`` with literal, root-anchored
     pathspecs, so glob characters and spaces in a name match only themselves.
+    ``-t`` keeps a queried parent in the output when a queried child below it
+    is also listed; without it git prints only the child.
     A trailing ``/`` on an input is ignored for matching; the input string is
     returned unchanged. Empty input returns an empty set without running git.
 
@@ -1094,6 +1096,7 @@ def existing_directories(cwd: Path, rev: str, dirs: Iterable[str]) -> set[str]:
         "git",
         "ls-tree",
         "-d",
+        "-t",
         "-z",
         "--name-only",
         "--full-name",
