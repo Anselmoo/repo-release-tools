@@ -144,8 +144,7 @@ Fix a failure with `rrt tree --snapshot`.
 
 `check-tree-board` runs `rrt-hooks tree-board --strict --markdown`. It lists what the
 branch adds, removes or renames, and writes the board with one fix per row to the
-job summary. It needs the base commit, so check out with `fetch-depth: 0`. A missing
-base fails the step and the summary names the `git fetch` that cures it.
+job summary. See "Tree board in CI" below for the checkout it needs.
 
 `check-docs-map` runs `rrt-hooks docs-map-check`, which compares each generated
 docs map block with the block stored in its target file. No lock file is read.
@@ -159,8 +158,9 @@ A shallow clone cannot reach the base. The step then fails with
 `base-unreachable`, and the job summary names the `git fetch` that cures it.
 
 On GitLab, run `rrt tree board --markdown` in a merge request pipeline and post
-the note yourself. The first line of the note is stable, so a later run can
-find and update it. Set `GIT_DEPTH` to `0` for the same reason as above.
+the note yourself. The snippet posts a new note on each run. A tool can find an
+earlier note by its first line, which starts with `rrt board:`. Set `GIT_DEPTH`
+to `0` for the same reason as above.
 
 ```yaml
 tree-board:

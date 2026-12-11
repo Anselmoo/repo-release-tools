@@ -1970,6 +1970,10 @@ gates = ["tests/**", "docs/**", ".github/**"]
 board_strict = false
 ```
 
+A repository with no `[tool.rrt.architecture]` and no `[tool.rrt.tree]` gates is
+unconfigured. The board then flags only root files. Every other path is allowed
+under `(unconfigured)`, and a hint says so.
+
 Declare each new root file once. `rrt tree declare PATH PURPOSE` writes the
 declaration into `.rrt/gates.toml`. Add `--dry-run` to preview it.
 

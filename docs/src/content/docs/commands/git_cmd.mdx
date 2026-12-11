@@ -110,17 +110,22 @@ Git does the matching on every surface, so a pattern means the same everywhere.
   and never rebases.
 - `catch-up` refuses a dirty worktree. Untracked files count, whatever
   `status.showUntrackedFiles` says. It also refuses a merge or rebase in progress.
-- `catch-up` resolves conflicts in the tree lock, in docs-map anchor blocks and
-  in `.rrt/gates.toml`, where it takes the union of both sides.
-- `catch-up` refuses every other conflict: files rrt does not own, gates entries
-  with different purposes, and docs-map prose outside the anchors.
+- `catch-up` resolves a conflict in an rrt-owned file. In `.rrt/gates.toml` it
+  takes the union of both sides. In a docs-map file it keeps the generated
+  blocks and resolves hunks inside anchors.
+- Any other `.rrt/` state file, such as the tree, artifacts, drift and health
+  locks, and any path in `[tool.rrt.git].generated`, takes the merged-in side.
+  A writer then regenerates it.
+- `catch-up` refuses a conflict in a file rrt does not own. It also refuses
+  gates entries with different purposes and docs-map prose outside the anchors.
 - `catch-up --apply` regenerates every rrt-owned file and stages new generator
   output. If anything would miss the merge commit, it aborts and restores the repo.
 - The `catch-up` preview predicts with the pre-merge config. `--apply` plans
   from the merged config, so a merge that changes `[tool.rrt]` can regenerate
   more than the preview listed.
-- `catch-up --json` prints one object with `base`, `merged`, `conflicts_resolved`,
-  `refused` and `regenerated`. The exit code is 0 or 1.
+- `catch-up --json` prints one object with `base`, `dry_run`, `merged`,
+  `conflicts_resolved`, `refused`, `regenerated`, `warnings`, `commit` and `error`.
+  The exit code is 0 or 1.
 - A file that records HEAD can never be committed current. Exclude it with
   `commits-since --exclude`, and "one commit behind" becomes its resting state.
 - Shell exit codes hide errors that rrt reports explicitly. After a pipeline,
