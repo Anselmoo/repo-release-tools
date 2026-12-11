@@ -307,6 +307,18 @@ path = "..."
 # Regex with 3 capture groups: (prefix)(version)(suffix).
 pattern = "..."
 
+# Tree-board settings read by `rrt tree board`.
+[tool.rrt.tree]
+
+# Fail the board on violations without passing `--strict`.
+board_strict = false
+
+# Git glob pathspecs, anchored at the repository root, for areas outside the
+# architecture root whose new files need no declaration (`*` stops at `/`;
+# `**` crosses directories). Unrelated to the `[[tool.rrt.gates]]` check
+# lines.
+gates = []
+
 # Upstream release source for `rrt sync` discovery.
 [tool.rrt.upstream]
 

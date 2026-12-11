@@ -9,7 +9,7 @@ import re
 import secrets
 import stat
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,7 @@ _ARTIFACTS_LOCK_NAME = "artifacts.lock.toml"
 _DRIFT_LOCK_NAME = "drift.lock.toml"
 _DOCS_MAP_LOCK_NAME = "docs_map.lock.toml"
 _ARCH_BASELINE_NAME = "architecture.baseline.toml"
+_GATES_NAME = "gates.toml"
 _ARCH_TEMPLATES_NAME = "templates"
 _TREE_MANIFEST_NAME = "tree.manifest.json"
 _TREE_MANIFEST_GZ_NAME = "tree.manifest.json.gz"
@@ -39,6 +40,7 @@ ARTIFACTS_LOCK_NAME = _ARTIFACTS_LOCK_NAME
 DRIFT_LOCK_NAME = _DRIFT_LOCK_NAME
 DOCS_MAP_LOCK_NAME = _DOCS_MAP_LOCK_NAME
 ARCH_BASELINE_NAME = _ARCH_BASELINE_NAME
+GATES_NAME = _GATES_NAME
 TREE_MANIFEST_NAME = _TREE_MANIFEST_NAME
 TREE_MANIFEST_GZ_NAME = _TREE_MANIFEST_GZ_NAME
 
@@ -53,6 +55,7 @@ ARTIFACTS_LOCK_DEFAULT = f"{_RRT_DIR}/{_ARTIFACTS_LOCK_NAME}"
 DRIFT_LOCK_DEFAULT = f"{_RRT_DIR}/{_DRIFT_LOCK_NAME}"
 DOCS_MAP_LOCK_DEFAULT = f"{_RRT_DIR}/{_DOCS_MAP_LOCK_NAME}"
 ARCH_BASELINE_DEFAULT = f"{_RRT_DIR}/{_ARCH_BASELINE_NAME}"
+GATES_DEFAULT = f"{_RRT_DIR}/{_GATES_NAME}"
 
 
 def rrt_dir(root: Path) -> Path:
@@ -76,6 +79,11 @@ def health_lock_path(root: Path) -> Path:
 def tree_lock_path(root: Path) -> Path:
     """Return the path to the tree snapshot lockfile."""
     return root / _RRT_DIR / _TREE_LOCK_NAME
+
+
+def gates_path(root: Path) -> Path:
+    """Return the path to the exceptions file ``.rrt/gates.toml``."""
+    return root / _RRT_DIR / _GATES_NAME
 
 
 def artifacts_lock_path(root: Path) -> Path:
@@ -420,14 +428,156 @@ def write_tree_lock(lock_path: Path, paths: Iterable[str]) -> bool:
         OSError: The temporary file could not be written or moved into
             place. The previous lock is left untouched.
     """
-    content = render_tree_lock(paths)
-    if lock_path.exists():
-        existing = lock_path.read_bytes().decode("utf-8", errors="replace").replace("\r\n", "\n")
+    return _write_if_changed(lock_path, render_tree_lock(paths))
+
+
+def _write_if_changed(target: Path, content: str) -> bool:
+    """Write *content* to *target* atomically, only when it differs from the file.
+
+    The existing file is compared after normalising CRLF to LF. Undecodable
+    bytes read as U+FFFD, so a damaged file compares as different and is
+    rewritten. Parent directories are created.
+
+    Args:
+        target: Destination file.
+        content: Complete new text; it is written with LF line endings.
+
+    Returns:
+        ``True`` when the file was written, ``False`` when it was already up to date.
+
+    Raises:
+        OSError: The temporary file could not be written or moved into place.
+    """
+    if target.exists():
+        existing = target.read_bytes().decode("utf-8", errors="replace").replace("\r\n", "\n")
         if existing == content:
             return False
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    _replace_atomically(lock_path, content.encode("utf-8"))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _replace_atomically(target, content.encode("utf-8"))
     return True
+
+
+GATES_SCHEMA: int = 1
+"""Current ``.rrt/gates.toml`` schema: a hash-ordered, volatile-free exceptions table."""
+
+
+def render_gates(exceptions: Mapping[str, str]) -> str:
+    """Render the exceptions file for *exceptions* as deterministic TOML.
+
+    Lines are ordered by :func:`tree_lock_sort_key`, one ``"path" = "purpose"``
+    per line, so two branches that declare different paths insert at
+    different spots and merge without conflict. The output carries no
+    timestamps or counts: it is a pure function of the mapping.
+
+    Args:
+        exceptions: Declared path (a folder ends in ``/``) mapped to its purpose.
+
+    Returns:
+        The file text, ending in one newline. An empty mapping renders the
+        ``[exceptions]`` header with no lines.
+    """
+    lines = ["[meta]", f"schema = {GATES_SCHEMA}", "", "[exceptions]"]
+    for path in sorted(exceptions, key=tree_lock_sort_key):
+        lines.append(f"{_toml_string(path)} = {_toml_string(exceptions[path])}")
+    return "\n".join(lines) + "\n"
+
+
+def read_gates(path: Path) -> dict[str, str]:
+    """Read the declared exceptions from *path*.
+
+    Args:
+        path: Location of the exceptions file.
+
+    Returns:
+        Declared path mapped to purpose. A missing file gives ``{}``.
+
+    Raises:
+        ValueError: ``[exceptions]`` is not a table or holds a non-string
+            value. :class:`tomllib.TOMLDecodeError` and
+            :class:`UnicodeDecodeError`, both ``ValueError`` subclasses, report
+            an unreadable file such as one holding merge conflict markers.
+    """
+    return _exceptions_of(read_lock(path), path)
+
+
+def parse_gates(raw: bytes, source: str = "gates") -> dict[str, str]:
+    """Parse the declared exceptions from the bytes of an exceptions file.
+
+    Args:
+        raw: Content of the file, for example a blob read out of git.
+        source: Name used in error messages.
+
+    Returns:
+        Declared path mapped to purpose. Empty content gives ``{}``.
+
+    Raises:
+        ValueError: As for :func:`read_gates`, including invalid UTF-8 and
+            invalid TOML.
+    """
+    return _exceptions_of(tomllib.loads(raw.decode("utf-8")), source)
+
+
+def _exceptions_of(data: Mapping[str, Any], source: object) -> dict[str, str]:
+    """Return the ``[exceptions]`` table of *data*, or raise when it is malformed."""
+    table = data.get("exceptions", {})
+    if not isinstance(table, dict) or not all(isinstance(value, str) for value in table.values()):
+        raise ValueError(f"{source}: [exceptions] must map each path to a purpose string")
+    return dict(table)
+
+
+def write_gates(path: Path, exceptions: Mapping[str, str]) -> bool:
+    """Write the exceptions file for *exceptions* only when its content changed.
+
+    The comparison ignores CRLF-only differences, and the write is atomic
+    (see :func:`write_tree_lock`).
+
+    Args:
+        path: Destination of the file; parent directories are created.
+        exceptions: Declared path mapped to its purpose.
+
+    Returns:
+        ``True`` when the file was written, ``False`` when already up to date.
+
+    Raises:
+        OSError: The temporary file could not be written or moved into place.
+    """
+    return _write_if_changed(path, render_gates(exceptions))
+
+
+def merge_gates(
+    base: Mapping[str, str], ours: Mapping[str, str], theirs: Mapping[str, str]
+) -> tuple[dict[str, str], list[str]]:
+    """Three-way merge the exceptions of two branches.
+
+    Each key is merged on its own. When only one side changed it (added,
+    edited or deleted it), that side wins. When both sides made the same
+    change, it is kept. When both changed it differently, the key is a
+    conflict: the merged mapping keeps the value of *ours* (or omits the key
+    when *ours* deleted it) and the key is listed. A caller must refuse the
+    merge and report the keys when the list is not empty.
+
+    Args:
+        base: Exceptions in the common ancestor.
+        ours: Exceptions on the current branch.
+        theirs: Exceptions on the merged-in branch.
+
+    Returns:
+        The merged mapping and the sorted conflicting keys.
+    """
+    merged: dict[str, str] = {}
+    conflicts: list[str] = []
+    for key in sorted(set(base) | set(ours) | set(theirs)):
+        was, mine, other = base.get(key), ours.get(key), theirs.get(key)
+        if mine == other or other == was:
+            value = mine
+        elif mine == was:
+            value = other
+        else:
+            conflicts.append(key)
+            value = mine
+        if value is not None:
+            merged[key] = value
+    return merged, conflicts
 
 
 def _replace_atomically(target: Path, data: bytes) -> None:

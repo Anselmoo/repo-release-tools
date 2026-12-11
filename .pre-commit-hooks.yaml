@@ -216,6 +216,20 @@
   always_run: true
   minimum_pre_commit_version: "3.2.0"
 
+- id: rrt-tree-board
+  name: repo-release-tools tree board
+  description: >-
+    Advisory arrivals board: lists files this branch adds, removes or renames
+    and the fix for each undeclared one. Does not block a commit for undeclared
+    files or a missing base; invalid config or a git failure still fails.
+  entry: rrt-hooks tree-board --staged --no-strict --allow-unreachable-base
+  language: python
+  pass_filenames: false
+  always_run: true
+  verbose: true
+  stages: [pre-commit]
+  minimum_pre_commit_version: "3.2.0"
+
 - id: rrt-arch-check
   name: repo-release-tools architecture check
   description: Check the tree against [tool.rrt.architecture] and its baseline (rrt arch check --strict)

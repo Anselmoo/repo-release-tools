@@ -13,6 +13,7 @@ from repo_release_tools.mcp.models import (
     DirtyTreeResult,
     LandResult,
     LandStepModel,
+    MergeCatchUpResult,
 )
 
 
@@ -271,5 +272,66 @@ def register(mcp: FastMCP) -> None:
             branches_after=outcome.branches_after,
             cwd_removed=landed and plan.cwd_inside_worktree,
             notes=outcome.notes,
+            error=outcome.error,
+        )
+
+    @mcp.tool(
+        title="Merge the default branch into this branch and regenerate rrt-owned files",
+        tags={"git", "branching"},
+        version=_PKG_VERSION,
+        annotations=ToolAnnotations(destructiveHint=True),
+        timeout=120.0,
+        meta={"domain": "rrt", "surface": "mcp", "audience": "agent"},
+    )
+    async def rrt_git_catch_up(
+        ctx: Context,
+        base: str | None = None,
+        fetch: bool = True,
+        dry_run: bool = True,
+    ) -> MergeCatchUpResult:
+        """Merge the default branch into the current branch and regenerate rrt-owned files.
+
+        Lock files and generated files that both branches changed are rebuilt inside the
+        merge commit. A conflict in a file rrt does not own, a prose conflict in a docs
+        map file and a gates conflict with different purposes are refused: the merge is
+        aborted and the worktree is as before. A merge or rebase already in progress and a
+        dirty worktree are refused. Local only — never pushes, never rebases. base defaults
+        to <primary_remote>/<default branch>; fetch=False skips the fetch.
+        dry_run=True by default.
+        """
+        from pathlib import Path
+
+        from repo_release_tools.commands.git_catch_up import (
+            CatchUpError,
+            CatchUpOptions,
+            apply_catch_up,
+            plan_catch_up,
+            preview_outcome,
+        )
+
+        root: Path = ctx.lifespan_context.get("root", Path.cwd())
+        opts = CatchUpOptions(base=base, apply=not dry_run, fetch=fetch)
+        try:
+            plan = plan_catch_up(root, opts)
+        except CatchUpError as exc:
+            return MergeCatchUpResult(base=base, dry_run=dry_run, notes=exc.details, error=str(exc))
+        except RuntimeError as exc:
+            return MergeCatchUpResult(base=base, dry_run=dry_run, error=str(exc))
+
+        if not dry_run:
+            await ctx.warning(
+                f"Merging {plan.base_ref} into the current branch — this modifies git state"
+            )
+        outcome = preview_outcome(plan) if dry_run else apply_catch_up(plan)
+        return MergeCatchUpResult(
+            base=outcome.base,
+            dry_run=outcome.dry_run,
+            merged=outcome.merged,
+            conflicts_resolved=outcome.conflicts_resolved,
+            refused=outcome.refused,
+            regenerated=outcome.regenerated,
+            warnings=outcome.warnings,
+            commit=outcome.commit,
+            notes=[f"{plan.behind} commit{'' if plan.behind == 1 else 's'} behind {plan.base_ref}"],
             error=outcome.error,
         )

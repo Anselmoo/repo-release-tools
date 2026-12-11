@@ -77,9 +77,10 @@ After restarting Claude Desktop the full rrt tool palette is available in chat.
 **Version management** — `rrt_version`, `rrt_bump` (always dry-run by default for safety)
 
 **Git workflow** — `rrt_branch_new`, `rrt_validate_branch`, `rrt_validate_commit`,
-`rrt_git_dirty_tree`, `rrt_git_commits_since`, `rrt_git_land`
+`rrt_git_dirty_tree`, `rrt_git_commits_since`, `rrt_git_land`, `rrt_git_catch_up`
 
-**Checks** — `rrt_gate_run` (expected-exit gate list; dry-run by default)
+**Checks** — `rrt_gate_run` (expected-exit gate list; dry-run by default),
+`rrt_tree_board` (read-only arrivals board of the branch)
 
 **Changelog** — `rrt_changelog`
 
@@ -103,7 +104,7 @@ After restarting Claude Desktop the full rrt tool palette is available in chat.
 ## Safety
 
 All mutating tools (`rrt_bump`, `rrt_branch_new`, `rrt_publish_snapshot`, `rrt_git_land`,
-`rrt_gate_run`) default to `dry_run=True` so an AI
+`rrt_git_catch_up`, `rrt_gate_run`) default to `dry_run=True` so an AI
 assistant cannot inadvertently modify the repo without explicit user confirmation.
 """
 

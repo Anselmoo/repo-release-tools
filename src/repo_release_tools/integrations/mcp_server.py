@@ -45,7 +45,7 @@ Three concrete reasons to prefer it over the CLI:
   argument. Backticks, quotes, `!`, `$`, and newlines in a commit message cannot be
   mangled on the way in.
 - **Preview by default.** `rrt_bump`, `rrt_branch_new`, `rrt_publish_snapshot`,
-  `rrt_git_land` and `rrt_gate_run` all default to `dry_run=True`; `rrt_publish_snapshot` also requires `confirm=True`. On the
+  `rrt_git_land`, `rrt_git_catch_up` and `rrt_gate_run` all default to `dry_run=True`; `rrt_publish_snapshot` also requires `confirm=True`. On the
   CLI, safety is a flag you must remember. Here it is the default and destruction is the
   opt-in. (`rrt_init_run` also defaults to `dry_run=True`, but it exists to serve the
   `rrt_init` form's submit button — an agent working from a shell gains nothing from it
@@ -177,6 +177,7 @@ for a person to look at.
 | `rrt_folder_check` | folders, inspection | Folder structure policy violations |
 | `rrt_docs_check` | docs, inspection | `.rrt/docs.lock.toml` drift status |
 | `rrt_arch_check` | architecture, inspection | Findings against `[tool.rrt.architecture]` and its baseline, each `new`, `baselined` or `stale` |
+| `rrt_tree_board` | tree, inspection | Files the branch adds, removes or renames, each with its gate, reason and the fix for a failing one; `strict` and `staged` as on `rrt tree board` |
 | `rrt_git_dirty_tree` | git, inspection | Every dirty path, each marked `generated` when it matches `[tool.rrt.git].generated` |
 | `rrt_git_commits_since` | git, inspection | Commits in `<ref>..HEAD` with `exclude` pathspecs left out; an unknown ref is an `error`, never a count of 0 |
 
@@ -189,6 +190,7 @@ for a person to look at.
 | `rrt_init_run` | init, config | Run `rrt init` with selected target |
 | `rrt_publish_snapshot` | git, publishing | Force-push a single-commit snapshot of tracked content to a secondary remote; `exclude` drops specific glob patterns from the snapshot |
 | `rrt_git_land` | git, branching | Fast-forward `onto`, remove the branch's worktree and delete the branch in one call; local only, never pushes |
+| `rrt_git_catch_up` | git, branching | Merge the default branch into this branch and regenerate rrt-owned files in the merge commit; refuses conflicts rrt cannot resolve, aborting with the worktree as before; local only, never pushes |
 | `rrt_gate_run` | ci, checks | Run `[[tool.rrt.gates]]` lines; returns `exit`, `expected_exit` and `ok` per line |
 
 ### Agent-facing tools — lock-snapshot readers

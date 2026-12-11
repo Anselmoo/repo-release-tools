@@ -111,7 +111,9 @@ def test_register_tools_all_present() -> None:
         "rrt_git_dirty_tree",
         "rrt_git_commits_since",
         "rrt_git_land",
+        "rrt_git_catch_up",
         "rrt_gate_run",
+        "rrt_tree_board",
     }
     assert expected <= set(mcp._tools.keys())
 

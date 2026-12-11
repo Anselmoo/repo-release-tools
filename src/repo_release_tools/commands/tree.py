@@ -46,6 +46,48 @@ The command exits non-zero when:
 
 Unreadable subdirectories are reported as warnings and do not fail the command.
 
+## Arrivals board
+
+`rrt tree board` compares the working tree with a base commit. It lists what the
+branch adds, removes and renames, and checks each new file against its gate.
+
+A new file lands in the first gate that matches:
+
+- A generated path is exempt and listed as regenerated.
+- A file in the repository root needs a declaration.
+- A path inside the architecture root follows `[tool.rrt.architecture]`. A declaration never overrides it.
+- Any other path is allowed by a declaration or by a glob in `[tool.rrt.tree].gates`.
+- A path that matches none of these is outside every gate.
+
+Declare the folders outside your architecture root as gates:
+
+```toml
+[tool.rrt.tree]
+gates = ["tests/**", "docs/**", ".github/**"]
+board_strict = false
+```
+
+A repository with no `[tool.rrt.architecture]` and no `[tool.rrt.tree]` gates is
+unconfigured. The board then flags only root files. Every other path is allowed
+under `(unconfigured)`, and a hint says so.
+
+Declare each new root file once. `rrt tree declare PATH PURPOSE` writes the
+declaration into `.rrt/gates.toml`. Add `--dry-run` to preview it.
+
+A new folder outside every gate is declared once as a folder, such as
+`rrt tree declare scripts/ "<purpose>"`. Every arrival under it shares that one fix.
+A new file in a folder that already existed is declared by itself.
+A failing rename offers `git mv` back to the old path first.
+
+The board is advisory and exits 0 unless you ask for more. `--strict` or
+`board_strict = true` exits 1 on undeclared or forbidden files. `--no-strict`
+overrides the config. The `status` is `ok`, `undeclared`, `forbidden-gate`,
+`base-unreachable` or `error`.
+
+Pick one output. The default is text, with the fix under each failing row.
+`--json` prints one object with `status`, `exit_code` and the rows. `--markdown`
+prints a note with a stable first line, which a pipeline can post as a comment.
+
 ## Examples
 
 ```bash
@@ -56,6 +98,12 @@ rrt tree --root src/repo_release_tools --dirs-only
 rrt tree --format markdown --inject README.md --anchor project-tree
 rrt tree --format markdown --inject README.md --anchor project-tree --dry-run
 rrt tree --check --strict --json
+rrt tree declare NOTES.md "Maintainer notes"
+rrt tree declare scripts/ "Developer helper scripts" --dry-run
+rrt tree board
+rrt tree board --base "$(git merge-base HEAD origin/main)" --strict
+rrt tree board --json
+rrt tree board --markdown --full
 ```
 
 ## Embedding a tree into a Markdown file
@@ -125,6 +173,52 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     copy with `git rm`.
 - On drift, `--check` prints a `Fix:` line naming the repair command and the
     files it rewrites. With `--json`, stdout carries one JSON object instead.
+- `rrt tree declare PATH PURPOSE` records one root file or folder in
+    `.rrt/gates.toml`. A folder ends in `/`. Lines are hash-ordered to reduce
+    conflicts, but two branches that declare at once can still conflict. That
+    is likely while the file is small, and certain when both branches create
+    it. `rrt git catch-up --apply` resolves such a conflict with a union.
+- `declare` refuses a path inside the architecture root. Declare units in
+    `[tool.rrt.architecture]` instead.
+- `rrt tree board` lists what the branch brings in against a base commit. The
+    base comes from `--base`, then the GitLab and GitHub pull-request variables,
+    then the merge-base with the remote default branch. On GitLab,
+    `CI_MERGE_REQUEST_TARGET_BRANCH_SHA` comes first, because only merged-results
+    and merge-train pipelines set it. `CI_MERGE_REQUEST_DIFF_BASE_SHA` follows.
+- If the first base source cannot be resolved, the board reports
+    `base-unreachable` and exits 1. It never falls back to another base.
+    Fetch more history, or pass `--allow-unreachable-base` in an advisory hook.
+- Without `[tool.rrt.architecture]` and `[tool.rrt.tree]` gates, the board
+    checks only root files. Every other path is allowed under `(unconfigured)`,
+    and a hint says so. It is not a problem and does not change `ok`.
+- The base follows `primary_remote`, not a fixed `origin`.
+- `--json` with `--markdown` is a usage error and prints nothing on stdout.
+- `rrt tree board` is advisory and exits 0 by default. `--strict` or
+    `[tool.rrt.tree].board_strict` makes violations exit 1, and `--no-strict`
+    overrides the config. rrt itself exits only 0 or 1. Only an argparse usage
+    error, such as `--json` with `--markdown`, exits 2.
+- With `--json` the `status` field names the cause: `ok`, `undeclared`,
+    `forbidden-gate`, `base-unreachable` or `error`. With `--markdown`, stdout holds
+    only the note. Human lines go to stderr in both modes.
+- Untracked files only warn. They are never board rows and never change the
+    exit code. `--staged` compares the index instead of `HEAD`.
+- A first argument named `board` or `declare` is read as a verb. Write
+    `rrt tree ./board` to render a directory with that name.
+- The verb must follow `tree` directly. In `rrt tree --root src board`, the word
+    `board` is read as a directory name.
+- The base needs history. In CI check out with `actions/checkout` and
+    `fetch-depth: 0`, or the board reports `base-unreachable`.
+- A name that is not valid UTF-8 cannot be declared. The board shows it
+    escaped and offers only `git rm`.
+- Adopting the arrivals board: `rrt tree board` lists what a branch adds, removes and
+    renames, and checks each new file against its gate. It is advisory unless you
+    pass --strict or set [tool.rrt.tree].board_strict = true. Declare the folders
+    outside your architecture root as gates, for example
+    [tool.rrt.tree] gates = ["tests/**", "docs/**", ".github/**"].
+    Declare each new root file once with `rrt tree declare <path> "<purpose>"`;
+    the declaration lives in .rrt/gates.toml. CI needs full history for the base
+    (actions/checkout fetch-depth: 0). `rrt git catch-up` previews a merge of the
+    default branch; add --apply to merge and regenerate rrt-owned files.
 
 ## Related docs
 
@@ -161,6 +255,7 @@ from repo_release_tools.commands._check_fix import (
 )
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
+from repo_release_tools.commands.tree_board import install_tree_verbs
 from repo_release_tools.state import (
     hash_content,
     hash_file,
@@ -1440,20 +1535,12 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
     return 0
 
 
-@register_command(name="tree", category=CommandCategory.READ, group=CommandGroup.REPO_HEALTH)
-def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register the tree command."""
-    parser = subparsers.add_parser(
-        "tree",
-        help="Show a project tree with gitignore-aware filtering.",
-        description=(
-            "Render a directory tree from the selected root while respecting gitignore rules.\n\n"
-            "Formats: classic, ascii, markdown, rich, json, flat. Rich output falls back to "
-            "classic if the optional rich package is unavailable. json/flat emit machine-"
-            "consumable output (a nested document or one path per line, respectively)."
-        ),
-        epilog=TREE_EPILOG,
-    )
+def _add_tree_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add every `rrt tree` argument and the default handler to *parser*.
+
+    One function builds both the real parser and the verb-free twin that
+    parses `rrt tree PATH`, so the two never drift apart.
+    """
     parser.add_argument(
         "path",
         nargs="?",
@@ -1613,3 +1700,21 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         ),
     )
     parser.set_defaults(handler=cmd_tree)
+
+
+@register_command(name="tree", category=CommandCategory.READ, group=CommandGroup.REPO_HEALTH)
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Register the tree command."""
+    parser = subparsers.add_parser(
+        "tree",
+        help="Show a project tree with gitignore-aware filtering.",
+        description=(
+            "Render a directory tree from the selected root while respecting gitignore rules.\n\n"
+            "Formats: classic, ascii, markdown, rich, json, flat. Rich output falls back to "
+            "classic if the optional rich package is unavailable. json/flat emit machine-"
+            "consumable output (a nested document or one path per line, respectively)."
+        ),
+        epilog=TREE_EPILOG,
+    )
+    _add_tree_arguments(parser)
+    install_tree_verbs(parser, _add_tree_arguments)

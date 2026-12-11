@@ -90,6 +90,46 @@ def test_load_git_config_helper_surfaces_other_errors(tmp_path: Path) -> None:
         load_git_config(tmp_path)
 
 
+# ── [tool.rrt.tree] ──────────────────────────────────────────────────────────
+
+
+def test_tree_section_absent_defaults_to_advisory_board_without_globs(tmp_path: Path) -> None:
+    _write_cfg(tmp_path)
+    tree = load_config(tmp_path).tree
+    assert tree.gates == ()
+    assert tree.board_strict is False
+
+
+def test_tree_config_parses_and_rejects_bad_types(tmp_path: Path) -> None:
+    _write_cfg(
+        tmp_path,
+        '\n[tool.rrt.tree]\ngates = ["tests/**", " docs/** ", "tests/**"]\nboard_strict = true\n',
+    )
+    tree = load_config(tmp_path).tree
+    assert tree.gates == ("tests/**", "docs/**")
+    assert tree.board_strict is True
+    for raw, message in [
+        ("not-a-table", "tool.rrt.tree must be a table"),
+        ({"gates": "tests/**"}, "tool.rrt.tree.gates must be a list of strings"),
+        ({"gates": [" "]}, "must not contain empty strings"),
+        ({"board_strict": "yes"}, "board_strict must be a boolean"),
+        ({"board_strict": 1}, "board_strict must be a boolean"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            gc._load_tree_config(raw)
+
+
+def test_empty_tree_table_is_the_default() -> None:
+    tree = gc._load_tree_config({})
+    assert (tree.gates, tree.board_strict) == ((), False)
+
+
+def test_bad_tree_table_fails_config_load(tmp_path: Path) -> None:
+    _write_cfg(tmp_path, "\n[tool.rrt.tree]\nboard_strict = 2\n")
+    with pytest.raises(ValueError, match="board_strict must be a boolean"):
+        load_config(tmp_path)
+
+
 # ── [[tool.rrt.gates]] ───────────────────────────────────────────────────────
 
 _GATES = """

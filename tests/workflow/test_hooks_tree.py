@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
+import shlex
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from repo_fixtures import init_git_repo
 
 from repo_release_tools import state
+from repo_release_tools.commands import tree_board
 from repo_release_tools.state import (
     merge_tree_lock_paths,
     read_lock,
@@ -424,3 +429,189 @@ def test_hook_docs_promise_rare_conflicts_and_name_the_repair() -> None:
 def test_hook_docs_give_the_uvx_driver_for_pre_commit_users() -> None:
     doc = hooks.PRE_COMMIT_DOC
     assert "uvx --from repo-release-tools rrt-hooks lock-merge %O %A %B %P" in doc
+
+
+# ---------------------------------------------------------------------------
+# tree-board hook, manifest entry and action input
+# ---------------------------------------------------------------------------
+
+_BOARD_ENV = (
+    "CI_MERGE_REQUEST_TARGET_BRANCH_SHA",
+    "CI_MERGE_REQUEST_DIFF_BASE_SHA",
+    "GITHUB_BASE_SHA",
+    "GITHUB_EVENT_PATH",
+)
+
+
+@pytest.fixture
+def board_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]:
+    """Return a repository with one commit, no remote and one staged undeclared root file."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in _BOARD_ENV:
+        monkeypatch.delenv(name, raising=False)
+    root = tmp_path / "repo"
+    root.mkdir()
+    init_git_repo(root, branch="main")
+    (root / "README.md").write_text("# demo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (root / "NOTES.md").write_text("notes\n", encoding="utf-8")
+    subprocess.run(["git", "add", "NOTES.md"], cwd=root, check=True)
+    monkeypatch.chdir(root)
+    return root, sha
+
+
+def test_hook_tree_board_advisory_exits_zero_with_undeclared_file(
+    board_repo: tuple[Path, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _root, base = board_repo
+
+    assert hooks.main(["tree-board", "--staged", "--base", base]) == 0
+
+    out = capsys.readouterr().out
+    assert "NOTES.md" in out
+    assert 'rrt tree declare NOTES.md "<purpose>"' in out
+
+
+def test_hook_tree_board_strict_exits_one(
+    board_repo: tuple[Path, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _root, base = board_repo
+
+    assert hooks.main(["tree-board", "--staged", "--base", base, "--strict"]) == 1
+
+    assert "NOTES.md" in capsys.readouterr().out
+
+
+def test_manifest_hook_stays_advisory_when_the_config_sets_board_strict(
+    board_repo: tuple[Path, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, base = board_repo
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n\n[tool.rrt]\n\n'
+        '[[tool.rrt.version_targets]]\npath = "pyproject.toml"\nkind = "pep621"\n\n'
+        "[tool.rrt.tree]\nboard_strict = true\n",
+        encoding="utf-8",
+    )
+    argv = [*shlex.split(_manifest_entry("rrt-tree-board"))[1:], "--base", base]
+
+    assert hooks.main(["tree-board", "--staged", "--base", base]) == 1
+    capsys.readouterr()
+    assert hooks.main(argv) == 0
+
+    assert "NOTES.md" in capsys.readouterr().out
+
+
+def test_hook_allow_unreachable_base_warns_and_exits_zero(
+    board_repo: tuple[Path, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert hooks.main(["tree-board", "--staged", "--allow-unreachable-base"]) == 0
+
+    captured = capsys.readouterr()
+    assert "continuing because --allow-unreachable-base is set" in captured.out + captured.err
+    assert hooks.main(["tree-board", "--staged"]) == 1
+
+
+def test_hook_runs_the_manifest_entry_in_a_clone_without_origin(
+    board_repo: tuple[Path, str],
+) -> None:
+    entry = _manifest_entry("rrt-tree-board")
+
+    assert hooks.main(shlex.split(entry)[1:]) == 0
+
+
+def test_hook_parser_shares_cli_spec(capsys: pytest.CaptureFixture[str]) -> None:
+    from repo_release_tools.cli import build_parser
+
+    def options(argv: list[str], run: Callable[[list[str]], object]) -> set[str]:
+        with pytest.raises(SystemExit):
+            run(argv)
+        return set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", capsys.readouterr().out))
+
+    hook = options(["tree-board", "--help"], hooks.main)
+    cli = options(["tree", "board", "--help"], build_parser().parse_args)
+
+    assert cli >= {"--base", "--strict", "--no-strict", "--json", "--markdown", "--staged"}
+    assert hook == cli
+
+
+def test_hook_parser_does_not_load_the_board_engine() -> None:
+    code = (
+        "import sys\n"
+        "from repo_release_tools.workflow import hooks\n"
+        "try:\n"
+        "    hooks.main(['tree-board', '--help'])\n"
+        "except SystemExit:\n"
+        "    pass\n"
+        "heavy = ('_tree_board', 'tree_board', '_tree_board_render', 'git_inspect', 'docs_map')\n"
+        "loaded = [n for n in heavy if f'repo_release_tools.commands.{n}' in sys.modules]\n"
+        "print(loaded)\n"
+        "assert 'repo_release_tools.commands._tree_board_args' in sys.modules\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == "[]"
+
+
+def test_hook_namespace_matches_the_cli_namespace(
+    board_repo: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from repo_release_tools.cli import build_parser
+
+    seen: list[argparse.Namespace] = []
+    monkeypatch.setattr(tree_board, "cmd_tree_board", lambda args: seen.append(args) or 0)
+
+    assert hooks.main(["tree-board"]) == 0
+
+    cli = vars(build_parser().parse_args(["tree", "board"]))
+    shared = {"base", "strict", "json", "markdown", "full", "staged", "allow_unreachable_base"}
+    assert {key: vars(seen[0])[key] for key in shared} == {key: cli[key] for key in shared}
+
+
+def _manifest_entry(hook_id: str) -> str:
+    line = next(
+        row for row in _manifest_block(hook_id).splitlines() if row.strip().startswith("entry:")
+    )
+    return line.split("entry:", 1)[1].strip()
+
+
+def test_precommit_manifest_has_tree_board() -> None:
+    block = _manifest_block("rrt-tree-board")
+
+    assert "entry: rrt-hooks tree-board --staged --no-strict --allow-unreachable-base" in block
+    assert "stages: [pre-commit]" in block
+    assert "pass_filenames: false" in block
+    assert "always_run: true" in block
+    assert re.search(r"^  verbose: true$", block, re.MULTILINE)
+    assert (
+        "Does not block a commit for undeclared files or a missing base; "
+        "invalid config or a git failure still fails."
+    ) in " ".join(block.split())
+
+
+def test_action_has_check_tree_board_input_and_step() -> None:
+    text = (_REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+    block = re.split(r"\n  (?=\S)", text.split("  check-tree-board:\n", 1)[1], maxsplit=1)[0]
+
+    assert 'default: "false"' in block
+    assert "if: inputs.check-tree-board == 'true'" in text
+    assert "tree-board --strict --markdown" in text
+    assert "GITHUB_STEP_SUMMARY" in text
+    assert "rrt-tree-board.md" in text
+
+
+def test_hook_docs_list_the_tree_board_hook() -> None:
+    assert "| `rrt-tree-board` | pre-commit |" in hooks.PRE_COMMIT_DOC
+
+
+def test_tree_board_hook_docs_explain_why_the_manifest_is_verbose() -> None:
+    assert "`verbose: true`" in hooks.PRE_COMMIT_DOC

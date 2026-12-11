@@ -13,7 +13,8 @@ import tomllib
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Literal
 
 from repo_release_tools.config import ArchitectureConfig, ignore_dir_names
 from repo_release_tools.config.model import ArchLayer, ArchUnit, parse_arch_layer
@@ -32,6 +33,9 @@ FINDING_KINDS: tuple[str, ...] = (
 
 #: ``is_ignored(paths) -> ignored_subset``; *paths* are repo-relative POSIX strings.
 IgnoreFilter = Callable[[list[str]], set[str]]
+
+#: How a first-level entry under the architecture root is treated; see :func:`classify_arch_entry`.
+ArchPlacement = Literal["unit", "top-level-file", "ignored", "undeclared", "unplaced"]
 
 #: A layer reduced to what import-linter compares: ``((name, optional), ...)`` plus separator.
 _LayerSignature = tuple[tuple[tuple[str, bool], ...], str]
@@ -167,6 +171,63 @@ def _skipped_name(name: str) -> bool:
     return _hidden_name(name) or name in ignore_dir_names()
 
 
+def declared_entry_names(config: ArchitectureConfig) -> tuple[str, ...]:
+    """Return the first-level entry names the config declares under its root.
+
+    These are every unit's ``entry_name`` followed by ``top_level_files``. Any
+    other entry is ``undeclared`` unless ``_skipped_name`` hides it. A
+    ``top_level_files`` entry with a ``/`` allows its first segment, as the
+    directory scan does.
+    """
+    return (*(unit.entry_name for unit in config.units), *config.top_level_files)
+
+
+def unit_is_placed(config: ArchitectureConfig, unit: ArchUnit) -> bool:
+    """Return whether *unit* appears in ``layers``; always true when ``layers`` is empty."""
+    if not config.layers:
+        return True
+    return unit.name in {name for layer in config.parsed_layers() for name in layer.names}
+
+
+def arch_root_prefix(arch: ArchitectureConfig) -> tuple[str, str]:
+    """Return the architecture root as POSIX text and its path prefix.
+
+    The prefix is ``""`` for a root of ``.`` and ``"<root>/"`` otherwise, so a
+    sibling such as ``src/acme2`` is outside the root ``src/acme``.
+    """
+    root = PurePosixPath(arch.root).as_posix()
+    return root, "" if root == "." else f"{root}/"
+
+
+def classify_arch_entry(
+    config: ArchitectureConfig, entry_name: str
+) -> tuple[ArchPlacement, ArchUnit | None]:
+    """Classify one first-level entry name under the architecture root.
+
+    A declared name wins over the hidden-name filter, exactly as in
+    :func:`collect_findings`. The result agrees with the ``undeclared`` and
+    ``unplaced`` findings, without touching the file system.
+
+    Args:
+        config: The architecture declaration.
+        entry_name: Name of a direct child of ``config.root`` (no ``/``).
+
+    Returns:
+        ``("unit", unit)`` for a placed unit, ``("unplaced", unit)`` for a unit
+        missing from a non-empty ``layers``, ``("top-level-file", None)``,
+        ``("ignored", None)`` for a hidden or tool-output name, or
+        ``("undeclared", None)``.
+    """
+    for unit in config.units:
+        if unit.entry_name == entry_name:
+            return ("unit" if unit_is_placed(config, unit) else "unplaced"), unit
+    if entry_name in {name.split("/", 1)[0] for name in config.top_level_files}:
+        return "top-level-file", None
+    if _skipped_name(entry_name):
+        return "ignored", None
+    return "undeclared", None
+
+
 def _undeclared(
     config: ArchitectureConfig,
     root_dir: Path,
@@ -174,12 +235,11 @@ def _undeclared(
     is_ignored: IgnoreFilter | None,
 ) -> list[Finding]:
     """Return ``undeclared`` findings for unexpected entries directly under the root."""
-    allowed = (*(unit.entry_name for unit in config.units), *config.top_level_files)
     violations = scan_directory(
         base_path=root_dir,
         root=repo_root,
         name="architecture",
-        allowed_files=allowed,
+        allowed_files=declared_entry_names(config),
         exact=True,
     )
     candidates = [
@@ -227,9 +287,6 @@ def _unplaced(
     repo_root: Path,
 ) -> list[Finding]:
     """Return ``unplaced`` findings: existing units absent from a non-empty ``layers``."""
-    if not config.layers:
-        return []
-    placed = {name for layer in config.parsed_layers() for name in layer.names}
     return [
         Finding(
             "unplaced",
@@ -237,7 +294,7 @@ def _unplaced(
             f"unit {unit.name!r} exists but is not placed in layers",
         )
         for unit in existing
-        if unit.name not in placed
+        if not unit_is_placed(config, unit)
     ]
 
 

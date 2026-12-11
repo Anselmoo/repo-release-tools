@@ -584,6 +584,33 @@
         }
       }
     },
+    "tree": {
+      "type": "object",
+      "description": "Tree-board settings read by `rrt tree board`.",
+      "additionalProperties": false,
+      "properties": {
+        "gates": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Git glob pathspecs, anchored at the repository root, for areas outside the architecture root whose new files need no declaration (`*` stops at `/`; `**` crosses directories). Unrelated to the `[[tool.rrt.gates]]` check lines.",
+          "examples": [
+            [
+              "tests/**",
+              "docs/**",
+              ".github/**"
+            ]
+          ]
+        },
+        "board_strict": {
+          "type": "boolean",
+          "default": false,
+          "description": "Fail the board on violations without passing `--strict`."
+        }
+      }
+    },
     "gates": {
       "type": "array",
       "description": "Check lines run by `rrt gate run`. Every line runs regardless of earlier results, and each records the exit code it is designed to produce.",

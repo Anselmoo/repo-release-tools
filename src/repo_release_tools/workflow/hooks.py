@@ -48,7 +48,6 @@ from repo_release_tools.commands.git_sync import (
 from repo_release_tools.commands.release_cmd import cmd_release_check
 from repo_release_tools.commands.sync_cmd import cmd_sync
 from repo_release_tools.commands.tag import cmd_tag_check
-from repo_release_tools.commands.tree import cmd_tree
 from repo_release_tools.config import (
     DEFAULT_CHANGELOG,
     DEFAULT_CHANGELOG_WORKFLOW,
@@ -1499,6 +1498,17 @@ def main(argv: list[str] | None = None) -> int:
     lock_merge_parser.add_argument(
         "path", nargs="?", default="", help="Repository path being merged (%%P)."
     )
+    tree_board_parser = subparsers.add_parser(
+        "tree-board",
+        help="Show the files this branch adds, removes or renames (rrt tree board).",
+    )
+    # Flags are shared with `rrt tree board`, so the hook and the command cannot drift
+    # apart. argparse needs them before parsing, so the import runs for every hook. It
+    # loads only the small flags module, never the board engine, and cannot be
+    # module-level: commands.git_inspect imports this module.
+    from repo_release_tools.commands._tree_board_args import add_tree_board_arguments
+
+    add_tree_board_arguments(tree_board_parser)
     arch_check_parser = subparsers.add_parser(
         "arch-check",
         help="Check the declared architecture skeleton (rrt arch check --strict).",
@@ -1698,6 +1708,8 @@ def main(argv: list[str] | None = None) -> int:
                 verbose=verbose,
                 format="classic",
             )
+            from repo_release_tools.commands.tree import cmd_tree
+
             return cmd_tree(tree_args)
         case "tree-update":
             tree_update_args = argparse.Namespace(
@@ -1717,7 +1729,13 @@ def main(argv: list[str] | None = None) -> int:
                 verbose=verbose,
                 format="classic",
             )
+            from repo_release_tools.commands.tree import cmd_tree
+
             return cmd_tree(tree_update_args)
+        case "tree-board":
+            from repo_release_tools.commands.tree_board import cmd_tree_board
+
+            return cmd_tree_board(parsed)
         case "lock-merge":
             return run_lock_merge(
                 Path(parsed.base), Path(parsed.ours), Path(parsed.theirs), target=parsed.path
@@ -1989,6 +2007,7 @@ changelog bullets from becoming one giant release footnote monster. Pair it with
 | `rrt-artifacts-snapshot` | manual | Snapshot artifact hashes without running generation commands |
 | `rrt-tree-check` | pre-push | Validate project tree structure against the committed `.rrt/tree.lock.toml` |
 | `rrt-tree-update` | pre-commit | Refresh `.rrt/tree.lock.toml` from tracked paths; writes only when the structure changed |
+| `rrt-tree-board` | pre-commit | Advisory board of the files the branch adds, removes or renames; does not block a commit for undeclared files or a missing base; invalid config or a git failure still fails |
 | `rrt-hooks lock-merge` | git merge driver | Merge `.rrt/tree.lock.toml` three-way by path set, so concurrent branches rarely conflict |
 | `rrt-docs-map-update` | pre-commit | Regenerate per-directory purpose docs with `rrt docs map` |
 | `rrt-docs-map-check` | manual | Fail when a per-directory purpose doc is stale against its source directory |
@@ -2101,6 +2120,27 @@ Projects that install `rrt-hooks` only through pre-commit have no `rrt-hooks` on
 ```bash
 git config merge.rrt-tree-lock.driver "uvx --from repo-release-tools rrt-hooks lock-merge %O %A %B %P"
 ```
+
+### Tree board
+
+`rrt-tree-board` shows what the branch brings in: the files it adds, removes or
+renames. Each undeclared file gets the command that declares or removes it. The
+hook is advisory, even with `board_strict` set: it diffs the index and passes
+`--no-strict --allow-unreachable-base`. A clone without `origin` warns and the commit
+goes on. Invalid config or a git failure still fails the hook. The hook always passes,
+so the manifest sets `verbose: true`. Without it pre-commit hides the board on success:
+
+```yaml
+repos:
+  - repo: https://github.com/Anselmoo/repo-release-tools
+    rev: v1.20.0
+    hooks:
+      - id: rrt-tree-board
+```
+
+For a hard gate run `rrt-hooks tree-board --strict`, or use the `check-tree-board` action input.
+Lefthook prints a command's output by default, so a `run: rrt-hooks tree-board --staged
+--no-strict --allow-unreachable-base` command needs no extra key.
 
 ### Architecture check
 

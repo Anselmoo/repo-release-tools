@@ -16,7 +16,7 @@ from .arch_config import _load_architecture_config
 from .artifact_protection import _load_artifact_protection
 from .docs_config import _VALID_LANGUAGES, _load_docs_config, _load_eol_config
 from .folders_config import _load_folders_config
-from .git_config import _load_gates, _load_git_config
+from .git_config import _load_gates, _load_git_config, _load_tree_config
 from .model import (
     _AUTO,
     _BRANCH_TYPE_IDENTIFIER_RE,
@@ -74,6 +74,7 @@ from .model import (
     RrtConfig,
     SharedBlock,
     TopicPageEntry,
+    TreeConfig,
     VersionGroup,
     VersionTarget,
     find_changelog_file,
@@ -865,6 +866,7 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
         architecture=_load_architecture_config(raw.get("architecture")),
         artifact_protection=_load_artifact_protection(raw.get("artifact_protection")),
         git=_load_git_config(raw.get("git")),
+        tree=_load_tree_config(raw.get("tree")),
         gates=_load_gates(raw.get("gates")),
         artifact_targets=_load_artifact_targets(raw.get("artifact_targets", [])),
         field_targets=_load_field_targets(raw.get("field_targets", [])),
@@ -1719,6 +1721,7 @@ __all__ = [
     "RrtConfig",
     "SharedBlock",
     "TopicPageEntry",
+    "TreeConfig",
     "VersionGroup",
     "VersionTarget",
     "_autodetect_version_targets",

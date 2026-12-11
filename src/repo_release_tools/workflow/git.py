@@ -18,6 +18,9 @@ summary first, followed by the details needed to act on the result.
 - **Move and sync**: `rrt git sync`, `move`, `undo-safe`, `rebootstrap`
 - **Branch workflows**: `rrt branch new`, `rescue`, `rename`, and `rrt git land`
   to fast-forward, remove the worktree, and delete the branch in one process
+- **Catch up**: `rrt git catch-up` previews a merge of the default branch into
+  the current branch. `--apply` merges and regenerates the rrt-owned files in
+  the merge commit
 - **Publish**: `rrt git publish-snapshot` force-pushes a single-commit,
   no-history snapshot of tracked content to a secondary remote (e.g. a public
   mirror); `--exclude` drops specific paths (secrets, internal docs) from
@@ -76,6 +79,9 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 - `rrt git land feat/parser --restore-generated`
 - `rrt git commits-since v1.2.0 --exclude HANDOFF.md --count`
 - `rrt git check-dirty-tree --ignore-generated`
+- `rrt git catch-up`
+- `rrt git catch-up --apply`
+- `rrt git catch-up --base origin/develop --no-fetch --json`
 
 ## Caveats
 
@@ -93,6 +99,43 @@ Git does the matching on every surface, so a pattern means the same everywhere.
   Build metadata never decides precedence; equal versions fall back to tag name.
 - `land` is local only and never pushes. It deletes the branch with `-D` only
   after checking that `--onto` contains it, because `-d` checks against HEAD.
+- `catch-up` previews by default, and only `--apply` merges. It never pushes
+  and never rebases.
+- `catch-up` refuses a dirty worktree. Untracked files count, whatever
+  `status.showUntrackedFiles` says. It also refuses a merge or rebase in progress.
+- `catch-up` resolves a conflict in an rrt-owned file. In `.rrt/gates.toml` it
+  takes the union of both sides. In a docs-map file it takes the current
+  branch's side of each conflict hunk inside the `rrt-docs-map` anchors.
+  `rrt docs map` then regenerates those blocks.
+- Any other `.rrt/` state file and any path in `[tool.rrt.git].generated` take
+  the default-branch version. A writer rebuilds it only where one exists.
+  The tree lock and the docs map always have one. The artifacts, drift and health
+  locks have one when they conflicted. A generated path has one when a generator is
+  configured. Other `.rrt/` files, such as `.rrt/architecture.baseline.toml`, and
+  generated paths without a generator keep the default-branch version and print a warning.
+- `catch-up` refuses a conflict in a file rrt does not own. It also refuses
+  gates entries with different purposes and docs-map prose outside the anchors.
+- `catch-up --apply` always runs the tree-lock and docs-map writers once the
+  repository has them. The artifacts, drift and health writers run only when
+  their lock conflicted. A configured generator runs only when its generated path
+  conflicted. Files these writers create are staged into the merge commit. If
+  anything would miss the merge commit, it aborts and restores the repo.
+- The merge commit carries the subject git writes for merging the base by name,
+  such as `Merge remote-tracking branch 'origin/main'`. It still merges the exact
+  commit the plan resolved.
+- A commit hook that fails during `--apply` aborts the merge. The error shows the
+  full hook output. A hook that edits files must be run and its fixes committed
+  first.
+- An abort removes only the new untracked files that rrt owns. Another file that
+  appeared during the run stays in place and is named in a warning.
+- On a branch that is already up to date, the preview lists no writers and
+  does not ask for `--apply`, and `regenerated` is empty.
+- The `catch-up` preview predicts with the pre-merge config. `--apply` plans
+  from the merged config, so a merge that changes `[tool.rrt]` can regenerate
+  more than the preview listed.
+- `catch-up --json` prints one object with `base`, `dry_run`, `merged`,
+  `conflicts_resolved`, `refused`, `regenerated`, `warnings`, `commit` and `error`.
+  The exit code is 0 or 1.
 - A file that records HEAD can never be committed current. Exclude it with
   `commits-since --exclude`, and "one commit behind" becomes its resting state.
 - Shell exit codes hide errors that rrt reports explicitly. After a pipeline,
@@ -115,6 +158,7 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import os
 import posixpath
 import re
@@ -122,6 +166,7 @@ import subprocess
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from repo_release_tools.ui import DryRunPrinter, VerbosePrinter
 from repo_release_tools.version import CalVersion, Version
@@ -452,9 +497,17 @@ def ahead_behind(cwd: Path, base_ref: str) -> tuple[int, int]:
     return (int(raw[0]), int(raw[1]))
 
 
-def status_porcelain(cwd: Path, *, include_branch: bool = False) -> list[str]:
-    """Return git status lines in porcelain format."""
+def status_porcelain(
+    cwd: Path, *, include_branch: bool = False, untracked_files: str | None = None
+) -> list[str]:
+    """Return git status lines in porcelain format.
+
+    ``untracked_files`` is passed as ``--untracked-files=<mode>`` and overrides
+    ``status.showUntrackedFiles``; ``None`` keeps the configured behaviour.
+    """
     command = ["git", "status", "--short"]
+    if untracked_files is not None:
+        command.append(f"--untracked-files={untracked_files}")
     if include_branch:
         command.append("--branch")
     result = subprocess.run(
@@ -550,6 +603,56 @@ def merge_base(cwd: Path, left: str, right: str = "HEAD") -> str | None:
         return None
     value = result.stdout.strip()
     return value or None
+
+
+def resolve_commit(cwd: Path, ref: str) -> str | None:
+    """Return the full commit sha *ref* peels to, or ``None`` if it does not exist.
+
+    Runs ``git rev-parse --verify --quiet <ref>^{commit}``. A *ref* that starts
+    with ``-`` returns ``None`` without spawning git, because ``rev-parse`` would
+    otherwise read it as an option (CWE-88).
+    """
+    if ref.startswith("-"):
+        return None
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    value = result.stdout.strip()
+    return value or None
+
+
+def default_branch(
+    cwd: Path,
+    remote: str = "origin",
+    candidates: Sequence[str] = ("main", "master"),
+) -> str | None:
+    """Return the short name of *remote*'s default branch, or ``None`` if unknown.
+
+    Reads ``refs/remotes/<remote>/HEAD`` first. When that symbolic ref is
+    missing, for example after ``git remote set-head <remote> -d``, the first
+    of *candidates* for which ``<remote>/<name>`` resolves to a commit wins.
+    """
+    result = subprocess.run(
+        ["git", "symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    prefix = f"{remote}/"
+    value = result.stdout.strip()
+    if result.returncode == 0 and value.startswith(prefix) and len(value) > len(prefix):
+        return value[len(prefix) :]
+    for name in candidates:
+        if resolve_commit(cwd, f"{prefix}{name}") is not None:
+            return name
+    return None
 
 
 def remote_names(cwd: Path) -> list[str]:
@@ -706,6 +809,302 @@ def is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
     raise RuntimeError(f"{' '.join(cmd)} failed (exit {result.returncode}){detail}")
 
 
+ChangeKind = Literal["added", "deleted", "modified", "renamed", "copied", "type-changed"]
+
+_STATUS_KINDS: dict[str, ChangeKind] = {
+    "A": "added",
+    "D": "deleted",
+    "M": "modified",
+    "T": "type-changed",
+    "R": "renamed",
+    "C": "copied",
+}
+
+
+@dataclass(frozen=True)
+class DiffEntry:
+    """One path-level change between two revisions.
+
+    Attributes:
+        change: What happened to the path.
+        path: The path after the change. For a rename or copy this is the new path.
+        from_path: The old path for a rename or copy, else ``None``.
+        score: Git's similarity percentage for a rename or copy, else ``None``.
+    """
+
+    change: ChangeKind
+    path: str
+    from_path: str | None = None
+    score: int | None = None
+
+
+def parse_name_status_z(data: bytes) -> list[DiffEntry]:
+    """Parse the bytes of ``git diff --name-status -z`` into entries.
+
+    Tokens are separated by NUL. A status token is followed by one path, or by
+    two paths (old, then new) for a rename ``R<nnn>`` or a copy ``C<nnn>``. Names
+    are decoded with ``os.fsdecode``, so a name that is not valid UTF-8 survives
+    as surrogate escapes and round-trips through ``os.fsencode``. Only ``R`` and
+    ``C`` may carry a score, and it must be ASCII digits.
+
+    Raises:
+        RuntimeError: On an unknown status letter, a malformed similarity
+            score, or input that ends in the middle of an entry.
+    """
+    tokens = [os.fsdecode(token) for token in data.split(b"\0")]
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    entries: list[DiffEntry] = []
+    index = 0
+    while index < len(tokens):
+        status = tokens[index]
+        letter, rest = status[:1], status[1:]
+        kind = _STATUS_KINDS.get(letter)
+        if kind is None:
+            raise RuntimeError(f"unknown git name-status letter {letter!r} in {status!r}")
+        scored = kind in ("renamed", "copied")
+        if rest and not (scored and rest.isascii() and rest.isdigit()):
+            raise RuntimeError(f"malformed git name-status score in {status!r}")
+        width = 2 if scored else 1
+        paths = tokens[index + 1 : index + 1 + width]
+        if len(paths) < width:
+            raise RuntimeError(f"truncated git name-status entry {status!r}")
+        if width == 2:
+            entries.append(
+                DiffEntry(kind, paths[1], from_path=paths[0], score=int(rest) if rest else None)
+            )
+        else:
+            entries.append(DiffEntry(kind, paths[0]))
+        index += 1 + width
+    return entries
+
+
+def _run_bytes(cmd: list[str], cwd: Path, label: str) -> bytes:
+    """Run *cmd* and return its raw stdout bytes.
+
+    Args:
+        cmd: Full git command line.
+        cwd: Directory to run in.
+        label: Git subcommand name used in error messages.
+
+    Raises:
+        RuntimeError: When git cannot run or exits non-zero.
+    """
+    try:
+        result = subprocess.run(cmd, cwd=cwd, capture_output=True, check=False)
+    except OSError as exc:
+        raise RuntimeError(f"git {label} could not run: {exc}") from exc
+    if result.returncode != 0:
+        raise RuntimeError(f"git {label} failed: {os.fsdecode(result.stderr).strip()}")
+    return result.stdout
+
+
+def diff_name_status(cwd: Path, base: str, *, index: bool = False) -> list[DiffEntry]:
+    """Return the rename-aware changes from *base* to ``HEAD``, or to the index.
+
+    Rename detection is forced on with ``-c diff.renames=true`` and
+    ``--find-renames``, so a repository-local ``diff.renames=false`` cannot turn
+    a move-with-edit into a delete plus an add. ``core.quotepath=off`` and ``-z``
+    keep names unquoted, and ``--no-ext-diff``, ``--no-textconv`` and
+    ``--no-relative`` keep user config out of the output.
+
+    Args:
+        cwd: Repository working directory.
+        base: Revision to diff from.
+        index: Compare *base* with the index (``--cached``) instead of ``HEAD``,
+            so staged but uncommitted changes appear.
+
+    Raises:
+        ValueError: When *base* starts with ``-``.
+        RuntimeError: When git cannot run or fails, for example on an unknown *base*.
+    """
+    _reject_option_like(base)
+    targets = ["--cached", base] if index else [base, "HEAD"]
+    cmd = [
+        "git",
+        "-c",
+        "diff.renames=true",
+        "-c",
+        "core.quotepath=off",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--name-status",
+        "--find-renames",
+        "-z",
+        *targets,
+        "--",
+    ]
+    return parse_name_status_z(_run_bytes(cmd, cwd, "diff"))
+
+
+def unmerged_paths(cwd: Path) -> list[str]:
+    """Return the paths the index still lists as unmerged, in git's order.
+
+    Runs ``git diff --name-only --diff-filter=U -z``. Names are decoded with
+    ``os.fsdecode``, so a name that is not valid UTF-8 survives as surrogate
+    escapes. The list is empty when no merge, rebase or cherry-pick is
+    waiting for a resolution.
+
+    Raises:
+        RuntimeError: When git cannot run or fails.
+    """
+    cmd = ["git", "diff", "--name-only", "--diff-filter=U", "-z"]
+    return [os.fsdecode(item) for item in _run_bytes(cmd, cwd, "diff").split(b"\0") if item]
+
+
+def unmerged_stages(cwd: Path) -> dict[str, dict[int, str]]:
+    """Return, for every unmerged path, the blob id of each index stage it has.
+
+    Stage 1 is the common ancestor, stage 2 the current branch and stage 3 the
+    merged-in branch. A stage is absent when that side has no such file, as in
+    an add/add or a modify/delete conflict.
+
+    Raises:
+        RuntimeError: When git cannot run or fails.
+    """
+    raw = _run_bytes(["git", "ls-files", "--unmerged", "-z"], cwd, "ls-files")
+    return _parse_stage_entries(raw.split(b"\0"))
+
+
+def _parse_stage_entries(tokens: Iterable[bytes]) -> dict[str, dict[int, str]]:
+    """Group the unmerged-entry tokens of git into ``{path: {stage: oid}}``."""
+    stages: dict[str, dict[int, str]] = {}
+    for token in tokens:
+        info, tab, name = token.partition(b"\t")
+        fields = info.split(b" ")
+        if not tab or len(fields) != 3 or not fields[2].isdigit():
+            continue
+        stages.setdefault(os.fsdecode(name), {})[int(fields[2])] = fields[1].decode("ascii")
+    return stages
+
+
+def untracked_paths(cwd: Path) -> list[str]:
+    """Return the untracked paths that are not ignored, in git's order.
+
+    Raises:
+        RuntimeError: When git cannot run or fails.
+    """
+    cmd = ["git", "ls-files", "--others", "--exclude-standard", "-z"]
+    return [os.fsdecode(item) for item in _run_bytes(cmd, cwd, "ls-files").split(b"\0") if item]
+
+
+def blob_bytes(cwd: Path, spec: str) -> bytes | None:
+    """Return the content of the blob *spec* names, or ``None`` when there is none.
+
+    *spec* is an object id or a ``<rev>:<path>`` expression. A spec that starts
+    with ``-`` returns ``None`` without running git.
+    """
+    if spec.startswith("-"):
+        return None
+    try:
+        return _run_bytes(["git", "cat-file", "blob", spec], cwd, "cat-file")
+    except RuntimeError:
+        return None
+
+
+_OBJECT_ID = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+@dataclass(frozen=True)
+class MergePrediction:
+    """The result of a merge that was computed without being performed.
+
+    Attributes:
+        tree: Id of the merged tree. A conflicted file holds its conflict markers.
+        conflicts: Conflicted paths, in git's order and without repeats.
+        stages: For each conflicted path, the blob id of every stage it has:
+            1 the ancestor, 2 the current side and 3 the merged-in side.
+    """
+
+    tree: str
+    conflicts: list[str]
+    stages: dict[str, dict[int, str]]
+
+
+def predict_merge(cwd: Path, ours: str, theirs: str) -> MergePrediction | None:
+    """Predict the merge of *theirs* into *ours* without performing it.
+
+    Runs ``git merge-tree --write-tree --no-messages -z``. It writes only
+    objects to the object database; the index, the worktree and every ref stay
+    as they are. Exit 0 means a clean merge. Exit 1 lists each conflicted file
+    once per stage, after the id of the result tree.
+
+    Git also exits 1, with no tree id, for a ref it cannot merge. Any exit
+    other than the two above, a git older than 2.38 that does not know
+    ``--write-tree``, or a git that cannot run, gives ``None``: the prediction
+    is unavailable, which is not the same as "no conflicts".
+
+    Args:
+        cwd: Repository working directory.
+        ours: Revision of the current side.
+        theirs: Revision to merge in.
+
+    Raises:
+        ValueError: When *ours* or *theirs* starts with ``-``.
+    """
+    _reject_option_like(ours, theirs)
+    cmd = ["git", "merge-tree", "--write-tree", "--no-messages", "-z", ours, theirs]
+    try:
+        result = subprocess.run(cmd, cwd=cwd, capture_output=True, check=False)
+    except OSError:
+        return None
+    tokens = result.stdout.split(b"\0")
+    if result.returncode == 0:
+        return MergePrediction(tokens[0].decode("ascii", "replace"), [], {})
+    if result.returncode != 1 or not _OBJECT_ID.fullmatch(tokens[0]):
+        return None
+    entries = []
+    for token in tokens[1:]:
+        if not token:
+            break
+        entries.append(token)
+    stages = _parse_stage_entries(entries)
+    return MergePrediction(tokens[0].decode("ascii"), list(stages), stages)
+
+
+def predict_merge_conflicts(cwd: Path, ours: str, theirs: str) -> list[str] | None:
+    """Return the paths :func:`predict_merge` expects to conflict, or ``None`` when unavailable.
+
+    Raises:
+        ValueError: When *ours* or *theirs* starts with ``-``.
+    """
+    prediction = predict_merge(cwd, ours, theirs)
+    return None if prediction is None else prediction.conflicts
+
+
+def existing_directories(cwd: Path, rev: str, dirs: Iterable[str]) -> set[str]:
+    """Return the subset of *dirs* that exist as directories at *rev*.
+
+    Runs ``git ls-tree -d -z --name-only`` with literal, root-anchored
+    pathspecs, so glob characters and spaces in a name match only themselves.
+    A trailing ``/`` on an input is ignored for matching; the input string is
+    returned unchanged. Empty input returns an empty set without running git.
+
+    Raises:
+        ValueError: When *rev* starts with ``-``.
+        RuntimeError: When git cannot run or fails, for example on an unknown *rev*.
+    """
+    _reject_option_like(rev)
+    wanted = {name: name.rstrip("/") for name in dirs}
+    if not wanted:
+        return set()
+    cmd = [
+        "git",
+        "ls-tree",
+        "-d",
+        "-z",
+        "--name-only",
+        "--full-name",
+        rev,
+        "--",
+        *literal_pathspecs(sorted(set(wanted.values()))),
+    ]
+    found = {os.fsdecode(item) for item in _run_bytes(cmd, cwd, "ls-tree").split(b"\0") if item}
+    return {name for name, bare in wanted.items() if bare in found}
+
+
 @dataclass(frozen=True)
 class Worktree:
     """One entry of ``git worktree list --porcelain``.
@@ -776,6 +1175,157 @@ class DirtyEntry:
         if self.orig_path is not None:
             return f"{self.status} {self.orig_path} -> {self.path}"
         return f"{self.status} {self.path}"
+
+
+_NEVER_MATCHES = "(?!)"
+
+_POSIX_CLASSES: dict[str, str] = {
+    "alnum": "a-zA-Z0-9",
+    "alpha": "a-zA-Z",
+    "blank": " \\t",
+    "cntrl": "\\x00-\\x1f\\x7f",
+    "digit": "0-9",
+    "graph": "!-~",
+    "lower": "a-z",
+    "print": " -~",
+    "punct": "!-/:-@\\[-`{-~",
+    "space": " \\t\\n\\r\\f\\v",
+    "upper": "A-Z",
+    "xdigit": "0-9A-Fa-f",
+}
+
+
+def _bracket_regex(pattern: str, start: int) -> tuple[str, int]:
+    """Translate the ``[...]`` class opening at ``pattern[start]`` into a regex.
+
+    Supports ``!`` and ``^`` negation, ranges, a leading literal ``]``,
+    backslash escapes and all twelve POSIX names (``alnum`` through ``xdigit``),
+    which cover ASCII bytes only. A class never matches ``/``. An unterminated
+    class or an unknown POSIX name can never match, as in git.
+
+    Returns:
+        The regex fragment and the index just past the class.
+    """
+    size = len(pattern)
+    index = start + 1
+    negate = index < size and pattern[index] in "!^"
+    index += negate
+    items: list[str] = []
+    first = True
+    while index < size and (pattern[index] != "]" or first):
+        first = False
+        end = pattern.find(":]", index + 2)
+        if pattern.startswith("[:", index) and end != -1:
+            members = _POSIX_CLASSES.get(pattern[index + 2 : end])
+            if members is None:
+                return _NEVER_MATCHES, size
+            items.append(members)
+            index = end + 2
+            continue
+        if pattern[index] == "\\" and index + 1 < size:
+            index += 1
+        low = pattern[index]
+        if index + 2 < size and pattern[index + 1] == "-" and pattern[index + 2] != "]":
+            items.append(f"{re.escape(low)}-{re.escape(pattern[index + 2])}")
+            index += 3
+        else:
+            items.append(re.escape(low))
+            index += 1
+    if index >= size:
+        return _NEVER_MATCHES, size
+    return f"(?!/)[{'^' if negate else ''}{''.join(items)}]", index + 1
+
+
+def _star_regex(pattern: str, start: int) -> tuple[str, int]:
+    """Translate the run of ``*`` starting at ``pattern[start]`` into a regex.
+
+    A run of two or more that fills a whole path segment is ``**``: ``**/``
+    matches zero or more directories, a trailing ``**`` matches everything
+    below. Any other run is a single ``*``, which stops at ``/``.
+
+    Returns:
+        The regex fragment and the index just past the run (and past the ``/``
+        of a ``**/``).
+    """
+    end = start
+    while end < len(pattern) and pattern[end] == "*":
+        end += 1
+    whole_segment = (start == 0 or pattern[start - 1] == "/") and pattern[end : end + 1] in (
+        "",
+        "/",
+    )
+    if end - start < 2 or not whole_segment:
+        return "[^/]*", end
+    if end == len(pattern):
+        return ".*", end
+    return "(?:.*/)?", end + 1
+
+
+def _glob_regex(pattern: str) -> str:
+    """Translate a git ``glob`` pathspec pattern into a regular expression."""
+    parts: list[str] = []
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "*":
+            fragment, index = _star_regex(pattern, index)
+        elif char == "[":
+            fragment, index = _bracket_regex(pattern, index)
+        elif char == "?":
+            fragment, index = "[^/]", index + 1
+        elif char == "\\" and index + 1 < len(pattern):
+            fragment, index = re.escape(pattern[index + 1]), index + 2
+        else:
+            fragment, index = re.escape(char), index + 1
+        parts.append(fragment)
+    return "".join(parts)
+
+
+@functools.lru_cache(maxsize=512)
+def _compiled_glob(pattern: str) -> re.Pattern[str]:
+    """Compile *pattern* once; a pattern that is not a valid regex never matches."""
+    try:
+        return re.compile(_glob_regex(pattern), re.DOTALL)
+    except re.error:
+        return re.compile(_NEVER_MATCHES)
+
+
+def _as_bytes_text(text: str) -> str:
+    """Return *text* with one character per byte of its filesystem encoding.
+
+    Git matches ``?`` and ``[...]`` against single bytes, so ``caf?`` does not
+    match ``café``. Decoding the bytes as Latin-1 keeps that behaviour and also
+    keeps names that are not valid UTF-8 (surrogate escapes) matchable.
+    """
+    return os.fsencode(text).decode("latin-1")
+
+
+def glob_match(path: str, pattern: str) -> bool:
+    """Return whether *path* matches *pattern* as ``git ls-files ':(top,glob)<pattern>'`` would.
+
+    The pattern is anchored at the repository root. ``*`` and ``?`` do not
+    cross ``/``; ``**/`` matches zero or more directories; a trailing ``/**``
+    matches everything below; ``[...]`` classes work. As in git, a pattern
+    that equals a leading directory of *path* also matches (``docs`` and
+    ``docs/`` match ``docs/a.md``), but a pattern with wildcards does not
+    reach below the segments it spells out (``src/*`` skips ``src/a/b.py``).
+    ``?`` and ``[...]`` match one byte, as in git.
+
+    Known gap, which fails closed (the match is narrower than git's): ``**``
+    glued to a literal (``a**``, ``docs**/*``) acts as a single ``*`` and does
+    not cross ``/``.
+
+    Args:
+        path: Repository-relative POSIX path.
+        pattern: Git glob pattern, as in ``[tool.rrt.git].generated``.
+
+    Returns:
+        ``True`` when git would list *path* for that pathspec.
+    """
+    path, pattern = _as_bytes_text(path), _as_bytes_text(pattern)
+    if path == pattern or path.startswith(pattern.rstrip("/") + "/"):
+        return True
+    return _compiled_glob(pattern).fullmatch(path) is not None
 
 
 def generated_pathspecs(patterns: Iterable[str], *, exclude: bool = False) -> list[str]:

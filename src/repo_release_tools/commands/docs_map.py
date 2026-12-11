@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 MAP_ANCHOR_ID = "rrt-docs-map"
 TREE_ANCHOR_ID = "rrt-docs-map-tree"
 
-_SOURCE_EXTENSIONS = frozenset(
+SOURCE_EXTENSIONS = frozenset(
     {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".sh"},
 )
 _PROMPT_TEXT = {
@@ -110,7 +110,7 @@ def _match_glob(rel_posix: str, pattern: str) -> bool:
 def _has_source_files(directory: Path) -> bool:
     """Return True if *directory* directly contains at least one source file."""
     return any(
-        child.is_file() and child.suffix in _SOURCE_EXTENSIONS for child in directory.iterdir()
+        child.is_file() and child.suffix in SOURCE_EXTENSIONS for child in directory.iterdir()
     )
 
 

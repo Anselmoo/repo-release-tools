@@ -10,6 +10,10 @@
 - **docs**: settle nested docs map files in one run and stop reporting drift that `on_conflict = "skip"` cannot fix
 
 ### Added
+- **git**: add `rrt git catch-up`, which previews merging the default branch and with `--apply` merges it and regenerates rrt-owned files in the merge commit; MCP `rrt_git_catch_up` previews by default
+- **hooks**: add the advisory `rrt-tree-board` hook, the `check-tree-board` Action input and the read-only MCP tool `rrt_tree_board`
+- **tree**: add `rrt tree declare` and the hash-ordered `.rrt/gates.toml` for files that sit outside every gate
+- **tree**: add `rrt tree board`, which lists the files a branch adds, removes or moves against the declared gates as text, `--json` or `--markdown`, with `--strict` for CI
 - **tree**: store only git-tracked leaf paths in `.rrt/tree.lock.toml`, one per line in path-hash order with no timestamps, rewritten only when the paths change
 - **hooks**: add the `rrt-tree-update` hook and an optional `rrt-hooks lock-merge` git merge driver for the tree lock, plus `check-tree` and `check-docs-map` Action inputs
 - **docs**: `rrt docs map --check` compares each generated block with its target file, so `.rrt/docs_map.lock.toml` is no longer read or written

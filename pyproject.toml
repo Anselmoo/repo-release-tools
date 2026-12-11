@@ -441,6 +441,19 @@ languages = ["python"]
 warn_days = 180
 error_days = 0
 
+[tool.rrt.tree]
+gates = [
+    "src/**",
+    "tests/**",
+    "docs/**",
+    ".github/**",
+    ".claude/**",
+    "analysis/**",
+    "actions/**",
+    "evals/**",
+    "scripts/**",
+]
+
 [tool.rrt.docs]
 mirror_src_tree = true
 docs_dir = "docs"

@@ -43,6 +43,7 @@ best and misleading at worst — tiny chaos gremlin, large confusion.
 - optional folder structure validation (`check-folder`)
 - optional artifact hash integrity (`check-artifacts`)
 - optional tree lock and docs map checks (`check-tree`, `check-docs-map`)
+- optional arrivals board for the branch (`check-tree-board`)
 
 ## Changelog strategy: use `auto` unless you have a reason not to
 
@@ -111,6 +112,7 @@ hooks with CI `changelog-strategy: "unreleased"`.
 | `check-folder` | `"false"` | Fail if the repository folder structure violates `[tool.rrt.folders]` config |
 | `check-artifacts` | `"false"` | Fail if generated artifact hashes disagree with `.rrt/artifacts.lock.toml` |
 | `check-tree` | `"false"` | Fail if the tracked paths disagree with `.rrt/tree.lock.toml` |
+| `check-tree-board` | `"false"` | Fail if the branch adds, removes or renames an undeclared or misplaced file |
 | `check-docs-map` | `"false"` | Fail if an `rrt docs map` block differs from its target file |
 | `branch-name` | — | Override the branch name to validate |
 | `branch-ref-type` | — | Override branch ref type detection |
@@ -140,9 +142,47 @@ artifacts that were regenerated but not re-snapshotted, or vice versa.
 with the committed `.rrt/tree.lock.toml`. It lists each added and removed path.
 Fix a failure with `rrt tree --snapshot`.
 
+`check-tree-board` runs `rrt-hooks tree-board --strict --markdown`. It lists what the
+branch adds, removes or renames, and writes the board with one fix per row to the
+job summary. See "Tree board in CI" below for the checkout it needs.
+
 `check-docs-map` runs `rrt-hooks docs-map-check`, which compares each generated
 docs map block with the block stored in its target file. No lock file is read.
 Fix a failure with `rrt docs map`.
+
+## Tree board in CI
+
+`check-tree-board` compares the branch with its base commit, so the job needs
+the full history. Check out with `fetch-depth: 0`, as in the minimal workflow.
+A shallow clone cannot reach the base. The step then fails with
+`base-unreachable`, and the job summary names the `git fetch` that cures it.
+
+On GitLab, run `rrt tree board --markdown` in a merge request pipeline and post
+the note yourself. The snippet posts a new note on each run. A tool can find an
+earlier note by its first line, which starts with `rrt board:`. Set `GIT_DEPTH`
+to `0` for the same reason as above.
+
+The board picks its base from the CI variables. On GitLab it prefers
+`CI_MERGE_REQUEST_TARGET_BRANCH_SHA`, which only merged-results and merge-train
+pipelines set. Otherwise it uses `CI_MERGE_REQUEST_DIFF_BASE_SHA`. If the chosen
+variable is set but its commit is missing, the board reports `base-unreachable`
+and never tries the next source.
+
+```yaml
+tree-board:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - status=0
+    - uvx --from repo-release-tools rrt tree board --markdown --strict > tree-board.md || status=$?
+    - >
+      curl --fail --request POST --header "PRIVATE-TOKEN: $NOTE_TOKEN"
+      --data-urlencode "body@tree-board.md"
+      "$CI_API_V4_URL/projects/$CI_PROJECT_ID/merge_requests/$CI_MERGE_REQUEST_IID/notes"
+    - exit $status
+```
 
 ## Outputs
 
@@ -168,7 +208,8 @@ version. The output is empty when no version target can be read.
   instead of forcing one changelog policy everywhere.
 - Only `check-branch-name`, `check-commit-subject` and `check-changelog`
   default to `"true"`. Every other check is opt-in, including dirty-tree,
-  doctor, release-health, eol, docs, folder, artifacts, tree and docs map.
+  doctor, release-health, eol, docs, folder, artifacts, tree, tree board and
+  docs map.
 - The version pin in each example tracks the current release. Pin the tag you
   actually want.
 

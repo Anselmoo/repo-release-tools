@@ -1,15 +1,16 @@
-"""Git workflow and gate-list config parsing helpers for rrt.
+"""Git workflow, tree-board and gate-list config parsing helpers for rrt.
 
-Parses ``[tool.rrt.git]`` (generated-path patterns) and ``[[tool.rrt.gates]]``
-(check lines that each record their expected exit code). Patterns are kept
-verbatim: git, not this module, interprets them as glob pathspecs.
+Parses ``[tool.rrt.git]`` (generated-path patterns), ``[tool.rrt.tree]`` (board
+gate globs and strictness) and ``[[tool.rrt.gates]]`` (check lines that each
+record their expected exit code). Patterns are kept verbatim: git, not this
+module, interprets them as glob pathspecs.
 """
 
 from __future__ import annotations
 
 from typing import cast
 
-from .model import GateSpec, GitConfig
+from .model import GateSpec, GitConfig, TreeConfig
 
 
 def _load_git_config(raw: object) -> GitConfig:
@@ -20,6 +21,22 @@ def _load_git_config(raw: object) -> GitConfig:
         raise ValueError("tool.rrt.git must be a table")
     d = cast("dict[str, object]", raw)
     return GitConfig(generated=_pattern_tuple(d.get("generated"), label="tool.rrt.git.generated"))
+
+
+def _load_tree_config(raw: object) -> TreeConfig:
+    """Parse an optional ``[tool.rrt.tree]`` table; absent means no gate globs, advisory board."""
+    if raw is None:
+        return TreeConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("tool.rrt.tree must be a table")
+    d = cast("dict[str, object]", raw)
+    strict = d.get("board_strict", False)
+    if not isinstance(strict, bool):
+        raise ValueError("tool.rrt.tree.board_strict must be a boolean")
+    return TreeConfig(
+        gates=_pattern_tuple(d.get("gates"), label="tool.rrt.tree.gates"),
+        board_strict=strict,
+    )
 
 
 def _load_gates(raw: object) -> tuple[GateSpec, ...]:

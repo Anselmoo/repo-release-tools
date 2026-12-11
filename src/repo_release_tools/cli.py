@@ -481,7 +481,12 @@ FriendlyArgumentParser = RrtArgumentParser
 
 
 def _generate_completion(shell: str, parser: argparse.ArgumentParser) -> str:
-    """Generate a shell completion script for the given shell."""
+    """Generate a shell completion script for the given shell.
+
+    Options and nested verbs are collected separately, because each shell
+    spells them differently: bash lists both as words, zsh offers the verbs as
+    the first argument, and fish offers them as arguments, never as flags.
+    """
     subparsers_action = next(
         (a for a in parser._actions if isinstance(a, argparse._SubParsersAction)),
         None,
@@ -489,6 +494,7 @@ def _generate_completion(shell: str, parser: argparse.ArgumentParser) -> str:
     subcommands: list[str] = []
     global_opts: list[str] = []
     subcommand_opts: dict[str, list[str]] = {}
+    subcommand_verbs: dict[str, list[str]] = {}
 
     for action in parser._actions:
         global_opts.extend(getattr(action, "option_strings", []))
@@ -497,26 +503,33 @@ def _generate_completion(shell: str, parser: argparse.ArgumentParser) -> str:
         for name, sub in (subparsers_action.choices or {}).items():
             subcommands.append(name)
             opts: list[str] = []
+            verbs: list[str] = []
             for action in cast("argparse.ArgumentParser", sub)._actions:
                 opts.extend(getattr(action, "option_strings", []))
+                if isinstance(action, argparse._SubParsersAction):
+                    verbs.extend(action.choices)
             subcommand_opts[name] = opts
+            if verbs:
+                subcommand_verbs[name] = verbs
 
     if shell == "bash":
-        return _bash_completion(subcommands, global_opts, subcommand_opts)
+        return _bash_completion(subcommands, global_opts, subcommand_opts, subcommand_verbs)
     if shell == "zsh":
-        return _zsh_completion(subcommands, global_opts, subcommand_opts)
-    return _fish_completion(subcommands, global_opts, subcommand_opts)
+        return _zsh_completion(subcommands, global_opts, subcommand_opts, subcommand_verbs)
+    return _fish_completion(subcommands, global_opts, subcommand_opts, subcommand_verbs)
 
 
 def _bash_completion(
     subcommands: list[str],
     global_opts: list[str],
     subcommand_opts: dict[str, list[str]],
+    subcommand_verbs: dict[str, list[str]],
 ) -> str:
     cmds = " ".join(subcommands)
     global_flags = " ".join(global_opts)
     sub_cases = "\n".join(
-        f"            {cmd})\n                opts='{' '.join(opts)}'\n                ;;"
+        f"            {cmd})\n                opts='{' '.join([*subcommand_verbs.get(cmd, []), *opts])}'"
+        "\n                ;;"
         for cmd, opts in subcommand_opts.items()
     )
     return f"""\
@@ -544,14 +557,23 @@ complete -F _rrt_completions rrt
 """
 
 
+def _zsh_specs(verbs: list[str], opts: list[str]) -> str:
+    """Return the zsh ``_arguments`` specs: a verb position when *verbs* is set, then *opts*."""
+    specs = [f"'1:verb:({' '.join(verbs)})'"] if verbs else []
+    specs.extend(repr(opt) for opt in opts)
+    return " ".join(specs)
+
+
 def _zsh_completion(
     subcommands: list[str],
     global_opts: list[str],
     subcommand_opts: dict[str, list[str]],
+    subcommand_verbs: dict[str, list[str]],
 ) -> str:
     cmd_list = "\n".join(f"    '{cmd}'" for cmd in subcommands)
     sub_cases = "\n".join(
-        f"        ({cmd})\n            _arguments {' '.join(repr(o) for o in opts)}\n            ;;"
+        f"        ({cmd})\n            _arguments {_zsh_specs(subcommand_verbs.get(cmd, []), opts)}\n"
+        "            ;;"
         for cmd, opts in subcommand_opts.items()
     )
     return f"""\
@@ -593,6 +615,7 @@ def _fish_completion(
     subcommands: list[str],
     global_opts: list[str],
     subcommand_opts: dict[str, list[str]],
+    subcommand_verbs: dict[str, list[str]],
 ) -> str:
     lines = [
         "# rrt fish completion",
@@ -621,6 +644,11 @@ def _fish_completion(
             lines.append(
                 f"complete -c rrt -n '__fish_seen_subcommand_from {cmd}' -l {long} -d 'option'"
             )
+    for cmd, verbs in subcommand_verbs.items():
+        lines.extend(
+            f"complete -c rrt -n '__fish_seen_subcommand_from {cmd}' -a {verb} -d 'verb'"
+            for verb in verbs
+        )
 
     return "\n".join(lines) + "\n"
 
