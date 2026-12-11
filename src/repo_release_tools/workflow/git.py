@@ -80,6 +80,7 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 - `rrt git commits-since v1.2.0 --exclude HANDOFF.md --count`
 - `rrt git check-dirty-tree --ignore-generated`
 - `rrt git catch-up`
+- `rrt git catch-up --dry-run`
 - `rrt git catch-up --apply`
 - `rrt git catch-up --base origin/develop --no-fetch --json`
 

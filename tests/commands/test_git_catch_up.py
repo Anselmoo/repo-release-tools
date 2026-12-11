@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -277,6 +277,44 @@ def test_owner_of_falls_back_to_configured_patterns(rig: Rig) -> None:
     assert owner_of("gen/new.txt", {}, config) == "git-generated"
     assert owner_of("README.md", {}, config) is None
     assert owner_of("gen/new.txt", {}, None) is None
+
+
+@pytest.mark.parametrize(
+    ("lock_file", "owned", "not_owned"),
+    [
+        ("custom-docs.lock.toml", ".rrt/custom-docs.lock.toml", ".rrt/docs.lock.toml.bak"),
+        (".rrt/moved/docs.lock.toml", ".rrt/moved/docs.lock.toml", ".rrt/moved/other.toml"),
+        ("../escape.toml", None, "escape.toml"),
+    ],
+)
+def test_owner_of_claims_a_configured_docs_lock_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lock_file: str,
+    owned: str | None,
+    not_owned: str,
+) -> None:
+    pyproject = _PYPROJECT + f'\n[tool.rrt.docs]\nlock_file = "{lock_file}"\n'
+    rig = _build_rig(tmp_path, pyproject)
+    monkeypatch.chdir(rig.work)
+    config = _config(rig)
+
+    if owned is not None:
+        assert owner_of(owned, {}, config) == "rrt-state"
+    assert owner_of(not_owned, {}, config) is None
+    assert owner_of(".rrt/custom-docs.lock.toml", {}, None) is None
+
+
+def test_owner_of_claims_a_configured_retired_docs_map_lock_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pyproject = (
+        _PYPROJECT + '\n[tool.rrt.docs.map]\nroot = "src"\nlock_file = "old-map.lock.toml"\n'
+    )
+    rig = _build_rig(tmp_path, pyproject)
+    monkeypatch.chdir(rig.work)
+
+    assert owner_of(".rrt/old-map.lock.toml", {}, _config(rig)) == "rrt-state"
 
 
 _ALL_OWNED: list[tuple[str, Owner]] = [
@@ -2111,38 +2149,53 @@ def test_a_cleanup_that_cannot_list_untracked_files_still_reports_the_original_e
     assert payload["error"] == "Conflicts rrt cannot resolve; nothing was merged."
     assert payload["merged"] is False
     assert payload["warnings"] == [
-        "could not clean up the new files after the abort: git status failed: boom",
-        "git merge --abort did not finish; check git status",
+        "could not list the new untracked files, so none were removed: git status failed: boom"
     ]
 
 
-def test_a_git_clean_that_cannot_run_is_reported_as_a_warning(
+def _failed_writer_rig(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+) -> tuple[Rig, CatchUpPlan, Callable[[Sequence[str], Path], int]]:
+    """Return a rig, its plan and a writer that fails after leaving two new untracked files."""
     rig = _lock_rig(tmp_path, monkeypatch)
     rig.advance_origin({"other.txt": "o\n"})
     _commit(rig.work, {"mine.txt": "m\n"}, "feat: mine")
     plan = plan_catch_up(rig.work, CatchUpOptions(base=None, apply=True))
-    real = git_catch_up._git
-
-    def missing_clean(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
-        if args[0] == "clean":
-            raise FileNotFoundError("git")
-        return real(root, *args)
 
     def writer(argv: Sequence[str], root: Path) -> int:
         (root / ".rrt").mkdir(exist_ok=True)
         (root / ".rrt" / "docs.lock.toml").write_text("owned\n", encoding="utf-8")
+        (root / "stray.txt").write_text("another process\n", encoding="utf-8")
         return 1
 
-    monkeypatch.setattr(git_catch_up, "_git", missing_clean)
+    return rig, plan, writer
+
+
+@pytest.mark.parametrize("failure", ["missing", "nonzero"])
+def test_a_failed_git_clean_names_the_step_and_keeps_the_left_in_place_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    rig, plan, writer = _failed_writer_rig(tmp_path, monkeypatch)
+    real = git_catch_up._git
+
+    def broken_clean(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+        if args[0] != "clean":
+            return real(root, *args)
+        if failure == "missing":
+            raise FileNotFoundError("git")
+        return subprocess.CompletedProcess(args, 1, b"", b"")
+
+    monkeypatch.setattr(git_catch_up, "_git", broken_clean)
 
     outcome = git_catch_up.apply_catch_up(plan, runner=writer)
 
     assert outcome.merged is False
     assert outcome.error == "rrt tree --snapshot failed (exit 1)"
-    assert any("could not clean up" in item for item in outcome.warnings)
-    assert "git merge --abort did not finish; check git status" in outcome.warnings
+    assert not _merge_head(rig.work).exists()
+    assert not any("git merge --abort did not finish" in item for item in outcome.warnings)
+    assert len([item for item in outcome.warnings if "git clean" in item]) == 1
+    (left,) = [item for item in outcome.warnings if "left in place" in item]
+    assert "stray.txt" in left and "docs.lock.toml" not in left
 
 
 def test_git_failing_while_listing_conflicts_aborts_the_merge(

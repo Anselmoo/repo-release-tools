@@ -47,6 +47,7 @@ from repo_release_tools.state import (
     TREE_LOCK_DEFAULT,
     TREE_MANIFEST_GZ_NAME,
     TREE_MANIFEST_NAME,
+    docs_lock_path,
     merge_gates,
     parse_gates,
     render_gates,
@@ -195,13 +196,29 @@ class CatchUpPlan:
     blocked: bool = False
 
 
+def _configured_state_files(config: RrtConfig | None) -> frozenset[str]:
+    """Return the ``.rrt/`` paths that a configured lock file name resolves to.
+
+    ``[tool.rrt.docs].lock_file`` and the retired ``[tool.rrt.docs.map].lock_file``
+    are resolved as ``state.py`` does: a bare name lives in ``.rrt/``. A path that
+    resolves outside ``.rrt/`` is not state and is left out.
+    """
+    docs = config.docs if config is not None else None
+    names = [] if docs is None else [docs.lock_file]
+    if docs is not None and docs.map is not None:
+        names.append(docs.map.lock_file)
+    resolved = (posixpath.normpath(docs_lock_path(Path(), name).as_posix()) for name in names)
+    return frozenset(path for path in resolved if path.startswith(_STATE_PREFIX))
+
+
 def owner_of(path: str, sources: Mapping[str, str], config: RrtConfig | None) -> Owner | None:
     """Return the rrt writer that owns *path*, or ``None`` for a path rrt never touches.
 
     Under ``.rrt/`` only generated state is owned: the tree, artifacts, drift and
     health locks and the gates file have their own owner, and the remaining
     state files rrt writes (the docs lock, the tree manifest and the architecture
-    baseline) are ``rrt-state``. Any other ``.rrt/`` path, such as a hand-written
+    baseline) are ``rrt-state``, and so is a docs lock file that the configuration
+    moves or renames inside ``.rrt/``. Any other ``.rrt/`` path, such as a hand-written
     template, is not owned. Outside ``.rrt/``, a docs-map target is ``docs-map``,
     and a path that ``[tool.rrt.git].generated`` names is ``git-generated``. The
     patterns also claim a path that *sources* lacks, such as a file only the
@@ -214,7 +231,7 @@ def owner_of(path: str, sources: Mapping[str, str], config: RrtConfig | None) ->
     """
     if path in _LOCK_OWNERS:
         return _LOCK_OWNERS[path]
-    if path in _STATE_FILES:
+    if path in _STATE_FILES or path in _configured_state_files(config):
         return "rrt-state"
     source = sources.get(path)
     if source == "docs-map":
@@ -939,13 +956,40 @@ def _verify_resolved(root: Path, conflicts: Sequence[str]) -> None:
             raise _Stop(f"{path} still holds conflict markers.", [path])
 
 
+def _clean_new_files(
+    root: Path, owned: Collection[str], untracked_before: Collection[str]
+) -> tuple[list[str], list[str]]:
+    """Remove the new untracked files rrt owns; return those left in place and the problems.
+
+    The two steps that can fail are named in the problems: listing the untracked
+    files, and ``git clean``. A failed listing leaves nothing to name, so no file
+    is reported as left in place; a failed ``git clean`` still reports them.
+    """
+    try:
+        created = [path for path in git.untracked_paths(root) if path not in untracked_before]
+    except RuntimeError as exc:
+        return [], [f"could not list the new untracked files, so none were removed: {exc}"]
+    removable = [path for path in created if path in owned]
+    problems: list[str] = []
+    if removable:
+        try:
+            cleaned = _git(root, "clean", "-fdq", "--", *_literal(removable)).returncode == 0
+        except OSError as exc:
+            problems.append(f"git clean could not run, so the new files rrt owns stay: {exc}")
+        else:
+            if not cleaned:
+                problems.append("git clean did not remove the new files rrt owns; check git status")
+    _remove_empty_parents(root, removable)
+    return [path for path in created if path not in owned], problems
+
+
 def _abort_merge(
     plan: CatchUpPlan, untracked_before: set[str]
 ) -> tuple[bool, list[str], list[str]]:
     """Abort the merge rrt started and restore the worktree.
 
-    Returns whether that worked, the new untracked paths that were left in
-    place, and the warnings about a cleanup that could not run.
+    Returns whether ``git merge --abort`` and the restore worked, the new untracked
+    paths that were left in place, and the problems of the cleanup of new files.
 
     ``git merge --abort`` keeps unstaged edits that a writer made to a file the
     merge did not touch, and it keeps files a writer created. The worktree was
@@ -955,8 +999,8 @@ def _abort_merge(
     stays and the caller names it. Ownership is read from the merged worktree
     before the abort, because a directory the merge brought in is gone afterwards.
     When it cannot be read, for any reason, nothing is removed and the abort still runs.
-    A cleanup that cannot list the untracked files or run ``git clean`` counts as
-    not done: it never raises, so the caller still reports the original error.
+    A cleanup that cannot list the untracked files or run ``git clean`` never
+    raises, so the caller still reports the original error.
     """
     root = plan.root
     try:
@@ -965,16 +1009,8 @@ def _abort_merge(
         owned = set()
     aborted = _git(root, "merge", "--abort").returncode == 0
     restored = _git(root, "restore", "--worktree", "--source=HEAD", "--", ".").returncode == 0
-    try:
-        created = [path for path in git.untracked_paths(root) if path not in untracked_before]
-        removable = [path for path in created if path in owned]
-        cleaned = (
-            not removable or _git(root, "clean", "-fdq", "--", *_literal(removable)).returncode == 0
-        )
-    except (RuntimeError, OSError) as exc:
-        return False, [], [f"could not clean up the new files after the abort: {exc}"]
-    _remove_empty_parents(root, removable)
-    return aborted and restored and cleaned, [path for path in created if path not in owned], []
+    kept, problems = _clean_new_files(root, owned, untracked_before)
+    return aborted and restored, kept, problems
 
 
 def _owned_in_merge(plan: CatchUpPlan, untracked_before: Collection[str]) -> set[str]:
