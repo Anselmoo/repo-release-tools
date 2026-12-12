@@ -281,3 +281,7 @@ Some workflow ideas were initially inspired by
 [`joseluisq/gitnow`](https://github.com/joseluisq/gitnow), but the `rrt git`
 surface is intentionally narrower and reshaped around conventional branching,
 safe commits, and release automation.
+
+---
+
+<a href="https://serverdex.io/server/io-github-anselmoo-repo-release-tools?utm_source=badge"><img src="https://serverdex.io/brand/badge.svg" alt="Repo Release Tools — listed on Serverdex" width="123" height="40" loading="lazy"></a>
