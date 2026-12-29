@@ -979,3 +979,54 @@ def test_is_ignored_skips_tracked_files_and_plain_directories(tmp_path: Path) ->
     assert git.is_ignored(tmp_path, "a.lock") is False
     assert git.is_ignored(tmp_path, "b.lock") is True
     assert git.is_ignored(tmp_path, "b.txt") is False
+
+
+def test_remote_branch_exists_matches_the_exact_ref(tmp_path: Path) -> None:
+    """``ls-remote`` matches path suffixes, so only an equal ref name counts."""
+    origin = tmp_path / "origin"
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    for args in (
+        ["init", "-q", "-b", "main", str(origin)],
+        ["-C", str(origin), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        + ["commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "x"],
+        ["-C", str(origin), "branch", "refs/heads/release/v1.0.0"],
+        ["-C", str(origin), "branch", "release/v2.0.0"],
+        ["init", "-q", str(clone)],
+        ["-C", str(clone), "remote", "add", "origin", str(origin)],
+    ):
+        subprocess.run(["git", *args], check=True, capture_output=True)
+    assert git.remote_branch_exists(clone, "origin", "release/v2.0.0") is True
+    assert git.remote_branch_exists(clone, "origin", "release/v1.0.0") is False
+    assert git.remote_branch_exists(clone, "origin", "release/v2.0") is False
+
+
+def test_remote_branch_exists_never_echoes_git_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failing(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 128, "", "fatal: https://u:TOKEN@github.com/o/r")
+
+    monkeypatch.setattr(subprocess, "run", failing)
+    with pytest.raises(RuntimeError) as caught:
+        git.remote_branch_exists(tmp_path, "origin", "b")
+    assert str(caught.value) == "git ls-remote failed (exit 128)"
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (subprocess.TimeoutExpired(["git", "https://u:TOKEN@x"], 1), "git ls-remote timed out"),
+        (FileNotFoundError("git"), "git could not run"),
+    ],
+)
+def test_remote_branch_exists_reports_a_git_that_cannot_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception, message: str
+) -> None:
+    def raising(cmd: list[str], **kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", raising)
+    with pytest.raises(RuntimeError) as caught:
+        git.remote_branch_exists(tmp_path, "origin", "b")
+    assert str(caught.value) == message

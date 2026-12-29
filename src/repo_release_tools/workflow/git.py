@@ -681,6 +681,37 @@ def remote_url(cwd: Path, name: str) -> str | None:
     return value or None
 
 
+def remote_branch_exists(cwd: Path, remote: str, branch: str, *, timeout: int = 30) -> bool:
+    """Return whether *branch* exists on *remote*, asking the remote itself.
+
+    ``git ls-remote`` matches trailing path components, so the returned ref names are
+    compared with ``refs/heads/<branch>`` exactly. Git never prompts for credentials.
+
+    Raises:
+        RuntimeError: When git gives no answer. The message leaves git's own output
+            out, because that can contain a remote URL with credentials.
+    """
+    ref = f"refs/heads/{branch}"
+    try:
+        result = subprocess.run(
+            ["git", "ls-remote", "--heads", "--", remote, ref],
+            cwd=cwd,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("git ls-remote timed out") from None
+    except OSError:
+        raise RuntimeError("git could not run") from None
+    if result.returncode != 0:
+        raise RuntimeError(f"git ls-remote failed (exit {result.returncode})")
+    return any(line.partition("\t")[2] == ref for line in result.stdout.splitlines())
+
+
 _SCP_STYLE_RE = re.compile(r"^(?:[\w.-]+@)?([\w.-]+):(.+)$")
 
 
