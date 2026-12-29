@@ -198,3 +198,29 @@ def test_repair_recreate_replays_a_target_missing_at_the_base(release_repo: Path
     assert _rrt(["release", "repair", "--from", "main", "--yes"]) == 0
 
     assert _git(release_repo, "log", "--format=%s", "-1") == "chore: bump version to v1.1.0"
+
+
+def test_batch_dry_run_reports_a_missing_version_file(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A file that cannot be read stops the batch like one that cannot be updated."""
+    (repo / ".rrt.toml").write_text(
+        _CONFIG.replace('"server.json"', '"gone.json"').replace("mcp_server_json", "package_json")
+        + "[[tool.rrt.version_groups.version_targets]]\n"
+        'path = "gone-too.json"\nkind = "package_json"\n',
+        encoding="utf-8",
+    )
+    (repo / "gone.json").write_text('{"version": "1.0.0"}', encoding="utf-8")
+
+    assert _rrt(["bump", "patch", "--group", "app,server", "--dry-run"]) == 1
+
+    captured = capsys.readouterr()
+    assert "gone-too.json" in captured.err
+    assert "Would" not in captured.out
+
+
+def test_bump_refuses_before_it_switches_to_the_base_branch(repo: Path) -> None:
+    """The refusal leaves the user on the branch they were on."""
+    _git(repo, "branch", "develop")
+    assert _rrt(["bump", "patch", "--group", "server", "--base-branch", "develop"]) == 1
+    assert _git(repo, "branch", "--show-current") == "main"

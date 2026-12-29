@@ -979,3 +979,18 @@ def test_is_ignored_skips_tracked_files_and_plain_directories(tmp_path: Path) ->
     assert git.is_ignored(tmp_path, "a.lock") is False
     assert git.is_ignored(tmp_path, "b.lock") is True
     assert git.is_ignored(tmp_path, "b.txt") is False
+
+
+def test_read_file_at_returns_the_content_of_that_revision(tmp_path: Path) -> None:
+    """The text comes back unstripped and relative to the directory; no file means None."""
+    _init_repo(tmp_path)
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "a.txt").write_text("old\n\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "chore: x"], cwd=tmp_path, check=True)
+    (package / "a.txt").write_text("new\n", encoding="utf-8")
+
+    assert git.read_file_at(package, "HEAD", "a.txt") == "old\n\n"
+    assert git.read_file_at(tmp_path, "HEAD", "a.txt") is None
+    assert git.read_file_at(package, "--output=x", "a.txt") is None
