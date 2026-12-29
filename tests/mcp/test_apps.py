@@ -504,6 +504,26 @@ def test_rrt_init_run_timeout(tmp_path: Path) -> None:
     proc.wait.assert_awaited_once()
 
 
+def test_rrt_init_run_timeout_when_process_already_exited(tmp_path: Path) -> None:
+    """The process exits exactly at the timeout, so ``kill`` finds nothing (issue #212)."""
+    tools = _registered(tmp_path)
+    ctx = _ctx(tmp_path)
+    proc = AsyncMock()
+    proc.communicate = MagicMock()
+    proc.kill = MagicMock(side_effect=ProcessLookupError)
+
+    async def _run() -> str:
+        with (
+            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)),
+            patch("asyncio.wait_for", AsyncMock(side_effect=TimeoutError)),
+        ):
+            return await tools["rrt_init_run"](ctx)
+
+    assert asyncio.run(_run()) == "[error]: rrt init timed out after 20 seconds"
+    proc.kill.assert_called_once()
+    proc.wait.assert_awaited_once()
+
+
 # ── rrt_locks_overview ────────────────────────────────────────────────────────
 
 

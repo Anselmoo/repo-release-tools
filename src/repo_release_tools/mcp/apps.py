@@ -643,6 +643,7 @@ def register_apps(mcp: FastMCP) -> None:
         nothing by going through this tool.
         """
         import asyncio
+        import contextlib
         import sys
         from pathlib import Path
 
@@ -666,7 +667,9 @@ def register_apps(mcp: FastMCP) -> None:
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=20.0)
         except TimeoutError:
-            proc.kill()
+            # The process may exit between the timeout and the kill.
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
             await proc.wait()
             return "[error]: rrt init timed out after 20 seconds"
 
