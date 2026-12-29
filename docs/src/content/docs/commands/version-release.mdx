@@ -51,6 +51,8 @@ description: "Generated command reference for the Version & Release command grou
   - [`rrt release check`](#rrt-release-check)
   - [`rrt release notes`](#rrt-release-notes)
   - [`rrt release repair`](#rrt-release-repair)
+  - [`rrt release verify`](#rrt-release-verify)
+  - [`rrt release preflight`](#rrt-release-preflight)
 - [`rrt sync`](#rrt-sync)
   - [Overview](#overview-3)
   - [Configuration](#configuration)
@@ -270,6 +272,36 @@ kind = "pattern"
 pattern = '^release = "([^"]+)"$'
 ```
 
+#### `kind='mcp_server_json'` targets
+
+An MCP Registry `server.json` names the release several times. One bump writes
+each field in the spelling its consumer uses:
+
+| Field | Spelling | `1.2.0-rc.1` |
+|---|---|---|
+| `version` | SemVer | `1.2.0-rc.1` |
+| `packages[].version`, `pypi` | PEP 440 | `1.2.0rc1` |
+| `packages[].version`, other registries | SemVer | `1.2.0-rc.1` |
+| `packages[].identifier` tag, `oci` | SemVer, `+` becomes `-` | `1.2.0-rc.1` |
+
+Calendar versions such as `2026.05.15` stay as they are. An `oci` identifier must
+carry the current or the new version as its tag. A `latest` tag, a missing tag or a
+digest (`@sha256:...`) is an error, because rrt could not move it.
+
+That error comes before the first write, also with `--dry-run`. With several groups,
+no group is bumped until the files of all of them can be updated.
+
+#### `kind='mcpb_manifest'` targets
+
+Keeps the top-level `version` of an `.mcpb` bundle's `manifest.json` in step with the
+release, spelled as SemVer. The `manifest_version` field stays as it is.
+
+```toml
+[[tool.rrt.version_targets]]
+path = "manifest.json"
+kind = "mcpb_manifest"
+```
+
 #### `pin_target_missing`
 
 Controls what happens when a `[[tool.rrt.pin_targets]]` entry pattern
@@ -286,6 +318,16 @@ Set in `[tool.rrt]`:
 [tool.rrt]
 pin_target_missing = "warn"
 ```
+
+The decision comes before the first write, so a failing bump changes no file.
+
+A target that has no match in any of its files is reported once, for example
+`docs/*.md: pin target matched 0 pins across 11 files`. That usually means a wrong
+pattern or a pin that is gone, so fix or remove the entry. When only some files of a
+glob have no match, each of them is named on its own.
+
+Pins that `pin_policy` keeps in place are not written. A target without any match
+there is only a warning, whatever this setting says.
 
 Use `"warn"` during a migration where some pin files may not yet contain
 the expected pattern, or when a pin target is intentionally optional.
@@ -877,7 +919,7 @@ For each resolved version group, the command checks:
 - version target files exist
 - version target values can be read
 - pin target patterns compile as regular expressions
-- pin target files contain at least one match
+- pin targets match, both as a whole and in each file
 - every pinned version, suffix included, matches the group's canonical version
 - the group changelog file exists
 
@@ -891,7 +933,9 @@ the end.
 
 - missing targets and missing changelog files are errors
 - unreadable version content is reported as a warning
-- pin patterns that compile but do not match are reported as a warning
+- a pin target that matches nothing in any of its files is one warning, such as
+  `docs/*.md: pin target matched 0 pins across 11 files`
+- a single file of a glob without a match is a warning that names the file
 - pins that hold a stale or corrupted version (drift from the group's
   canonical version) are reported as a warning
 - valid matches and readable targets are reported as OK
@@ -945,10 +989,11 @@ Error: version target 'src/myapp/__init__.py' not found
 → The file was moved or renamed. Update `path` in `pyproject.toml`.
 
 ```
-Error: pin target pattern has no matches in 'docs/conf.py'
+Warning: docs/*.md: pin target matched 0 pins across 11 files
 ```
-→ The pattern compiles but matches nothing. Check the regex, or set
-`pin_target_missing = "warn"` to downgrade to a warning during migration.
+→ The pattern compiles but matches nothing in any file. Fix the regex, or remove
+the entry when the pin is gone. `rrt bump` stops on it unless
+`pin_target_missing = "warn"` is set.
 
 ```
 Warning: docs/README.md drift: pin has '0.15.17', expected '0.15.18'
@@ -1002,6 +1047,8 @@ Arguments
   check       Validate version targets, pin targets, and changelog files.
   notes       Emit a changelog release section as a formatted release body.
   repair      Fix drift or recreate a release branch cleanly.
+  verify      Check that a released version is on its registry.
+  preflight   Look for blockers before a release is published.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Options
@@ -1092,6 +1139,64 @@ Examples
   $ rrt release repair --yes
   $ rrt release repair --from main --yes
   $ rrt release repair --from main --hotfix
+```
+
+### `rrt release verify`
+
+```text
+Usage:  rrt release verify [OPTIONS]
+
+Ask the package registry whether a version is published. Read-only. Exits 0 when the version is there, 1 when it is not or the input is wrong, and 3 when the registry gives no usable answer.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help         Show this message and exit.
+  --version VERSION  Version to look for, without tag prefix (default: the group's current version).
+  --group NAME       Version group name (default: the default group).
+  --registry         Registry to ask (default: [tool.rrt.release] or the primary version target).
+  --package PACKAGE  Package name (default: [tool.rrt.release] or the primary version target).
+  --index-url        PyPI index to ask (default: pypi).
+  --wait SECONDS     Keep asking for up to SECONDS until the version appears (default: ask once).
+  --json             Print the result as one JSON object.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Examples
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  $ rrt release verify
+  $ rrt release verify --version 1.4.0 --wait 300
+  $ rrt release verify --index-url testpypi --json
+```
+
+### `rrt release preflight`
+
+```text
+Usage:  rrt release preflight [OPTIONS]
+
+Compare the version with the newest draft release, look for a leftover release branch, check the watched workflows and ask the package registry. Read-only. A check without an answer is reported as skipped, never as passed.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help         Show this message and exit.
+  --version VERSION  Planned version, without tag prefix (default: the group's current version).
+  --group NAME       Version group name (default: the default group).
+  --json             Print the result as one JSON object.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Examples
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  $ rrt release preflight
+  $ rrt release preflight --version 1.4.0
+  $ rrt release preflight --json
 ```
 
 ## `rrt sync`
@@ -1458,7 +1563,9 @@ written.
 
 An impossible bump for any package also aborts before any write. Examples
 are `pre-release` on a stable version or `release` on a final version. The
-error line names the package and the reason.
+error line names the package and the reason. The same holds for a version
+file that rrt cannot update, such as a `server.json` with an image tag that
+is not the current version.
 
 `release` drops the pre-release suffix, so `1.2.0-rc.1` becomes `1.2.0`.
 

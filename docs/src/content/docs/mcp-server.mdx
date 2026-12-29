@@ -162,6 +162,8 @@ for a person to look at.
 | `rrt_changelog` | changelog | Unreleased entries or full content |
 | `rrt_eol` | eol, inspection | Host/project EOL status per language against policy |
 | `rrt_release_check` | release, inspection | Version/pin/changelog target validation per group |
+| `rrt_release_verify` | release, inspection | Whether a version is on its package registry; `unreachable` is never `not-found` (not idempotent — network) |
+| `rrt_release_preflight` | release, inspection | Blockers before publishing: draft release, release branch, watched workflows, registry (not idempotent — network) |
 | `rrt_sync_check` | sync, inspection | Newer upstream package versions (not idempotent — network) |
 | `rrt_folder_check` | folders, inspection | Folder structure policy violations |
 | `rrt_docs_check` | docs, inspection | `.rrt/docs.lock.toml` drift status |
@@ -309,7 +311,10 @@ these phrasings automatically.
   dicts, and `rrt_init_run` returns captured text.
 - The lock readers report the last snapshot, not current state. They never run
   the matching `--check`.
-- `rrt_sync_check` hits the network, so it is not idempotent.
+- `rrt_sync_check`, `rrt_release_verify` and `rrt_release_preflight` hit the
+  network, so they are not idempotent.
+- `rrt_release_preflight` reads `GITHUB_TOKEN` or `GH_TOKEN` from the server's
+  environment. Without one its GitHub checks are `skipped`.
 - HTTP transport refuses to start without a bearer token. Anyone who reaches
   `--host`:`--port` with that token can invoke destructive tools.
 - `generate_prefab_ui` and `search_prefab_components` come from the
