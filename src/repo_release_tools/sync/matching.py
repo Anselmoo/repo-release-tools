@@ -14,12 +14,20 @@ from collections.abc import Iterable
 
 from repo_release_tools.version.semver import Version
 
-_RELEASE_RE = re.compile(r"^\d+(?:\.\d+)*")
+_RELEASE_RE = re.compile(r"^((?:\d+!)?)(\d+(?:\.\d+)*)")
 
 
-def _strip_leading_zeros(match: re.Match[str]) -> str:
-    """Return a dotted release segment without leading zeros, as PEP 440 spells it."""
-    return ".".join(part.lstrip("0") or "0" for part in match.group().split("."))
+def _normalise_release(match: re.Match[str]) -> str:
+    """Return a release segment as PEP 440 compares it, with at least three parts.
+
+    Leading zeros of a part and trailing zero parts do not count, so ``24.1``,
+    ``24.01.0`` and ``24.1.0.0`` all become ``24.1.0``.
+    """
+    parts = [part.lstrip("0") or "0" for part in match[2].split(".")]
+    parts += ["0"] * (3 - len(parts))
+    while len(parts) > 3 and parts[-1] == "0":
+        parts.pop()
+    return match[1] + ".".join(parts)
 
 
 def _version_key(raw: str, provider: str) -> Version | str:
@@ -28,7 +36,7 @@ def _version_key(raw: str, provider: str) -> Version | str:
     spellings: tuple[str, ...] = ("any",)
     match provider:
         case "pypi":
-            text = _RELEASE_RE.sub(_strip_leading_zeros, text)
+            text = _RELEASE_RE.sub(_normalise_release, text)
             spellings = ("pep440", "any")
         case "nuget":
             text = text.lower()

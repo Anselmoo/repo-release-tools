@@ -57,6 +57,7 @@ import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from itertools import takewhile
 from typing import Literal
@@ -72,6 +73,7 @@ from repo_release_tools.sync._http import FetchError
 from repo_release_tools.sync.github import GitHubClient, parse_github_repo, read_github_token
 from repo_release_tools.sync.matching import same_version
 from repo_release_tools.ui import VerbosePrinter
+from repo_release_tools.version.render import render_pep440, render_semver
 from repo_release_tools.workflow import git
 
 PREFLIGHT_EPILOG = (
@@ -177,21 +179,33 @@ def _check_version(
     return result("ok", f"{path} has {current}, as draft release {prefix}{drafted}")
 
 
+def _spellings(version: str) -> list[str]:
+    """Return *version* first, then its SemVer and PEP 440 forms where they differ."""
+    spellings = [version, render_semver(version)]
+    with suppress(RuntimeError):  # a label such as -nightly has no PEP 440 form
+        spellings.append(render_pep440(version))
+    return list(dict.fromkeys(spellings))
+
+
 def _check_branch(config: RrtConfig, group: VersionGroup, version: str) -> PreflightCheck:
-    """Check that the release branch name is still free on the remote (P2)."""
+    """Check that the release branch name is still free on the remote (P2).
+
+    The branch may carry either spelling of the version, so each of them is looked up.
+    """
     template = group.release_branch
     try:
-        branch = template.format(version=version)
+        branches = [template.format(version=spelling) for spelling in _spellings(version)]
     except (AttributeError, IndexError, KeyError, ValueError):
         return PreflightCheck("branch", "fail", f"release_branch {template!r} cannot be rendered")
     remote = config.primary_remote
-    try:
-        taken = git.remote_branch_exists(config.root, remote, branch)
-    except RuntimeError as exc:
-        return PreflightCheck("branch", "skipped", str(exc))
-    if taken:
-        return PreflightCheck("branch", "fail", f"{branch} already exists on {remote}")
-    return PreflightCheck("branch", "ok", f"{branch} is free on {remote}")
+    for branch in dict.fromkeys(branches):
+        try:
+            taken = git.remote_branch_exists(config.root, remote, branch)
+        except RuntimeError as exc:
+            return PreflightCheck("branch", "skipped", str(exc))
+        if taken:
+            return PreflightCheck("branch", "fail", f"{branch} already exists on {remote}")
+    return PreflightCheck("branch", "ok", f"{branches[0]} is free on {remote}")
 
 
 def workflow_health(conclusions: Sequence[str]) -> tuple[CheckStatus, str]:
@@ -245,6 +259,9 @@ def _check_workflows(group: VersionGroup, client: GitHubClient | str) -> list[Pr
 def _check_registry(config: RrtConfig, group: VersionGroup, version: str) -> PreflightCheck:
     """Check that the registry does not hold *version* yet."""
     found = verify_release(config, version=version, group=group.name)
+    if found.listed_without_files:
+        message = f"{found.message}; deleted file names cannot be uploaded again"
+        return PreflightCheck("registry", "warn", message)
     statuses: dict[str, CheckStatus] = {"found": "fail", "not-found": "ok"}
     return PreflightCheck("registry", statuses.get(found.status, "skipped"), found.message)
 

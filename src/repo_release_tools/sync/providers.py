@@ -41,11 +41,13 @@ class RegistryLookup:
             when it answered HTTP 404, ``unreachable`` for every other outcome.
         versions: Published versions in the registry's own spelling.
         detail: Why the status is not ``ok``; empty otherwise.
+        without_files: Versions that PyPI lists although they hold no file.
     """
 
     status: LookupStatus
     versions: tuple[str, ...] = ()
     detail: str = ""
+    without_files: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -155,10 +157,14 @@ _FETCHERS: dict[str, Callable[..., list[str]]] = {
 }
 
 
-def _published_pypi_versions(package: str, index: str, *, timeout: int) -> list[str]:
-    """Return the versions of *package* that hold at least one file on *index*."""
+def _look_up_pypi(package: str, index: str, *, timeout: int) -> RegistryLookup:
+    """Return the versions of *package* on *index*, split by whether they hold a file."""
     releases = fetch_pypi_releases(package, json_url=PYPI_INDEXES[index], timeout=timeout)
-    return [version for version, files in releases.items() if files]
+    return RegistryLookup(
+        "ok",
+        tuple(version for version, files in releases.items() if files),
+        without_files=tuple(version for version, files in releases.items() if not files),
+    )
 
 
 def lookup_versions(
@@ -167,7 +173,7 @@ def lookup_versions(
     """Ask *provider* which versions of *package* are published.
 
     Unlike :func:`fetch_versions`, a failed request is not an empty result. A PyPI
-    release whose file list is empty is left out, because nothing can be installed.
+    release whose file list is empty is listed apart, because nothing can be installed.
 
     Args:
         package: Package name in the provider's own form.
@@ -182,9 +188,8 @@ def lookup_versions(
         raise ValueError(f"unknown registry {provider!r}")
     try:
         if provider == "pypi":
-            versions = _published_pypi_versions(package, index, timeout=timeout)
-        else:
-            versions = _FETCHERS[provider](package, timeout=timeout)
+            return _look_up_pypi(package, index, timeout=timeout)
+        versions = _FETCHERS[provider](package, timeout=timeout)
     except FetchError as exc:
         return RegistryLookup("package-missing" if exc.missing else "unreachable", (), str(exc))
     return RegistryLookup("ok", tuple(versions))

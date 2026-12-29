@@ -121,6 +121,7 @@ aggregated into `ReleaseCheckResponse.groups` with an overall `all_ok` flag.
 Result of `rrt_release_verify`, the same object as `rrt release verify --json`. `status`
 is `found`, `not-found`, `unreachable` or `error`, so a registry that gave no answer is
 never mistaken for a missing version. `published_as` is the registry's own spelling.
+`listed_without_files` marks a version that PyPI lists although it holds no file.
 
 ### `PreflightCheckEntry` / `ReleasePreflightResponse`
 Result of `rrt_release_preflight`, the same object as `rrt release preflight --json`: one
@@ -360,6 +361,7 @@ class ReleaseVerifyResponse(BaseModel):
     package: str | None = None
     index_url: str | None = None
     published_as: str | None = None
+    listed_without_files: bool = False
 
 
 class PreflightCheckEntry(BaseModel):

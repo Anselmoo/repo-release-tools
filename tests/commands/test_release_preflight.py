@@ -200,6 +200,28 @@ def test_branch_template_that_cannot_be_rendered(
     )
 
 
+@pytest.mark.parametrize("taken", ["release/v1.4.0rc1", "release/v1.4.0-rc.1"])
+@pytest.mark.parametrize("asked", [None, "1.4.0rc1", "1.4.0-rc.1"])
+def test_branch_is_taken_in_every_spelling_of_the_version(
+    tmp_path: Path, world: World, taken: str, asked: str | None
+) -> None:
+    world.remote_branches = {taken}
+    found = _status(_repo(tmp_path, version="1.4.0rc1"), version=asked)["branch"]
+    assert found == ("fail", f"{taken} already exists on origin")
+
+
+def test_branch_check_works_without_a_pep440_spelling(tmp_path: Path, world: World) -> None:
+    (tmp_path / "package.json").write_text(
+        '{"name": "demo", "version": "1.4.0-nightly"}', encoding="utf-8"
+    )
+    (tmp_path / ".rrt.toml").write_text(
+        '[tool.rrt]\n[[tool.rrt.version_targets]]\npath = "package.json"\nkind = "package_json"\n',
+        encoding="utf-8",
+    )
+    found = _status(load_or_autodetect_config(tmp_path))["branch"]
+    assert found == ("ok", "release/v1.4.0-nightly is free on origin")
+
+
 # -- workflow (P3) ------------------------------------------------------------
 
 
@@ -269,6 +291,11 @@ def test_nothing_to_watch_is_skipped(tmp_path: Path, world: World) -> None:
         (RegistryLookup("ok", ("1.3.0",)), "ok", "demo 1.4.0 is not on PyPI"),
         (RegistryLookup("package-missing", (), "HTTP 404"), "ok", "no package demo"),
         (RegistryLookup("unreachable", (), "offline"), "skipped", "offline"),
+        (
+            RegistryLookup("ok", ("1.3.0",), without_files=("1.4.0",)),
+            "warn",
+            "deleted file names cannot be uploaded again",
+        ),
     ],
 )
 def test_registry_check(

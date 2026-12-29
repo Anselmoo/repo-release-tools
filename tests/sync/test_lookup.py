@@ -100,7 +100,8 @@ def test_lookup_unknown_provider_raises() -> None:
 def test_pypi_release_without_files_is_not_published(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = {"releases": {"1.0.0": [{}], "1.1.0": [], "1.2.0": None}}
     monkeypatch.setattr(urllib.request, "urlopen", _urlopen(payload))
-    assert providers.lookup_versions("pkg").versions == ("1.0.0",)
+    found = providers.lookup_versions("pkg")
+    assert (found.versions, found.without_files) == (("1.0.0",), ("1.1.0", "1.2.0"))
     assert providers.fetch_versions("pkg") == ["1.0.0", "1.1.0", "1.2.0"]
 
 
@@ -166,3 +167,23 @@ def test_different_version(wanted: str, published: str, provider: str) -> None:
     assert not same_version(wanted, published, provider)
     assert find_version(wanted, [published], provider) is None
     assert find_version(wanted, [], provider) is None
+
+
+@pytest.mark.parametrize(
+    ("wanted", "published", "provider", "same"),
+    [
+        ("24.1.0", "24.1", "pypi", True),
+        ("24.1.0", "24.1.0.0", "pypi", True),
+        ("24.0.0rc1", "24rc1", "pypi", True),
+        ("24.1.0", "24.1.1", "pypi", False),
+        ("24.1.0", "24.1.0.1", "pypi", False),
+        ("24.1.0", "1!24.1", "pypi", False),
+        ("2026.05.15", "2026.5.15", "pypi", True),
+        ("24.1.0", "24.1", "npm", False),
+    ],
+)
+def test_pypi_ignores_trailing_zeros(
+    wanted: str, published: str, provider: str, same: bool
+) -> None:
+    """PEP 440 pads the release segment with zeros, so 24.1 and 24.1.0 are one version."""
+    assert same_version(wanted, published, provider) is same

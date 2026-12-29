@@ -99,6 +99,11 @@ def test_another_registry_has_no_index(tmp_path: Path, monkeypatch: pytest.Monke
         (MISSING, "not-found", "demo 1.4.0rc1 is not on PyPI"),
         (NO_PACKAGE, "not-found", "demo 1.4.0rc1 is not on PyPI: it has no package demo"),
         (DOWN, "unreachable", "PyPI gave no answer about demo 1.4.0rc1: HTTP 503"),
+        (
+            RegistryLookup("ok", ("1.3.0",), without_files=("1.4.0rc1",)),
+            "not-found",
+            "demo 1.4.0rc1 is listed on PyPI without any file",
+        ),
     ],
 )
 def test_not_found_and_unreachable_differ(
@@ -192,6 +197,19 @@ def _target(root: Path, name: str, text: str, target: str) -> RrtConfig:
             'section = "package"\nfield = "version"',
             ("crates", "a"),
         ),
+        ("Cargo.toml", '[package]\nname = "a"', 'kind = "cargo_toml"', ("crates", "a")),
+        (
+            "Cargo.toml",
+            '[package]\nname = "a"\npublish = ["crates-io"]',
+            'kind = "cargo_toml"',
+            ("crates", "a"),
+        ),
+        (
+            "pyproject.toml",
+            '[project]\nname = "a"\nclassifiers = ["Typing :: Typed"]',
+            'kind = "pep621"',
+            ("pypi", "a"),
+        ),
     ],
 )
 def test_registry_is_inferred_from_the_primary_target(
@@ -209,6 +227,14 @@ def test_registry_is_inferred_from_the_primary_target(
         ("pyproject.toml", "[project", 'kind = "pep621"'),
         ("pyproject.toml", '[project]\nname = " "', 'kind = "pep621"'),
         ("package.json", '{"name": "a", "private": true}', 'kind = "package_json"'),
+        ("Cargo.toml", '[package]\nname = "a"\npublish = false', 'kind = "cargo_toml"'),
+        ("Cargo.toml", '[package]\nname = "a"\npublish = []', 'kind = "cargo_toml"'),
+        ("Cargo.toml", '[package]\nname = "a"\npublish = ["corp"]', 'kind = "cargo_toml"'),
+        (
+            "pyproject.toml",
+            '[project]\nname = "a"\nclassifiers = ["Private :: Do Not Upload"]',
+            'kind = "pep621"',
+        ),
         ("package.json", "{", 'kind = "package_json"'),
         ("package.json", "[]", 'kind = "package_json"'),
         (
@@ -343,6 +369,7 @@ def test_exit_codes_and_streams(
         "package",
         "index_url",
         "published_as",
+        "listed_without_files",
     }
     assert err == ""
 

@@ -49,7 +49,9 @@ package = "my-package"
 - `--version v1.4.0` is refused, because it is a tag and not a version.
 - `--wait` retries a missing version and an unreachable registry alike. The last
   state decides the exit code. Progress goes to stderr.
-- A private `package.json` is never used to infer a package name.
+- A package kept off the public registry is never inferred. That means npm
+  `private`, Cargo `publish = false` and a `Private ::` classifier.
+- A yanked release still counts as found, because an exact pin installs it.
 
 ## Related docs
 
@@ -125,6 +127,7 @@ class ReleaseVerifyResult:
         package: Package name on that registry.
         index_url: ``pypi`` or ``testpypi`` for PyPI, else ``None``.
         published_as: The registry's spelling of the version when it was found.
+        listed_without_files: Whether PyPI lists the version but holds no file of it.
     """
 
     status: VerifyStatus
@@ -135,6 +138,7 @@ class ReleaseVerifyResult:
     package: str | None = None
     index_url: str | None = None
     published_as: str | None = None
+    listed_without_files: bool = False
 
 
 def load_release_config() -> RrtConfig:
@@ -179,10 +183,30 @@ def check_bare_version(version: str, group: VersionGroup) -> str:
     return text
 
 
+def _is_private(table: dict[str, object]) -> bool:
+    """Return whether a manifest table keeps its package off the public registry.
+
+    npm uses ``private``, Cargo a ``publish`` that is ``false`` or a list without
+    ``crates-io``, and Python a ``Private ::`` classifier, which PyPI rejects.
+    """
+    publish = table.get("publish", True)
+    classifiers = table.get("classifiers")
+    return (
+        table.get("private") is True
+        or publish is False
+        or (isinstance(publish, list) and "crates-io" not in publish)
+        or (
+            isinstance(classifiers, list)
+            and any(str(item).startswith("Private ::") for item in classifiers)
+        )
+    )
+
+
 def _manifest_name(path: Path, section: str) -> str | None:
     """Return ``name`` of a dotted *section* in a TOML or JSON manifest, if usable.
 
-    An unreadable manifest, an empty name and a ``private`` npm package give ``None``.
+    An unreadable manifest, an empty name and a package that its manifest keeps off
+    the public registry (:func:`_is_private`) give ``None``.
     """
     try:
         text = path.read_text(encoding="utf-8")
@@ -191,7 +215,7 @@ def _manifest_name(path: Path, section: str) -> str | None:
         return None
     for part in filter(None, section.split(".")):
         table = table.get(part) if isinstance(table, dict) else None
-    if not isinstance(table, dict) or table.get("private") is True:
+    if not isinstance(table, dict) or _is_private(table):
         return None
     name = table.get("name")
     return name if isinstance(name, str) and name.strip() else None
@@ -206,7 +230,9 @@ def _infer_registry_target(group: VersionGroup) -> RegistryTarget | None:
         registry, section = "npm", ""
     elif target.section == "tool.poetry":
         registry, section = "pypi", "tool.poetry"
-    elif target.section == "package" and target.path.name == "Cargo.toml":
+    elif target.kind == "cargo_toml" or (
+        target.section == "package" and target.path.name == "Cargo.toml"
+    ):
         registry, section = "crates", "package"
     else:
         return None
@@ -273,6 +299,9 @@ def _look_up_once(asked: ReleaseVerifyResult, target: RegistryTarget) -> Release
         message = f"{subject} is not on {label}: it has no package {target.package}"
         return replace(asked, status="not-found", message=message)
     match = find_version(version, found.versions, target.registry)
+    if match is None and find_version(version, found.without_files, target.registry):
+        message = f"{subject} is listed on {label} without any file"
+        return replace(asked, status="not-found", message=message, listed_without_files=True)
     if match is None:
         return replace(asked, status="not-found", message=f"{subject} is not on {label}")
     spelled = "" if match == version else f" as {match}"
