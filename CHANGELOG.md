@@ -1,10 +1,18 @@
 ## [Unreleased]
 
 ### Added
+- **pins**: report a pin target that matches nothing at all
+- **version**: add an mcpb_manifest version target
+- **config**: add the release table for registry, package and watched workflows
+- **mcp**: add rrt_release_verify and rrt_release_preflight
+- **release**: add rrt release preflight
+- **release**: add rrt release verify
 - **bump**: follow pin_policy and add --pin-sync
 - **pins**: add the pin_policy config key
 
 ### Fixed
+- **bump**: check the files of the base branch before the bump
+- **version**: render each server.json field in its own format
 - close review findings on pins, locks and image tags
 - **bump**: keep the .rrt locks current across a bump
 - **bump**: announce when a changelog section is generated
