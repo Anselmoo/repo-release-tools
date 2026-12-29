@@ -6,7 +6,7 @@ rendering routine shared by every surface that consumes those events
 (`bump.py`, `workspace.py`, `ci_version.py`, `release_repair.py`, and the MCP
 bump tool), so the exact `--dry-run` / applied output produced before the
 seam was introduced stays byte-identical no matter which command triggered
-the write.
+the write. It also holds the one line that reports pins a bump left alone.
 """
 
 from __future__ import annotations
@@ -15,6 +15,15 @@ from collections.abc import Iterable
 
 from repo_release_tools.ui import GLYPHS, DryRunPrinter, VerbosePrinter
 from repo_release_tools.version.targets import VersionWriteEvent
+
+
+def render_kept_pins(count: int, version: str, *, dry_run: bool) -> None:
+    """Print one line saying that *count* pins stay as they are for *version*, and why."""
+    noun = "pin" if count == 1 else "pins"
+    DryRunPrinter(dry_run=dry_run).line(
+        f'{count} {noun} kept: {version} is not a final release and the pin policy is "final-only"',
+        ok=None,
+    )
 
 
 def render_version_write_events(events: Iterable[VersionWriteEvent]) -> None:

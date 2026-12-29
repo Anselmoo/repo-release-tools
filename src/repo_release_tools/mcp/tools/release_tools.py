@@ -68,7 +68,9 @@ def register(mcp: FastMCP) -> None:
                     if key in seen:
                         continue
                     seen.add(key)
-                    message, ok, severity = _check_pin_target(pin, root, expected_version)
+                    message, ok, severity = _check_pin_target(
+                        config.resolve_pin(pin), root, expected_version
+                    )
                     entries.append(ReleaseCheckEntry(message=message, ok=ok, severity=severity))
                     if not ok:
                         group_ok = False

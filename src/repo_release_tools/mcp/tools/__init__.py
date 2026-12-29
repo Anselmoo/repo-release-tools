@@ -43,6 +43,9 @@ registration in dependency order.
   Optional `scheme` = `"semver"`, `"pep440"`, or `"calver"` names the version grammar,
   like the CLI's `--scheme`; omitted, it falls back to the group's `version_scheme`
   config, which is inferred from the primary target when unset.
+  Optional `pin_sync` = true or false updates every pin target or none, like the CLI's
+  `--pin-sync` / `--no-pin-sync`; omitted, it falls back to `pin_policy` (default:
+  final releases only).
 
 ### `validation_tools` → `rrt_validate_branch`, `rrt_validate_commit`
 

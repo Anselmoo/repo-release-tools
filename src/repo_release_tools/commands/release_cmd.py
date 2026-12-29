@@ -14,7 +14,7 @@ For each resolved version group, the command checks:
 - version target values can be read
 - pin target patterns compile as regular expressions
 - pin target files contain at least one match
-- pin target captured versions match the group's canonical version
+- every pinned version, suffix included, matches the group's canonical version
 - the group changelog file exists
 
 It also checks any global pin targets, deduplicating repeated path/pattern
@@ -28,9 +28,13 @@ the end.
 - missing targets and missing changelog files are errors
 - unreadable version content is reported as a warning
 - pin patterns that compile but do not match are reported as a warning
-- pin patterns that match but capture a stale version (drift from the
-  group's canonical version) are reported as a warning
+- pins that hold a stale or corrupted version (drift from the group's
+  canonical version) are reported as a warning
 - valid matches and readable targets are reported as OK
+
+While the canonical version is a pre-release, pins with the default policy
+`final-only` may stay at an older final release. A pin at another pre-release, or
+at a newer final, is still drift.
 
 ## Config discovery behavior
 
@@ -79,8 +83,14 @@ from repo_release_tools.config import (
     iter_config_files,
     load_or_autodetect_config,
 )
+from repo_release_tools.config.model import DEFAULT_PIN_POLICY
 from repo_release_tools.ui import VerbosePrinter
-from repo_release_tools.version.targets import read_version_string
+from repo_release_tools.version.targets import (
+    expected_pin,
+    find_pins,
+    find_stale_pin,
+    read_version_string,
+)
 
 RELEASE_CHECK_EPILOG = "  $ rrt release check"
 
@@ -117,7 +127,7 @@ Error: pin target pattern has no matches in 'docs/conf.py'
 ```
 Warning: docs/README.md drift: pin has '0.15.17', expected '0.15.18'
 ```
-→ The pin pattern matched, but the captured version is stale — the file
+→ The pin pattern matched, but the pinned version is stale — the file
 was not updated on the last release. Run `rrt bump` to refresh pin targets,
 or check for a release step that skipped this file.
 
@@ -182,9 +192,11 @@ def _check_pin_target(
     """Return the status message, whether it is okay, and its severity.
 
     *expected_version* is the group's canonical current version (``None``
-    when it could not be read). When the pin's captured version group
-    differs from it, this is reported as a non-blocking "drift" warning —
-    the pattern still matched, but the file is stale.
+    when it could not be read). *pin* carries its effective policy (see
+    :meth:`~repo_release_tools.config.RrtConfig.resolve_pin`). The first pinned
+    version that is stale under both (see
+    :func:`~repo_release_tools.version.targets.find_stale_pin`) is reported as a
+    non-blocking "drift" warning.
     """
     relative = str(pin.path.relative_to(root))
 
@@ -192,20 +204,21 @@ def _check_pin_target(
         return f"{relative} not found", False, "error"
 
     try:
-        compiled = re.compile(pin.pattern)
+        re.compile(pin.pattern)
     except re.error as exc:
         return f"{relative} bad pattern: {exc}", False, "error"
 
     text = pin.path.read_text(encoding="utf-8")
-    match = compiled.search(text)
-    if match is None:
+    if not find_pins(text, pin.pattern):
         return f"{relative} no match", True, "warning"
 
     if expected_version is not None:
-        current = match.group(2)
-        if current != expected_version:
+        policy = pin.policy or DEFAULT_PIN_POLICY
+        stale = find_stale_pin(text, pin.pattern, expected_version, policy)
+        if stale is not None:
+            expected = expected_pin(expected_version, policy)
             return (
-                f"{relative} drift: pin has {current!r}, expected {expected_version!r}",
+                f"{relative} drift: pin has {stale!r}, expected {expected!r}",
                 True,
                 "warning",
             )
@@ -299,7 +312,9 @@ def _check_release_group(
                 unique_pins.append(pin)
 
         for pin in unique_pins:
-            message, ok, severity = _check_pin_target(pin, root, expected_version)
+            message, ok, severity = _check_pin_target(
+                config.resolve_pin(pin), root, expected_version
+            )
             statuses.append((message, severity))
             if not ok:
                 group_ok = False

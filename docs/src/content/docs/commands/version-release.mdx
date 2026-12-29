@@ -12,6 +12,7 @@ description: "Generated command reference for the Version & Release command grou
   - [Overview](#overview)
   - [Pre-release base](#pre-release-base)
   - [Version scheme](#version-scheme)
+  - [Pin policy](#pin-policy)
   - [What the command updates](#what-the-command-updates)
   - [Release workflow](#release-workflow)
   - [Changelog behavior](#changelog-behavior)
@@ -134,12 +135,24 @@ A ``calver`` scheme only accepts the ``calver`` bump kind or an explicit calenda
 version; ``major``, ``rc``, ``dev`` and the other keyword kinds are refused with a
 clear error, since they have no meaning for a calendar version.
 
+### Pin policy
+
+Pin targets are the versions users copy, such as ``uses: owner/repo@v1.2.3``. By
+default they follow final releases only. An ``rc``, ``alpha``, ``beta`` or dev bump
+leaves them untouched and prints one line saying so. The next final bump moves them.
+
+``pin_policy = "all"`` under ``[tool.rrt]`` moves pins on every bump. A single
+``[[tool.rrt.pin_targets]]`` entry can set its own ``policy``.
+
+``--pin-sync`` updates all pins for one run and ``--no-pin-sync`` updates none. The
+MCP ``rrt_bump`` tool takes the same choice as ``pin_sync``, true or false.
+
 ### What the command updates
 
 Depending on the selected version group, the command can update:
 
 * version targets defined in ``[[tool.rrt.version_targets]]``
-* dependency or documentation pins configured for the group
+* dependency or documentation pins configured for the group, as the pin policy allows
 * the changelog file
 * lockfiles, when the group defines a lock command
 
@@ -188,6 +201,7 @@ below it so the placeholder stays at the top of the file.
 * ``rrt bump 2.1.0 --no-changelog --no-commit``
 * ``rrt bump major --base-branch develop``
 * ``rrt bump rc --dry-run``
+* ``rrt bump rc --pin-sync --dry-run``
 * ``rrt bump rc --base minor --dry-run``
 * ``rrt bump beta --base auto``
 * ``rrt bump calver --scheme calver --dry-run``
@@ -258,6 +272,45 @@ the expected pattern, or when a pin target is intentionally optional.
 
 `pin_target_missing` applies to `rrt bump` only; `rrt release check` always
 reports missing pin target matches as warnings regardless of this setting.
+
+#### `pin_policy`
+
+Decides which bumps move the versions matched by `[[tool.rrt.pin_targets]]`:
+
+| Value | Final or post release | Pre-release or dev |
+|---|---|---|
+| `"final-only"` *(default)* | Pins move | Pins stay at the last final release |
+| `"all"` | Pins move | Pins move |
+
+Calendar versions always count as final. A pin target can set its own `policy`,
+which wins over the global value:
+
+```toml
+[tool.rrt]
+pin_policy = "final-only"
+
+[[tool.rrt.pin_targets]]
+path = "deploy/staging.yml"
+pattern = '(ghcr.io/me/app:)(\d+\.\d+\.\d+)()'
+policy = "all"   # this file tracks every build
+```
+
+Override it for one run on either surface:
+
+```bash
+rrt bump rc --pin-sync        # CLI: update every pin
+rrt bump minor --no-pin-sync  # CLI: update none
+```
+
+```python
+rrt_bump(level="rc", pin_sync=True)      # MCP: update every pin
+rrt_bump(level="minor", pin_sync=False)  # MCP: update none
+```
+
+A pattern may capture just `X.Y.Z` with an empty third group. rrt then also
+replaces the version suffix that directly follows, such as `-rc.1`, `.dev2` or
+`+build.5`. This also repairs pins like `v1.19.0-rc.2-rc.1` that older versions
+wrote. Text such as the dot in `v1.2.3.` or the word in `v1.2.3-and` stays.
 
 #### `prerelease_base`
 
@@ -422,6 +475,10 @@ styles cannot be mixed on the same target.
 always reports a missing pin match as a warning, regardless of this
 setting.
 
+Only known suffixes are recognised after an `X.Y.Z` pin: `alpha`, `beta`, `rc`,
+`a`, `b`, `pre`, `dev`, `post` and `+build`. A custom label such as `-nightly`
+stays in place, so capture it in group 2 of the pattern.
+
 `--base` is now a flag of its own that sets the pre-release base. It no longer
 abbreviates `--base-branch`, so spell out `--base-branch` to pick the branch.
 An `auto` base reads git history, so it needs the group's release tags locally.
@@ -474,7 +531,8 @@ Release control
 Content
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   --no-changelog          Do not update the changelog file.
-  --no-pin-sync           Skip dependency pin synchronisation.
+  --pin-sync              Update every pin target, even on a pre-release. Overrides [tool.rrt] pin_policy.
+  --no-pin-sync           Leave every pin target untouched. Overrides [tool.rrt] pin_policy.
   --no-update             Skip lockfile and generated-asset refresh steps.
   --include-maintenance   Include maintenance commits in changelog.
   --changelog-mode MODE   How to write changelog entries (auto | promote | generate).
@@ -800,7 +858,7 @@ For each resolved version group, the command checks:
 - version target values can be read
 - pin target patterns compile as regular expressions
 - pin target files contain at least one match
-- pin target captured versions match the group's canonical version
+- every pinned version, suffix included, matches the group's canonical version
 - the group changelog file exists
 
 It also checks any global pin targets, deduplicating repeated path/pattern
@@ -814,9 +872,13 @@ the end.
 - missing targets and missing changelog files are errors
 - unreadable version content is reported as a warning
 - pin patterns that compile but do not match are reported as a warning
-- pin patterns that match but capture a stale version (drift from the
-  group's canonical version) are reported as a warning
+- pins that hold a stale or corrupted version (drift from the group's
+  canonical version) are reported as a warning
 - valid matches and readable targets are reported as OK
+
+While the canonical version is a pre-release, pins with the default policy
+`final-only` may stay at an older final release. A pin at another pre-release, or
+at a newer final, is still drift.
 
 ### Config discovery behavior
 
@@ -871,7 +933,7 @@ Error: pin target pattern has no matches in 'docs/conf.py'
 ```
 Warning: docs/README.md drift: pin has '0.15.17', expected '0.15.18'
 ```
-→ The pin pattern matched, but the captured version is stale — the file
+→ The pin pattern matched, but the pinned version is stale — the file
 was not updated on the last release. Run `rrt bump` to refresh pin targets,
 or check for a release step that skipped this file.
 

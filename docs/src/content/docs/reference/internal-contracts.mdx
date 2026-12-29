@@ -166,6 +166,14 @@ group's config; unset there, the scheme is inferred from the primary target.
 An unknown value is a config error in `[tool.rrt]`, an argparse error on the
 CLI and `{"error": "scheme must be one of: ..."}` on MCP.
 
+The pin policy follows it too. `[tool.rrt]` `pin_policy` (or a pin target's own
+`policy`) is `final-only` by default, so a pre-release or dev bump leaves pins
+untouched. The CLI's `rrt bump --pin-sync` / `--no-pin-sync` and MCP's
+`rrt_bump(pin_sync=true)` / `rrt_bump(pin_sync=false)` override it for one run.
+Bump, `rrt release check`, `rrt_release_check` and `rrt release repair` find pins
+through `version.targets.find_pins` and decide through `pins_frozen`, so they
+agree on what a pin holds and whether it is stale.
+
 `rrt_publish_snapshot` (MCP) now requires **both** `dry_run=False` **and**
 `confirm=True` to force-push — if `confirm` is omitted or `False`, the call
 always behaves as a dry-run preview regardless of `dry_run`. This mirrors the

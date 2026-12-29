@@ -50,12 +50,24 @@ A ``calver`` scheme only accepts the ``calver`` bump kind or an explicit calenda
 version; ``major``, ``rc``, ``dev`` and the other keyword kinds are refused with a
 clear error, since they have no meaning for a calendar version.
 
+## Pin policy
+
+Pin targets are the versions users copy, such as ``uses: owner/repo@v1.2.3``. By
+default they follow final releases only. An ``rc``, ``alpha``, ``beta`` or dev bump
+leaves them untouched and prints one line saying so. The next final bump moves them.
+
+``pin_policy = "all"`` under ``[tool.rrt]`` moves pins on every bump. A single
+``[[tool.rrt.pin_targets]]`` entry can set its own ``policy``.
+
+``--pin-sync`` updates all pins for one run and ``--no-pin-sync`` updates none. The
+MCP ``rrt_bump`` tool takes the same choice as ``pin_sync``, true or false.
+
 ## What the command updates
 
 Depending on the selected version group, the command can update:
 
 * version targets defined in ``[[tool.rrt.version_targets]]``
-* dependency or documentation pins configured for the group
+* dependency or documentation pins configured for the group, as the pin policy allows
 * the changelog file
 * lockfiles, when the group defines a lock command
 
@@ -104,6 +116,7 @@ below it so the placeholder stays at the top of the file.
 * ``rrt bump 2.1.0 --no-changelog --no-commit``
 * ``rrt bump major --base-branch develop``
 * ``rrt bump rc --dry-run``
+* ``rrt bump rc --pin-sync --dry-run``
 * ``rrt bump rc --base minor --dry-run``
 * ``rrt bump beta --base auto``
 * ``rrt bump calver --scheme calver --dry-run``
@@ -135,9 +148,13 @@ from repo_release_tools.commands._common import (
     parse_group_names,
 )
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
-from repo_release_tools.commands._version_render import render_version_write_events
+from repo_release_tools.commands._version_render import (
+    render_kept_pins,
+    render_version_write_events,
+)
 from repo_release_tools.config import (
     DEFAULT_TAG_PREFIX,
+    PinTarget,
     RrtConfig,
     VersionGroup,
     find_repo_root,
@@ -145,6 +162,7 @@ from repo_release_tools.config import (
     iter_config_files,  # noqa: F401 -- re-exported for test monkeypatch compatibility
     load_or_autodetect_config,
 )
+from repo_release_tools.config.model import PIN_POLICY_ALL
 from repo_release_tools.conventions import TypeRegistry, build_registry
 from repo_release_tools.preflight import (
     PreflightError,
@@ -163,6 +181,8 @@ from repo_release_tools.version.scheme import VERSION_SCHEMES
 from repo_release_tools.version.semver import PRE_RELEASE_CHANNELS, PRERELEASE_BASES, Version
 from repo_release_tools.version.targets import (
     check_autodetected_version_consistency,
+    count_pins,
+    partition_pins,
     read_group_current_version_for_scheme,
     replace_all_versions_atomic,
     replace_pin_in_file,
@@ -367,6 +387,28 @@ def resolve_prerelease_base(
     return base
 
 
+def apply_pin_override(
+    group: VersionGroup, config: RrtConfig, opts: Options
+) -> tuple[VersionGroup, RrtConfig]:
+    """Return *group* and *config* with this run's pin override applied.
+
+    ``--no-pin-sync`` drops every pin target, ``--pin-sync`` gives every one the
+    policy ``all``, and without either flag the configured policies stand.
+    """
+
+    def override(pins: list[PinTarget]) -> list[PinTarget]:
+        if opts.no_pin_sync:
+            return []
+        return [dataclasses.replace(pin, policy=PIN_POLICY_ALL) for pin in pins]
+
+    if not (opts.no_pin_sync or opts.pin_sync):
+        return group, config
+    return (
+        dataclasses.replace(group, pin_targets=override(group.pin_targets)),
+        dataclasses.replace(config, global_pin_targets=override(config.global_pin_targets)),
+    )
+
+
 def apply_bump_files(
     group: VersionGroup,
     new: Version | CalVersion | str,
@@ -568,26 +610,28 @@ def apply_version(
     1. Atomically rewrite every ``group.version_targets`` entry.
     2. Apply ``group.pin_targets + config.global_pin_targets``, deduplicating
        by ``(path, pattern)`` and honouring ``config.pin_target_missing``.
+       Pins whose policy is ``final-only`` stay untouched for a pre-release or
+       dev *version*; one line reports how many, and their files are not
+       returned. This is decided before anything is written.
 
     Returns a deduplicated list of :class:`~pathlib.Path` objects for every
     file that was (or, in dry-run, would be) modified.  Callers use this list
     to stage the changes with ``git add``.
     """
+    pins, kept = partition_pins(group.pin_targets + config.global_pin_targets, version, config)
+    kept_count = count_pins(kept)
+
     events = replace_all_versions_atomic(group.version_targets, version, dry_run=dry_run)
     render_version_write_events(events)
     changed: list[Path] = [target.path for target in group.version_targets]
 
-    all_pins = group.pin_targets + config.global_pin_targets
-    seen_pin_keys: set[tuple[object, str]] = set()
-    for pin in all_pins:
-        key = (pin.path, pin.pattern)
-        if key in seen_pin_keys:
-            continue
-        seen_pin_keys.add(key)
+    for pin in pins:
         replace_pin_in_file(
             pin, version, dry_run=dry_run, pin_target_missing=config.pin_target_missing
         )
         changed.append(pin.path)
+    if kept:
+        render_kept_pins(kept_count, version, dry_run=dry_run)
 
     return changed
 
@@ -765,6 +809,7 @@ class Options:
     verbose: int
     prerelease_base: str | None = None
     version_scheme: str | None = None
+    pin_sync: bool = False
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> Options:
@@ -795,6 +840,7 @@ class Options:
             verbose=getattr(args, "verbose", 0) or 0,
             prerelease_base=getattr(args, "prerelease_base", None),
             version_scheme=getattr(args, "version_scheme", None),
+            pin_sync=getattr(args, "pin_sync", False),
         )
 
 
@@ -888,13 +934,10 @@ def _cmd_bump_batch(
 
         pr.section("Updating version strings")
 
-        all_pins = group.pin_targets + config.global_pin_targets
-        no_pin_sync = opts.no_pin_sync
-        if all_pins and not no_pin_sync:
+        apply_group, apply_config = apply_pin_override(group, config, opts)
+        if apply_group.pin_targets or apply_config.global_pin_targets:
             pr.section("Updating doc pins")
 
-        apply_group = dataclasses.replace(group, pin_targets=[]) if no_pin_sync else group
-        apply_config = dataclasses.replace(config, global_pin_targets=[]) if no_pin_sync else config
         changed_paths = apply_bump_files(apply_group, new, apply_config, dry_run=opts.dry_run)
 
         if not opts.no_changelog:
@@ -1028,14 +1071,10 @@ def cmd_bump(args: argparse.Namespace) -> int:
 
     p.section("Updating version strings")
 
-    all_pins = group.pin_targets + config.global_pin_targets
-    no_pin_sync = opts.no_pin_sync
-    if all_pins and not no_pin_sync:
+    apply_group, apply_config = apply_pin_override(group, config, opts)
+    if apply_group.pin_targets or apply_config.global_pin_targets:
         p.section("Updating doc pins")
 
-    # Build a pin-free view when no_pin_sync is set so apply_version skips pins.
-    apply_group = dataclasses.replace(group, pin_targets=[]) if no_pin_sync else group
-    apply_config = dataclasses.replace(config, global_pin_targets=[]) if no_pin_sync else config
     changed_paths = apply_bump_files(apply_group, new, apply_config, dry_run=opts.dry_run)
 
     if not opts.no_changelog:
@@ -1176,10 +1215,16 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         action="store_true",
         help="Do not update the changelog file.",
     )
-    content_grp.add_argument(
+    pin_grp = content_grp.add_mutually_exclusive_group()
+    pin_grp.add_argument(
+        "--pin-sync",
+        action="store_true",
+        help="Update every pin target, even on a pre-release. Overrides [tool.rrt] pin_policy.",
+    )
+    pin_grp.add_argument(
         "--no-pin-sync",
         action="store_true",
-        help="Skip dependency pin synchronisation.",
+        help="Leave every pin target untouched. Overrides [tool.rrt] pin_policy.",
     )
     content_grp.add_argument(
         "--no-update",
@@ -1290,6 +1335,45 @@ the expected pattern, or when a pin target is intentionally optional.
 
 `pin_target_missing` applies to `rrt bump` only; `rrt release check` always
 reports missing pin target matches as warnings regardless of this setting.
+
+### `pin_policy`
+
+Decides which bumps move the versions matched by `[[tool.rrt.pin_targets]]`:
+
+| Value | Final or post release | Pre-release or dev |
+|---|---|---|
+| `"final-only"` *(default)* | Pins move | Pins stay at the last final release |
+| `"all"` | Pins move | Pins move |
+
+Calendar versions always count as final. A pin target can set its own `policy`,
+which wins over the global value:
+
+```toml
+[tool.rrt]
+pin_policy = "final-only"
+
+[[tool.rrt.pin_targets]]
+path = "deploy/staging.yml"
+pattern = '(ghcr.io/me/app:)(\\d+\\.\\d+\\.\\d+)()'
+policy = "all"   # this file tracks every build
+```
+
+Override it for one run on either surface:
+
+```bash
+rrt bump rc --pin-sync        # CLI: update every pin
+rrt bump minor --no-pin-sync  # CLI: update none
+```
+
+```python
+rrt_bump(level="rc", pin_sync=True)      # MCP: update every pin
+rrt_bump(level="minor", pin_sync=False)  # MCP: update none
+```
+
+A pattern may capture just `X.Y.Z` with an empty third group. rrt then also
+replaces the version suffix that directly follows, such as `-rc.1`, `.dev2` or
+`+build.5`. This also repairs pins like `v1.19.0-rc.2-rc.1` that older versions
+wrote. Text such as the dot in `v1.2.3.` or the word in `v1.2.3-and` stays.
 
 ### `prerelease_base`
 
@@ -1453,6 +1537,10 @@ styles cannot be mixed on the same target.
 `pin_target_missing` only changes `rrt bump` behavior. `rrt release check`
 always reports a missing pin match as a warning, regardless of this
 setting.
+
+Only known suffixes are recognised after an `X.Y.Z` pin: `alpha`, `beta`, `rc`,
+`a`, `b`, `pre`, `dev`, `post` and `+build`. A custom label such as `-nightly`
+stays in place, so capture it in group 2 of the pattern.
 
 `--base` is now a flag of its own that sets the pre-release base. It no longer
 abbreviates `--base-branch`, so spell out `--base-branch` to pick the branch.
