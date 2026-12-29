@@ -188,9 +188,12 @@ def read_lock(lock_path: Path) -> dict[str, Any]:
 
 
 def write_lock(lock_path: Path, data: dict[str, Any]) -> None:
-    """Serialise *data* as TOML and write it to *lock_path*, creating dirs."""
+    """Serialise *data* as TOML and replace *lock_path* atomically, creating dirs.
+
+    A failed write leaves the previous lock untouched.
+    """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path.write_text(_dict_to_toml(data), encoding="utf-8")
+    _replace_atomically(lock_path, _dict_to_toml(data).encode("utf-8"))
 
 
 def build_lock(sources: list[dict[str, Any]]) -> dict[str, Any]:

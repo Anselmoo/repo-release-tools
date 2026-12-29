@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from repo_release_tools import state
 from repo_release_tools.state import (
     LockReadError,
     _dict_to_toml,
@@ -773,3 +774,21 @@ def test_artifact_inputs_hashes_follow_target_order_and_content(tmp_path: Path) 
     after = artifact_inputs_hashes(targets, tmp_path)
     assert after[1] != before[1]
     assert (after[0], after[2]) == (None, None)
+
+
+def test_write_lock_keeps_the_old_file_when_the_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed write never leaves a truncated lock beside a release commit."""
+    lock = tmp_path / ".rrt" / "drift.lock.toml"
+    state.write_lock(lock, {"meta": {"rrt_version": "1"}})
+    before = lock.read_bytes()
+
+    def fail(*_args: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(state.os, "replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        state.write_lock(lock, {"meta": {"rrt_version": "2"}})
+    assert lock.read_bytes() == before
+    assert list(lock.parent.iterdir()) == [lock]

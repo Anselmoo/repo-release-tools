@@ -191,11 +191,14 @@ jobs:
 
       # Only a final (vX.Y.Z) or post (vX.Y.Z.postN) release may move `latest`.
       # The v*.*.* trigger also matches pre-release and dev tags.
-      - name: Decide whether this tag moves latest
+      # image-tag covers PEP 440 tags such as v1.2.0rc1, which type=semver skips.
+      - name: Decide the image tag and whether it moves latest
         id: channel
         env:
           TAG: ${{ github.ref_name }}
         run: |
+          VERSION="${TAG#v}"
+          echo "image-tag=${VERSION//+/-}" >> "$GITHUB_OUTPUT"
           if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$ ]]; then
             echo "move-latest=true" >> "$GITHUB_OUTPUT"
           else
@@ -210,6 +213,7 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ steps.channel.outputs.image-tag }}
             type=raw,value=latest,enable=${{ steps.channel.outputs.move-latest }}
 
       - name: Build and push Docker image

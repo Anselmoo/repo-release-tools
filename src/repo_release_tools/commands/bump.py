@@ -1296,7 +1296,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     content_grp.add_argument(
         "--no-update",
         action="store_true",
-        help="Skip lockfile and generated-asset refresh steps.",
+        help="Skip lockfile, generated-asset and .rrt lock refresh steps.",
     )
     content_grp.add_argument(
         "--include-maintenance",

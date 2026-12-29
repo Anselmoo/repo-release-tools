@@ -78,6 +78,15 @@ def test_residue_of_any_two_spellings_is_healed(kind: str) -> None:
         assert replace_pins(text, PATTERN, "1.3.0") == f"{PREFIX}1.3.0.", (new, old)
 
 
+@pytest.mark.parametrize("tail", ["_amd64.deb", "-py3-none-any.whl", ".tar.gz", "_x"])
+def test_suffix_inside_a_file_name_is_part_of_the_pin(tail: str) -> None:
+    """``app-1.2.3-rc.1_amd64.deb`` pins 1.2.3-rc.1, not 1.2.3."""
+    pattern = r"(app-)(\d+\.\d+\.\d+)()"
+    text = f"app-1.2.3-rc.1{tail}"
+    assert find_stale_pin(text, pattern, "1.2.3", "final-only") == "1.2.3-rc.1"
+    assert replace_pins(text, pattern, "1.3.0") == f"app-1.3.0{tail}"
+
+
 @pytest.mark.parametrize(
     "tail",
     [
@@ -86,7 +95,6 @@ def test_residue_of_any_two_spellings_is_healed(kind: str) -> None:
         "-a1b2c3",
         "-rc-notes",
         "-rc1x",
-        "-rc.1_x",
         "-0.dev.1x",
         "-beta-users",
         "-beta.md",

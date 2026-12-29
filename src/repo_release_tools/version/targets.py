@@ -57,7 +57,7 @@ _PIN_SUFFIX_RE = re.compile(
         (?![-.](?!0\.dev\.\d | {_PIN_LABEL}[-.]?\d | {_PIN_CHANNEL}(?!\w))\w)
       | \+[0-9a-z]+(?:[-.][0-9a-z]+)*         # +build.5
     )+
-    (?!\w)                                    # not in -a1b2c3
+    (?![0-9a-z])                              # not in -a1b2c3, but in -rc.1_amd64
     """,
     re.VERBOSE | re.IGNORECASE | re.ASCII,
 )
