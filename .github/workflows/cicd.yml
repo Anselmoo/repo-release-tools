@@ -191,14 +191,20 @@ jobs:
 
       # Only a final (vX.Y.Z) or post (vX.Y.Z.postN) release may move `latest`.
       # The v*.*.* trigger also matches pre-release and dev tags.
-      # image-tag covers PEP 440 tags such as v1.2.0rc1, which type=semver skips.
+      # image-tag uses the renderer that writes the image reference in server.json,
+      # so a PEP 440 tag such as v1.2.0rc1 also pushes the image named there.
       - name: Decide the image tag and whether it moves latest
         id: channel
         env:
           TAG: ${{ github.ref_name }}
+          PYTHONPATH: src
         run: |
-          VERSION="${TAG#v}"
-          echo "image-tag=${VERSION//+/-}" >> "$GITHUB_OUTPUT"
+          IMAGE_TAG="$(python3 -c '
+          import sys
+          from repo_release_tools.version.render import render_oci_tag
+          print(render_oci_tag(sys.argv[1]))
+          ' "${TAG#v}")"
+          echo "image-tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
           if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$ ]]; then
             echo "move-latest=true" >> "$GITHUB_OUTPUT"
           else
