@@ -382,3 +382,20 @@ def test_cli_reports_a_config_error(
     out, err = capsys.readouterr()
     assert json.loads(out)["status"] == "error"
     assert err == ""
+
+
+# -- release workflow ---------------------------------------------------------
+
+
+def test_cicd_verifies_pypi_after_the_upload() -> None:
+    """The job runs the checkout's own command and never interpolates the tag name."""
+    workflow = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "cicd.yml"
+    text = workflow.read_text(encoding="utf-8")
+    job = text.split("\n  verify-pypi:\n", 1)[1].split("\n\n  publish-mcp-registry:", 1)[0]
+    assert "needs: publish-pypi\n" in job
+    assert "startsWith(github.ref, 'refs/tags/v')" in job
+    command = job.split("run: ", 1)[1].splitlines()[0]
+    assert "${{" not in command
+    assert command.endswith('rrt release verify --version "${GITHUB_REF_NAME#v}" --wait 300')
+    argv = ["release", "verify", "--version", "1.0.0", "--wait", "300"]
+    assert cli.build_parser().parse_args(argv).wait == 300
