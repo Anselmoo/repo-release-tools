@@ -542,7 +542,8 @@ def _move_oci_tag(identifier: object, old_version: str, new_version: str) -> str
     """Return the image reference *identifier* with its tag set to *new_version*.
 
     The tag has to name the old or the new version, spelled verbatim or as
-    :func:`~repo_release_tools.version.render.render_oci_tag` does. A colon before
+    :func:`~repo_release_tools.version.render.render_oci_tag` does; a leading ``v``
+    stays (``image:v1.2.3``). A colon before
     a slash belongs to a registry port (``localhost:5000/image``), not to a tag.
 
     Raises:
@@ -552,6 +553,7 @@ def _move_oci_tag(identifier: object, old_version: str, new_version: str) -> str
     reference = identifier if isinstance(identifier, str) else ""
     name, separator, tag = reference.rpartition(":")
     has_tag = bool(separator) and "/" not in tag
+    prefix = "v" if tag[:1] == "v" else ""
     known_tags = {
         old_version,
         new_version,
@@ -562,10 +564,10 @@ def _move_oci_tag(identifier: object, old_version: str, new_version: str) -> str
         found = "a digest"
     elif not has_tag:
         found = "no tag"
-    elif tag not in known_tags:
+    elif tag.removeprefix("v") not in known_tags:
         found = f"tag {tag!r}"
     else:
-        return f"{name}:{render_oci_tag(new_version)}"
+        return f"{name}:{prefix}{render_oci_tag(new_version)}"
     raise RuntimeError(
         f"server.json: cannot move the OCI identifier {identifier!r} to "
         f"{render_oci_tag(new_version)!r}: found {found}, expected tag "

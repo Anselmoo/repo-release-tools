@@ -773,6 +773,8 @@ def test_replace_mcp_server_json_version_renders_each_field_in_its_format() -> N
         ("1.18.0", "ghcr.io/x/y:1.19.0rc1", "1.19.0rc1", "ghcr.io/x/y:1.19.0-rc.1"),
         ("1.18.0", "localhost:5000/y:1.18.0", "1.19.0", "localhost:5000/y:1.19.0"),
         ("2026.05.14", "ghcr.io/x/y:2026.05.14", "2026.05.15", "ghcr.io/x/y:2026.05.15"),
+        ("1.18.0", "ghcr.io/x/y:v1.18.0", "1.19.0rc1", "ghcr.io/x/y:v1.19.0-rc.1"),
+        ("1.18.0", "ghcr.io/x/y:v1.19.0", "1.19.0", "ghcr.io/x/y:v1.19.0"),
     ],
 )
 def test_replace_mcp_server_json_version_moves_the_oci_tag(
@@ -789,6 +791,7 @@ def test_replace_mcp_server_json_version_moves_the_oci_tag(
     [
         ("ghcr.io/x/y:latest", "tag 'latest'"),
         ("ghcr.io/x/y:1.17.0", "tag '1.17.0'"),
+        ("ghcr.io/x/y:v1.17.0", "tag 'v1.17.0'"),
         ("ghcr.io/x/y", "no tag"),
         ("localhost:5000/y", "no tag"),
         ("ghcr.io/x/y@sha256:abc", "a digest"),
