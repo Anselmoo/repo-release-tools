@@ -70,6 +70,7 @@ VALID_TARGET_KINDS = frozenset(
         "pep621",
         "package_json",
         "mcp_server_json",
+        "mcpb_manifest",
         "python_version",
         "go_version",
         "cargo_toml",

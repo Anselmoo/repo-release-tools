@@ -109,9 +109,9 @@ _REGEX_KINDS: dict[str, _RegexVersionKind] = {
 
 
 # Kinds stored as a JSON document with a top-level "version".
-_JSON_KINDS = frozenset({"package_json", "mcp_server_json"})
+_JSON_KINDS = frozenset({"package_json", "mcp_server_json", "mcpb_manifest"})
 # Of these, the ones whose "version" is always written in its SemVer spelling.
-_SEMVER_KINDS = frozenset({"mcp_server_json"})
+_SEMVER_KINDS = frozenset({"mcp_server_json", "mcpb_manifest"})
 # server.json packages[].registryType -> spelling of that package's version.
 _PACKAGE_RENDERERS: dict[object, Callable[[str], str]] = {
     "pypi": render_pep440,
@@ -165,6 +165,8 @@ def _compute_updated_content(target: VersionTarget, text: str, new_version: str)
         return replace_package_json_version(text, new_version)
     if target.kind == "mcp_server_json":
         return replace_mcp_server_json_version(text, new_version)
+    if target.kind == "mcpb_manifest":
+        return replace_mcpb_manifest_version(text, new_version)
     if target.kind == "pattern":
         assert target.pattern is not None
         return replace_kind_pattern_version(text, target.pattern, new_version)
@@ -487,6 +489,16 @@ def replace_package_json_version(text: str, new_version: str) -> str:
     """Replace the top-level version field in a package.json document."""
     document, _ = _load_versioned_json(text, "package.json")
     document["version"] = new_version
+    return _dump_json_like(document, text)
+
+
+def replace_mcpb_manifest_version(text: str, new_version: str) -> str:
+    """Set the top-level version of an ``.mcpb`` bundle's manifest.json, spelled as SemVer.
+
+    ``manifest_version`` is the version of the manifest format and stays as it is.
+    """
+    document, _ = _load_versioned_json(text, "manifest.json")
+    document["version"] = render_semver(new_version)
     return _dump_json_like(document, text)
 
 

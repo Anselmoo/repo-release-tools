@@ -10,6 +10,7 @@ import pytest
 
 from repo_release_tools.config import VALID_TARGET_KINDS, RrtConfig, VersionGroup, VersionTarget
 from repo_release_tools.version.targets import (
+    _JSON_KINDS,
     _REGEX_KINDS,
     VersionWriteEvent,
     _detect_json_indent,
@@ -25,6 +26,7 @@ from repo_release_tools.version.targets import (
     replace_all_versions_atomic,
     replace_kind_pattern_version,
     replace_mcp_server_json_version,
+    replace_mcpb_manifest_version,
     replace_package_json_version,
     replace_pattern_version,
     replace_version_in_file,
@@ -1055,6 +1057,50 @@ def test_validate_csproj_kind() -> None:
     target.validate()
 
 
+def test_validate_mcpb_manifest_kind() -> None:
+    target = VersionTarget(path=Path("manifest.json"), kind="mcpb_manifest")
+    target.validate()
+
+
+def test_mcpb_manifest_target_writes_the_semver_spelling(tmp_path: Path) -> None:
+    """Issue #271 F29: only the top-level version moves, in the form the manifest needs."""
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        '{\n  "manifest_version": "0.3",\n  "name": "y",\n  "version": "1.18.0",\n'
+        '  "server": {"type": "uv", "version": "1.18.0"}\n}\n',
+        encoding="utf-8",
+    )
+    target = VersionTarget(path=manifest, kind="mcpb_manifest")
+    assert read_version_string(target) == "1.18.0"
+
+    preview = replace_version_in_file(target, "1.19.0rc1", dry_run=True)
+    assert preview == VersionWriteEvent(manifest, "1.19.0-rc.1", dry_run=True)
+    assert read_version_string(target) == "1.18.0"
+
+    replace_version_in_file(target, "1.19.0rc1", dry_run=False)
+
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    assert data["version"] == "1.19.0-rc.1"
+    assert data["manifest_version"] == "0.3"
+    assert data["server"]["version"] == "1.18.0"
+    with pytest.raises(RuntimeError, match="had no effect"):
+        replace_version_in_file(target, "1.19.0rc1", dry_run=False)
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("[]", "top-level object"),
+        ('{"name": "y"}', "Could not find top-level version"),
+        ('{"version": 1}', "must be a string"),
+    ],
+)
+def test_replace_mcpb_manifest_version_error_paths(text: str, message: str) -> None:
+    with pytest.raises(RuntimeError, match=message) as excinfo:
+        replace_mcpb_manifest_version(text, "1.2.3")
+    assert "manifest.json" in str(excinfo.value)
+
+
 def test_validate_mcp_server_json_kind() -> None:
     target = VersionTarget(path=Path("server.json"), kind="mcp_server_json")
     target.validate()
@@ -1064,11 +1110,12 @@ def test_regex_kinds_cover_all_regex_shaped_target_kinds() -> None:
     """Guard against #210: the two match blocks silently drifting apart.
 
     ``_REGEX_KINDS`` is the single source of truth for every regex-shaped
-    kind; it must cover exactly every valid kind except ``package_json`` and
-    ``mcp_server_json`` (JSON-shaped) and ``pattern`` (user-supplied, not in
+    kind; it must cover exactly every valid kind except the JSON-shaped ones
+    (``_JSON_KINDS``) and ``pattern`` (user-supplied, not in
     VALID_TARGET_KINDS).
     """
-    assert set(_REGEX_KINDS) == VALID_TARGET_KINDS - {"package_json", "mcp_server_json"}
+    assert _JSON_KINDS == {"package_json", "mcp_server_json", "mcpb_manifest"}
+    assert set(_REGEX_KINDS) == VALID_TARGET_KINDS - _JSON_KINDS
 
 
 # ---------------------------------------------------------------------------

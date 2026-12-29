@@ -1429,6 +1429,17 @@ digest (`@sha256:...`) is an error, because rrt could not move it.
 That error comes before the first write, also with `--dry-run`. With several groups,
 no group is bumped until the files of all of them can be updated.
 
+### `kind='mcpb_manifest'` targets
+
+Keeps the top-level `version` of an `.mcpb` bundle's `manifest.json` in step with the
+release, spelled as SemVer. The `manifest_version` field stays as it is.
+
+```toml
+[[tool.rrt.version_targets]]
+path = "manifest.json"
+kind = "mcpb_manifest"
+```
+
 ### `pin_target_missing`
 
 Controls what happens when a `[[tool.rrt.pin_targets]]` entry pattern
