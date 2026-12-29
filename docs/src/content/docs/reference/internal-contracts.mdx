@@ -143,12 +143,17 @@ As of Phase 5, `rrt_bump` (MCP) and `cmd_bump` (CLI) call the **same**
 pipeline stage functions from `commands/bump.py` per version group —
 `resolve_bump_target` → `apply_bump_files` → `update_changelog` →
 `refresh_bump_lockfile` / `refresh_bump_generated_assets` →
-`finalize_bump_git`. An MCP bump and a CLI bump of the same repo, same
+`BumpLocks.refresh` → `finalize_bump_git`. An MCP bump and a CLI bump of the same repo, same
 inputs, produce equivalent results: same files written, same changelog
 promotion, same lockfile refresh, same release branch + commit. This fixed
 the previous defect (D9) where MCP's bump only rewrote version-target files
 and silently skipped pins, changelog, lockfile, generated assets, and the
 git branch/commit step entirely.
+
+`BumpLocks` (`commands/_bump_locks.py`) keeps the docs, drift and artifacts
+locks current. `BumpLocks.measure` runs per group, after the base checkout and
+before the first write. `refresh` regenerates only locks that were current then.
+A lock that was already stale gets a warning with its fix command.
 
 Every bump knob carries the same name, values and default on both
 surfaces (decision D-4). The pre-release base is the first: `[tool.rrt]`
@@ -165,6 +170,14 @@ accept `semver`, `pep440` or `calver`, validated against
 group's config; unset there, the scheme is inferred from the primary target.
 An unknown value is a config error in `[tool.rrt]`, an argparse error on the
 CLI and `{"error": "scheme must be one of: ..."}` on MCP.
+
+The pin policy follows it too. `[tool.rrt]` `pin_policy` (or a pin target's own
+`policy`) is `final-only` by default, so a pre-release or dev bump leaves pins
+untouched. The CLI's `rrt bump --pin-sync` / `--no-pin-sync` and MCP's
+`rrt_bump(pin_sync=true)` / `rrt_bump(pin_sync=false)` override it for one run.
+Bump, `rrt release check`, `rrt_release_check` and `rrt release repair` find pins
+through `version.targets.find_pins` and decide through `pins_frozen`, so they
+agree on what a pin holds and whether it is stale.
 
 `rrt_publish_snapshot` (MCP) now requires **both** `dry_run=False` **and**
 `confirm=True` to force-push — if `confirm` is omitted or `False`, the call

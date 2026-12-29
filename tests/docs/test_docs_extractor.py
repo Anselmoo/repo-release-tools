@@ -1284,3 +1284,14 @@ class TestSourceOwnedAstScan:
         )
         names = [e.name for e in self.extract(tmp_path, source)]
         assert names.count("OK_DOC") == 1
+
+
+def test_extract_docs_from_dir_ignores_hidden_directories_only_below_root(tmp_path: Path) -> None:
+    """A checkout inside ``.worktrees/`` is scanned; a hidden folder inside it is not."""
+    root = tmp_path / ".worktrees" / "repo"
+    (root / "src" / ".cache").mkdir(parents=True)
+    (root / "src" / "mod.py").write_text('"""Seen."""\n', encoding="utf-8")
+    (root / "src" / ".cache" / "old.py").write_text('"""Hidden."""\n', encoding="utf-8")
+    config = DocsConfig(src_dir="src", extraction_mode="implicit")
+    entries = extract_docs_from_dir(root, config)
+    assert [entry.content for entry in entries] == ["Seen."]

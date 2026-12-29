@@ -6,10 +6,12 @@ from pathlib import Path
 
 import pytest
 
+from repo_release_tools import state
 from repo_release_tools.state import (
     LockReadError,
     _dict_to_toml,
     _toml_value,
+    artifact_inputs_hashes,
     artifacts_lock_is_current,
     artifacts_lock_path,
     build_artifacts_lock,
@@ -758,3 +760,35 @@ class TestArtifactsLockIsCurrentWithInputs:
         is_ok, msgs = artifacts_lock_is_current(lock_path, targets, tmp_path)
         assert not is_ok
         assert any("snapshot" in m.lower() or "input" in m.lower() for m in msgs)
+
+
+def test_artifact_inputs_hashes_follow_target_order_and_content(tmp_path: Path) -> None:
+    (tmp_path / "in.txt").write_text("one", encoding="utf-8")
+    targets = [{"path": "a"}, {"path": "b", "inputs": ["in.txt"]}, {"path": "c", "inputs": ["no"]}]
+    before = artifact_inputs_hashes(targets, tmp_path)
+    assert before[0] is None
+    assert before[1] is not None
+    assert before[2] is None
+    assert artifact_inputs_hashes(targets, tmp_path) == before
+    (tmp_path / "in.txt").write_text("two", encoding="utf-8")
+    after = artifact_inputs_hashes(targets, tmp_path)
+    assert after[1] != before[1]
+    assert (after[0], after[2]) == (None, None)
+
+
+def test_write_lock_keeps_the_old_file_when_the_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed write never leaves a truncated lock beside a release commit."""
+    lock = tmp_path / ".rrt" / "drift.lock.toml"
+    state.write_lock(lock, {"meta": {"rrt_version": "1"}})
+    before = lock.read_bytes()
+
+    def fail(*_args: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(state.os, "replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        state.write_lock(lock, {"meta": {"rrt_version": "2"}})
+    assert lock.read_bytes() == before
+    assert list(lock.parent.iterdir()) == [lock]

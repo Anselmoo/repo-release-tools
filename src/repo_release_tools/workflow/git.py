@@ -995,6 +995,15 @@ def untracked_paths(cwd: Path) -> list[str]:
     return [os.fsdecode(item) for item in _run_bytes(cmd, cwd, "ls-files").split(b"\0") if item]
 
 
+def is_ignored(cwd: Path, path: str) -> bool:
+    """Return whether ``git add`` would refuse *path* because an ignore rule covers it.
+
+    A tracked file is never ignored. Outside a work tree the answer is ``False``.
+    """
+    cmd = ["git", "check-ignore", "--quiet", "--", path]
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, check=False).returncode == 0
+
+
 def blob_bytes(cwd: Path, spec: str) -> bytes | None:
     """Return the content of the blob *spec* names, or ``None`` when there is none.
 

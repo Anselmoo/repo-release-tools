@@ -3801,6 +3801,71 @@ def test_load_pin_target_missing_valid() -> None:
     assert _load_pin_target_missing("warn") == "warn"
 
 
+# ---------------------------------------------------------------------------
+# pin_policy (issue #271 decision D-6)
+# ---------------------------------------------------------------------------
+
+
+def _load_pin_policy_config(
+    tmp_path: Path, *, top: str = "", pin: str = "", path: str = "a.md"
+) -> RrtConfig:
+    (tmp_path / "a.md").write_text("app@v1.0.0\n", encoding="utf-8")
+    (tmp_path / ".rrt.toml").write_text(
+        f"""\
+[tool.rrt]
+{top}
+
+[[tool.rrt.version_targets]]
+path = "package.json"
+kind = "package_json"
+
+[[tool.rrt.pin_targets]]
+path = "{path}"
+pattern = '(app@v)(\\d+\\.\\d+\\.\\d+)()'
+{pin}
+""",
+        encoding="utf-8",
+    )
+    return load_config(tmp_path)
+
+
+@pytest.mark.parametrize("path", ["a.md", "*.md"])
+@pytest.mark.parametrize(
+    ("top", "pin", "effective"),
+    [
+        ("", "", "final-only"),
+        ('pin_policy = "all"', "", "all"),
+        ('pin_policy = "final-only"', "", "final-only"),
+        ("", 'policy = "all"', "all"),
+        ('pin_policy = "all"', 'policy = "final-only"', "final-only"),
+    ],
+)
+def test_pin_policy_default_global_and_per_target(
+    tmp_path: Path, path: str, top: str, pin: str, effective: str
+) -> None:
+    config = _load_pin_policy_config(tmp_path, top=top, pin=pin, path=path)
+    (target,) = config.global_pin_targets
+    assert config.resolve_pin_policy(target) == effective
+    assert config.resolve_pin(target).policy == effective
+
+
+@pytest.mark.parametrize(
+    ("top", "pin", "message"),
+    [
+        ("pin_policy = 1", "", "pin_policy must be a string"),
+        ('pin_policy = "finals"', "", "pin_policy must be one of all, final-only, got 'finals'"),
+        ("", "policy = true", "pin_targets policy must be a string"),
+        ("", 'policy = "finals"', "pin_targets policy must be one of all, final-only, got"),
+        ("", 'policy = ""', "pin_targets policy must be one of all, final-only, got"),
+    ],
+)
+def test_pin_policy_rejects_invalid_values(
+    tmp_path: Path, top: str, pin: str, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _load_pin_policy_config(tmp_path, top=top, pin=pin)
+
+
 def test_artifact_target_validate_empty_path() -> None:
     from repo_release_tools.config.model import ArtifactTarget
 

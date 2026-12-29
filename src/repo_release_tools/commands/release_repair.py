@@ -24,6 +24,10 @@ A release branch can drift in two ways:
   stdout. With ``--yes`` it also rewrites the drifted files and creates a
   ``chore(release): repair v{ver}`` commit on the current branch.
 
+Both modes follow the pin policy. While the declared version is a pre-release,
+``final-only`` pins stay untouched, and pins at an older final release are not
+drift. A pin that is stale even then is reported, but only a final bump moves it.
+
 Both modes refuse to run when the working tree is dirty. Recreate mode also
 refuses by default when the branch is ahead of ``origin/<branch>`` (the
 caller must opt in with ``--force-allow-pushed`` because the recreate forces
@@ -55,7 +59,10 @@ from repo_release_tools.changelog import (
     insert_generated_section,
 )
 from repo_release_tools.commands._common import describe_config_load_error
-from repo_release_tools.commands._version_render import render_version_write_events
+from repo_release_tools.commands._version_render import (
+    render_kept_pins,
+    render_version_write_events,
+)
 from repo_release_tools.config import (
     PinTarget,
     RrtConfig,
@@ -67,11 +74,16 @@ from repo_release_tools.config import (
 )
 from repo_release_tools.ui import VerbosePrinter
 from repo_release_tools.version.targets import (
+    count_pins,
+    expected_pin,
+    find_pins,
+    find_stale_pin,
+    partition_pins,
+    pins_frozen,
     read_group_current_version,
     read_version_string,
     replace_all_versions_atomic,
     replace_pin_in_file,
-    search_pattern,
 )
 from repo_release_tools.workflow import git
 
@@ -89,13 +101,15 @@ class Drift:
 
     ``kind`` is a short identifier: ``"version_target"``, ``"pin_target"``,
     ``"changelog_missing_section"``, or ``"changelog_unreleased_dirty"``.
-    ``path`` is the file's path relative to the repo root.
+    ``path`` is the file's path relative to the repo root. ``fixable`` is False
+    for a stale pin that the pin policy forbids moving to the declared version.
     """
 
     kind: str
     path: str
     expected: str
     actual: str
+    fixable: bool = True
 
 
 @dataclass(frozen=True)
@@ -274,6 +288,9 @@ def _recreate(
 
     all_pins = _unique_pins(group, config)
     _rewrite_matching_pins(all_pins, declared_version, config)
+    _, kept_pins = partition_pins(all_pins, declared_version, config)
+    if kept_pins:
+        render_kept_pins(count_pins(kept_pins), declared_version, dry_run=False)
 
     base_changelog = (
         group.changelog_file.read_text(encoding="utf-8") if group.changelog_file.exists() else ""
@@ -370,8 +387,18 @@ def _verify_and_fix(
         )
         return 1
 
+    fixable = [d for d in drifts if d.fixable]
+    if len(fixable) < len(drifts):
+        p.warn(
+            f"{len(drifts) - len(fixable)} stale pin target(s) left as they are: "
+            f"{declared_version} is not a final release and the pin policy is "
+            '"final-only". The next final bump updates them.'
+        )
+        if not fixable:
+            return 1
+
     _apply_drift_fixes(
-        drifts=drifts,
+        drifts=fixable,
         config=config,
         group=group,
         declared_version=declared_version,
@@ -398,7 +425,7 @@ def _verify_and_fix(
     )
 
     p.ok(f"Done. Drift repaired on '{branch}' ({commit_msg!r}).")
-    return 0
+    return 0 if len(fixable) == len(drifts) else 1
 
 
 def _collect_drifts(
@@ -432,12 +459,18 @@ def _collect_drifts(
             drifts.append(Drift("pin_target", relative, declared_version, "<missing>"))
             continue
         text = pin.path.read_text(encoding="utf-8")
-        match = search_pattern(text, pin.pattern)
-        if match is None:
-            continue
-        actual = match.group(2)
-        if actual != declared_version:
-            drifts.append(Drift("pin_target", relative, declared_version, actual))
+        policy = config.resolve_pin_policy(pin)
+        stale = find_stale_pin(text, pin.pattern, declared_version, policy)
+        if stale is not None:
+            drifts.append(
+                Drift(
+                    "pin_target",
+                    relative,
+                    expected_pin(declared_version, policy),
+                    stale,
+                    fixable=not pins_frozen(declared_version, policy),
+                )
+            )
 
     changelog_rel = str(group.changelog_file.relative_to(root))
     # Drift is based on what's actually on disk, not the override source.
@@ -603,7 +636,7 @@ def _unique_pins(group: VersionGroup, config: RrtConfig) -> list[PinTarget]:
 
 
 def _rewrite_matching_pins(pins: list[PinTarget], declared_version: str, config: RrtConfig) -> None:
-    """Rewrite each pin target whose pattern actually matches.
+    """Rewrite each pin target whose policy allows it and whose pattern matches.
 
     Mirrors the no-match policy used by :func:`_collect_drifts`: a pin file
     that exists but does not match its configured pattern is treated as
@@ -612,11 +645,11 @@ def _rewrite_matching_pins(pins: list[PinTarget], declared_version: str, config:
     default ``pin_target_missing="error"`` policy, aborting the entire
     repair even though there is nothing to fix for that pin.
     """
-    for pin in pins:
+    to_update, _ = partition_pins(pins, declared_version, config)
+    for pin in to_update:
         if not pin.path.exists():
             continue
-        text = pin.path.read_text(encoding="utf-8")
-        if search_pattern(text, pin.pattern) is None:
+        if not find_pins(pin.path.read_text(encoding="utf-8"), pin.pattern):
             continue
         replace_pin_in_file(
             pin,

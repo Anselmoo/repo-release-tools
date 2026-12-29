@@ -29,6 +29,14 @@ generated_files = []
 # '-U']).
 lock_command = []
 
+# Which bumps move pin targets. 'final-only' (default): a pre-release or dev
+# bump leaves pins at the last final release; final, post and calendar
+# versions move them. 'all': every bump moves them. A pin_targets entry can
+# override it with its own policy. rrt bump --pin-sync / --no-pin-sync and the
+# MCP rrt_bump pin_sync parameter override both for one run.
+# one of: all, final-only
+pin_policy = "all"
+
 # Behavior when a pin target pattern has no match. Default: 'error'.
 # one of: error, warn
 pin_target_missing = "error"
@@ -304,8 +312,14 @@ generated = []
 # Path to the file containing the pin, relative to the project root.
 path = "..."
 
-# Regex with 3 capture groups: (prefix)(version)(suffix).
+# Regex with 3 capture groups: (prefix)(version)(suffix). With an empty suffix
+# group, the version suffix directly after the match (-rc.1, .dev2, +build.5)
+# is replaced too.
 pattern = "..."
+
+# Overrides the global pin_policy for this pin target ('final-only' or 'all').
+# one of: all, final-only
+policy = "all"
 
 # Tree-board settings read by `rrt tree board`.
 [tool.rrt.tree]

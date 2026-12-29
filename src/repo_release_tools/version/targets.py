@@ -7,13 +7,18 @@ import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from repo_release_tools.config import PinTarget, RrtConfig, VersionGroup, VersionTarget
+from repo_release_tools.config.model import PIN_POLICY_FINAL_ONLY
 from repo_release_tools.ui import GLYPHS, DryRunPrinter, VerbosePrinter
 from repo_release_tools.version import pep440
 from repo_release_tools.version.calver import CalVersion
 from repo_release_tools.version.scheme import infer_version_scheme
 from repo_release_tools.version.semver import Version
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 PEP621_PATTERN = re.compile(r'(?ms)(^\[project\]\s.*?^version\s*=\s*")([^"]+)(")')
 # Allows optional leading whitespace; uses a backreference (\2) to enforce matching
@@ -36,6 +41,29 @@ MAVEN_POM_PATTERN = re.compile(r"(<version>)([^<]+)(</version>)")
 GEMSPEC_VERSION_PATTERN = re.compile(r'(?m)^(\s*\w+\.version\s*=\s*)(["\'])([^"\']+)\2')
 # .NET .csproj: <Version>...</Version> tag.
 CSPROJ_VERSION_PATTERN = re.compile(r"(<Version>)([^<]+)(</Version>)")
+
+
+# Version suffixes that may follow a pin's captured X.Y.Z, in every spelling rrt
+# writes (SemVer, PEP 440, gem-like). Repetition absorbs the "-rc.2-rc.1" residue
+# that bumps before issue #271 left behind.
+_PIN_LABEL = r"(?:alpha|beta|rc|a|b|pre|dev|post)"
+_PIN_CHANNEL = r"(?:alpha|beta|rc)"
+_PIN_SUFFIX_RE = re.compile(
+    rf"""
+    (?:
+        -0\.dev\.\d+                          # -0.dev.1
+      | [-.]?{_PIN_LABEL}[-.]?\d+             # -rc.1, rc1, .dev2, .post1
+      | -{_PIN_CHANNEL}(?!\w)                 # -beta, but not in -beta-users
+        (?![-.](?!0\.dev\.\d | {_PIN_LABEL}[-.]?\d | {_PIN_CHANNEL}(?!\w))\w)
+      | \+[0-9a-z]+(?:[-.][0-9a-z]+)*         # +build.5
+    )+
+    (?![0-9a-z])                              # not in -a1b2c3, but in -rc.1_amd64
+    """,
+    re.VERBOSE | re.IGNORECASE | re.ASCII,
+)
+# A calendar version, which may carry a ".N" micro counter for same-day releases.
+_CALVER_CORE_RE = re.compile(r"\d{4}\.\d{1,2}(?:\.\d{1,2})?", re.ASCII)
+_CALVER_MICRO_RE = re.compile(r"(?:\.\d+)+(?!\w)", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -444,14 +472,13 @@ def replace_mcp_server_json_version(text: str, new_version: str) -> str:
     return updated
 
 
-def replace_pattern_version(text: str, pattern: str, new_version: str, *, count: int = 1) -> str:
-    """Replace a regex-based version, tolerating legacy TOML double escaping.
+def replace_pattern_version(text: str, pattern: str, new_version: str) -> str:
+    """Replace the first match of a regex-based version, tolerating legacy TOML escaping.
 
-    *count* defaults to 1 (replace only the first occurrence).  Pass ``count=0``
-    for unlimited replacements, i.e. all occurrences (used for pin-target substitutions).
+    Pin targets, which replace every match, go through :func:`replace_pins`.
     """
     for compiled in compile_pattern_variants(pattern):
-        updated, n = compiled.subn(rf"\g<1>{new_version}\g<3>", text, count=count)
+        updated, n = compiled.subn(rf"\g<1>{new_version}\g<3>", text, count=1)
         if n:
             return updated
     raise RuntimeError("Configured pattern did not match the target file")
@@ -507,6 +534,139 @@ def _detect_json_indent(text: str) -> int | str | None:
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class PinMatch:
+    """One pinned version found in a file: its full text and its span."""
+
+    version: str
+    start: int
+    end: int
+
+
+def _pin_version_end(match: re.Match[str]) -> int:
+    """Return where the version pinned at *match* really ends.
+
+    That is the end of group 2, unless group 3 is empty and directly follows it:
+    then the pattern says nothing about what comes next, and any version suffix
+    standing there belongs to the pinned version. A sentence dot (``v1.2.3.``), an
+    ordinary word (``v1.2.3-and``) and a suffix running on into more alphanumerics
+    (``v1.2.3-a1b2c3``) are never part of it.
+    """
+    end = match.end(2)
+    if match.span(3) != (end, end):
+        return end
+    if _CALVER_CORE_RE.fullmatch(match.group(2)) and (
+        micro := _CALVER_MICRO_RE.match(match.string, end)
+    ):
+        end = micro.end()
+    suffix = _PIN_SUFFIX_RE.match(match.string, end)
+    return suffix.end() if suffix else end
+
+
+def find_pins(text: str, pattern: str) -> list[PinMatch]:
+    """Return every version pinned in *text*, each with its full suffix.
+
+    Uses the first variant of *pattern* that matches (see
+    :func:`compile_pattern_variants`). A match inside the previous pin's suffix is
+    part of that pin and is skipped.
+    """
+    for compiled in compile_pattern_variants(pattern):
+        pins: list[PinMatch] = []
+        previous_end = 0
+        for match in compiled.finditer(text):
+            start = match.start(2)
+            if start < previous_end:
+                continue
+            previous_end = _pin_version_end(match)
+            pins.append(PinMatch(text[start:previous_end], start, previous_end))
+        if pins:
+            return pins
+    return []
+
+
+def replace_pins(text: str, pattern: str, new_version: str) -> str:
+    """Return *text* with every version found by :func:`find_pins` set to *new_version*."""
+    parts: list[str] = []
+    position = 0
+    for pin in find_pins(text, pattern):
+        parts += [text[position : pin.start], new_version]
+        position = pin.end
+    return "".join(parts) + text[position:]
+
+
+def pins_frozen(version: str, policy: str) -> bool:
+    """Return True when *policy* keeps pins where they are for *version*.
+
+    Only ``"final-only"`` freezes pins, and only for a pre-release or dev version.
+    Post releases count as final, and so does everything that does not parse as a
+    :class:`Version`, such as the zero-padded CalVer ``2026.05.15``.
+    """
+    if policy != PIN_POLICY_FINAL_ONLY:
+        return False
+    try:
+        return Version.parse(version).is_pre_release()
+    except ValueError:
+        return False
+
+
+def _is_final_before(pinned: str, version: str) -> bool:
+    """Return True when *pinned* is one clean final version older than *version*."""
+    try:
+        parsed = Version.parse(pinned)
+    except ValueError:
+        return False
+    return not parsed.is_pre_release() and parsed < Version.parse(version)
+
+
+def find_stale_pin(text: str, pattern: str, version: str, policy: str) -> str | None:
+    """Return the first version pinned in *text* that has drifted, or None.
+
+    A pin is current when its full version equals *version*. While *policy* freezes
+    pins (:func:`pins_frozen`), an older clean final release is current too; a
+    different pre-release, a newer final and a corrupted pin such as
+    ``1.19.0-rc.2-rc.1`` are drift.
+    """
+    frozen = pins_frozen(version, policy)
+    for pin in find_pins(text, pattern):
+        if pin.version != version and not (frozen and _is_final_before(pin.version, version)):
+            return pin.version
+    return None
+
+
+def expected_pin(version: str, policy: str) -> str:
+    """Return what a drift report names as the expected pin for *version*."""
+    return f"a final release before {version}" if pins_frozen(version, policy) else version
+
+
+def partition_pins(
+    pins: Iterable[PinTarget], version: str, config: RrtConfig
+) -> tuple[list[PinTarget], list[PinTarget]]:
+    """Split *pins*, deduplicated by path and pattern, into ``(to_update, kept)``.
+
+    *kept* holds the targets whose policy leaves them untouched for *version*.
+    """
+    to_update: list[PinTarget] = []
+    kept: list[PinTarget] = []
+    seen: set[tuple[Path, str]] = set()
+    for pin in pins:
+        key = (pin.path, pin.pattern)
+        if key in seen:
+            continue
+        seen.add(key)
+        frozen = pins_frozen(version, config.resolve_pin_policy(pin))
+        (kept if frozen else to_update).append(pin)
+    return to_update, kept
+
+
+def count_pins(pins: Iterable[PinTarget]) -> int:
+    """Count the versions pinned by *pins*; a missing file holds none."""
+    return sum(
+        len(find_pins(pin.path.read_text(encoding="utf-8"), pin.pattern))
+        for pin in pins
+        if pin.path.exists()
+    )
+
+
 def replace_pin_in_file(
     target: PinTarget,
     new_version: str,
@@ -514,7 +674,11 @@ def replace_pin_in_file(
     dry_run: bool,
     pin_target_missing: str = "error",
 ) -> None:
-    """Update a single doc/CI pin reference to ``new_version``.
+    """Update every pin that *target* matches in its file to ``new_version``.
+
+    Replaces the full pinned version, suffix and residue included (see
+    :func:`find_pins`). The file counts as up to date only when that changes
+    nothing. The pin policy is the caller's concern (:func:`partition_pins`).
 
     *pin_target_missing* controls what happens when the pattern does not match:
     - ``"warn"`` (legacy): print a warning and continue without error.
@@ -523,8 +687,7 @@ def replace_pin_in_file(
     path = target.path
     text = path.read_text(encoding="utf-8")
 
-    match = search_pattern(text, target.pattern)
-    if match is None:
+    if not find_pins(text, target.pattern):
         p = DryRunPrinter(dry_run=dry_run)
         if pin_target_missing == "warn":
             p.warn(f"Pin pattern did not match in {path} — skipping")
@@ -534,13 +697,11 @@ def replace_pin_in_file(
             'Set pin_target_missing = "warn" in [tool.rrt] to downgrade to a warning.'
         )
 
-    current = match.group(2)
-    if current == new_version:
+    updated = replace_pins(text, target.pattern, new_version)
+    if updated == text:
         p = DryRunPrinter(dry_run=dry_run)
         p.line(f"{path}  already at {new_version}", ok=None)
         return
-
-    updated = replace_pattern_version(text, target.pattern, new_version, count=0)
 
     if dry_run:
         p = DryRunPrinter(dry_run=True)

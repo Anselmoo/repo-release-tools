@@ -234,6 +234,15 @@ def build_changelog_section(
     return "\n".join(lines)
 
 
+def count_section_entries(section: str) -> int:
+    """Return the number of entries in a :func:`build_changelog_section` result.
+
+    Counts what was written, so commits that were filtered out (maintenance,
+    unparsable subjects) do not count. The "no notable changes" line is no entry.
+    """
+    return sum(line.startswith("- ") for line in section.split("\n"))
+
+
 # ---------------------------------------------------------------------------
 # [Unreleased] section helpers
 # ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from textwrap import dedent
 
@@ -26,6 +26,11 @@ VALID_PRERELEASE_BASES = frozenset(PRERELEASE_BASES)
 # Issue #259 T1.2: the grammar a version group's version follows. Mirrors
 # version.scheme.VERSION_SCHEMES so config, CLI (--scheme) and MCP (scheme) agree.
 VALID_VERSION_SCHEMES = frozenset(VERSION_SCHEMES)
+# Issue #271 decision D-6: whether a pre-release or dev bump moves pin targets.
+PIN_POLICY_FINAL_ONLY = "final-only"
+PIN_POLICY_ALL = "all"
+DEFAULT_PIN_POLICY = PIN_POLICY_FINAL_ONLY
+VALID_PIN_POLICIES = frozenset({PIN_POLICY_FINAL_ONLY, PIN_POLICY_ALL})
 
 # Well-known changelog filenames probed in order when autodetecting.
 CHANGELOG_CANDIDATES = (
@@ -266,24 +271,29 @@ class VersionTarget:
 class PinTarget:
     r"""A single doc/CI pin target updated by 'rrt bump'.
 
-    Unlike ``VersionTarget``, ``PinTarget`` is write-only — ``rrt bump``
-    always overwrites it unconditionally rather than reading it first. Use
-    it to keep version pins in documentation and CI configs (e.g.
-    ``@v1.2.3`` or ``rev: v1.2.3``) in sync with every release.
-    ``rrt release check`` does read pin targets, non-destructively: it
-    warns (without failing) when a pin's captured version has drifted from
-    the group's canonical version, so stale pins are visible before they
-    accumulate.
+    Use it to keep version pins in documentation and CI configs (e.g.
+    ``@v1.2.3`` or ``rev: v1.2.3``) in sync with releases. ``policy`` says
+    which releases: ``"final-only"`` leaves the pin untouched on a
+    pre-release or dev bump, ``"all"`` moves it on every bump, and ``None``
+    defers to the global ``pin_policy``.
+    ``rrt release check`` reads pin targets non-destructively: it warns
+    (without failing) when a pinned version has drifted from what the policy
+    expects, so stale pins are visible before they accumulate.
 
     The ``pattern`` must follow the 3-group convention used by
     ``VersionTarget`` custom patterns:
     - Group 1: constant prefix (e.g. ``(Anselmoo/repo-release-tools@v)``)
     - Group 2: bare semver being replaced (e.g. ``(\\d+\\.\\d+\\.\\d+)``)
     - Group 3: constant suffix (e.g. ``()``)
+
+    With an empty group 3, rrt also reads the version suffix that directly
+    follows group 2 (``-rc.1``, ``.dev2``, ``+build.5``), so a pattern that
+    captures only ``X.Y.Z`` still replaces the whole pinned version.
     """
 
     path: Path
     pattern: str
+    policy: str | None = None
 
     def validate(self) -> None:
         """Validate the pin target."""
@@ -295,6 +305,9 @@ class PinTarget:
             raise ValueError(
                 "pin_targets pattern must have exactly 3 capture groups (prefix, version, suffix)",
             )
+        if self.policy is not None and self.policy not in VALID_PIN_POLICIES:
+            allowed = ", ".join(sorted(VALID_PIN_POLICIES))
+            raise ValueError(f"pin_targets policy must be one of {allowed}, got {self.policy!r}")
 
 
 @dataclass(frozen=True)
@@ -1244,9 +1257,18 @@ class RrtConfig:
     artifact_targets: list[ArtifactTarget] = field(default_factory=list)
     field_targets: list[FieldTarget] = field(default_factory=list)
     pin_target_missing: str = "error"
+    pin_policy: str = DEFAULT_PIN_POLICY
     extra_commit_types: tuple[str, ...] = ()
     extra_section_map: dict[str, str] = field(default_factory=dict)
     types: TypeRegistry = field(default_factory=TypeRegistry)
+
+    def resolve_pin_policy(self, pin: PinTarget) -> str:
+        """Return *pin*'s own policy, or the global ``pin_policy`` when it has none."""
+        return pin.policy or self.pin_policy
+
+    def resolve_pin(self, pin: PinTarget) -> PinTarget:
+        """Return *pin* with its effective policy (:meth:`resolve_pin_policy`) filled in."""
+        return replace(pin, policy=self.resolve_pin_policy(pin))
 
     def resolve_group(self, name: str | None = None) -> VersionGroup:
         """Resolve a version group by name or default selection rules."""

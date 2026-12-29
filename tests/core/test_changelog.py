@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import pytest
+
 from repo_release_tools.changelog import (
+    ChangelogFormat,
     append_to_unreleased,
+    build_changelog_section,
+    count_section_entries,
     get_unreleased_entries,
     has_unreleased_section,
     insert_generated_section,
@@ -315,7 +320,6 @@ def test_insert_generated_section_after_empty_unreleased_with_title() -> None:
 # ---------------------------------------------------------------------------
 
 from repo_release_tools.changelog import (  # noqa: E402
-    ChangelogFormat,
     detect_changelog_format,
 )
 
@@ -494,8 +498,6 @@ def test_append_to_unreleased_rst_no_brackets_in_heading() -> None:
 # ---------------------------------------------------------------------------
 # build_changelog_section – RST
 # ---------------------------------------------------------------------------
-
-from repo_release_tools.changelog import build_changelog_section  # noqa: E402
 
 
 def test_build_changelog_section_rst_heading_format() -> None:
@@ -1011,3 +1013,11 @@ def test_clear_unreleased_section_rst_no_following_section() -> None:
     cleared = clear_unreleased_section(content, ChangelogFormat.RST)
     assert "stale" not in cleared
     assert "Unreleased\n----------" in cleared
+
+
+@pytest.mark.parametrize("fmt", list(ChangelogFormat))
+@pytest.mark.parametrize("count", [0, 1, 7])
+def test_count_section_entries_counts_written_entries(fmt: ChangelogFormat, count: int) -> None:
+    subjects = [f"feat(x): item {i} - with a dash" for i in range(count)] + ["chore: tidy", "wip"]
+    section = build_changelog_section("1.0.0", subjects, include_maintenance=False, fmt=fmt)
+    assert count_section_entries(section) == count

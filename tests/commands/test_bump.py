@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from repo_fixtures import init_git_repo, init_two_prefix_history
+from repo_fixtures import commit_as, init_git_repo, init_two_prefix_history
 
 from repo_release_tools import cli
 from repo_release_tools.commands.bump import (
@@ -4620,3 +4620,112 @@ def test_cmd_bump_explicit_downgrade_is_a_clean_error_and_force_allows_it(
 
     result = _run_cli(tmp_path, ["bump", "1.0.0", "--dry-run", "--force"])
     assert result == 0
+
+
+# ---------------------------------------------------------------------------
+# Announcing a generated changelog section (issue #253)
+# ---------------------------------------------------------------------------
+
+_EMPTY = "# Changelog\n\n## [Unreleased]\n\n"
+_ABSENT = "# Changelog\n\n## [1.0.0] - 2025-01-01\n\n- first\n"
+_FILLED = "# Changelog\n\n## [Unreleased]\n\n### Added\n- authored\n"
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    ("existing", "mode", "tag", "subjects", "maintenance", "expected"),
+    [
+        pytest.param(
+            _EMPTY,
+            "auto",
+            "v1.0.0",
+            ["feat: a", "fix: b", "chore: c", "no convention"],
+            False,
+            "2 entries from v1.0.0..HEAD; [Unreleased] was empty",
+            id="maintenance_and_unparsable_filtered",
+        ),
+        pytest.param(
+            _EMPTY,
+            "auto",
+            "v1.0.0",
+            ["feat: a", "fix: b", "chore: c"],
+            True,
+            "3 entries from v1.0.0..HEAD; [Unreleased] was empty",
+            id="maintenance_included",
+        ),
+        pytest.param(
+            _ABSENT,
+            "auto",
+            None,
+            ["feat: a"],
+            False,
+            "1 entry from all of HEAD, no earlier tag; no [Unreleased] section found",
+            id="one_entry_without_tag_or_section",
+        ),
+        pytest.param(
+            _EMPTY,
+            "auto",
+            "v1.0.0",
+            ["chore: c"],
+            False,
+            "0 entries from v1.0.0..HEAD; [Unreleased] was empty",
+            id="nothing_left_after_filtering",
+        ),
+        pytest.param(
+            _FILLED,
+            "generate",
+            "v1.0.0",
+            ["feat: a"],
+            False,
+            "1 entry from v1.0.0..HEAD; changelog mode is 'generate', [Unreleased] is not promoted",
+            id="generate_mode",
+        ),
+    ],
+)
+def test_update_changelog_announces_a_generated_section(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    existing: str,
+    mode: str,
+    tag: str | None,
+    subjects: list[str],
+    maintenance: bool,
+    expected: str,
+    dry_run: bool,
+) -> None:
+    init_git_repo(tmp_path)
+    commit_as(tmp_path, "chore: seed", tag=tag)
+    for subject in subjects:
+        commit_as(tmp_path, subject)
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text(existing, encoding="utf-8")
+
+    update_changelog(
+        _make_config(tmp_path, changelog),
+        "1.1.0",
+        include_maintenance=maintenance,
+        dry_run=dry_run,
+        changelog_mode=mode,
+    )
+
+    out = capsys.readouterr().out
+    if dry_run:
+        assert f"{GLYPHS.bullet.warning} would generate {expected}" in out
+        assert changelog.read_text(encoding="utf-8") == existing
+    else:
+        assert f"{GLYPHS.bullet.warning} {changelog} updated (generated {expected})" in out
+        section = changelog.read_text(encoding="utf-8").split("## [1.1.0]")[1].split("\n## ")[0]
+        assert section.count("\n- ") == int(expected.split()[0])
+
+
+def test_update_changelog_promoted_line_is_unchanged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text(_FILLED, encoding="utf-8")
+    update_changelog(
+        _make_config(tmp_path, changelog), "1.1.0", include_maintenance=False, dry_run=False
+    )
+    assert capsys.readouterr().out == (
+        f"{GLYPHS.bullet.ok} {changelog} updated (promoted [Unreleased] to [1.1.0])\n"
+    )

@@ -63,6 +63,7 @@ def register(mcp: FastMCP) -> None:
         group: str | None = None,
         base: str | None = None,
         scheme: str | None = None,
+        pin_sync: bool | None = None,
     ) -> list[BumpGroupResult] | dict[str, Any]:
         """Preview or apply a version bump — use instead of editing version strings by hand.
 
@@ -87,6 +88,10 @@ def register(mcp: FastMCP) -> None:
         group's ``version_scheme`` config; unset there, it is inferred from the
         primary target (calendar-shaped -> calver, pep621/python_version -> pep440,
         else semver).
+        pin_sync: true updates every pin target, false updates none. Same as the CLI's
+        ``rrt bump --pin-sync`` / ``--no-pin-sync``. Omit it to follow the ``pin_policy``
+        config: by default pins move on final releases only, so an alpha/beta/rc bump
+        leaves them untouched and out of `changed_paths`.
 
         Runs the SAME pipeline as the ``rrt bump`` CLI command (preflight, version
         targets, pin targets, changelog promotion/generation, lockfile and generated-asset
@@ -132,7 +137,8 @@ def register(mcp: FastMCP) -> None:
                 no_commit=False,
                 no_verify=False,
                 no_changelog=False,
-                no_pin_sync=False,
+                no_pin_sync=pin_sync is False,
+                pin_sync=pin_sync is True,
                 no_update=False,
                 include_maintenance=False,
                 changelog_mode=None,
@@ -168,8 +174,12 @@ def register(mcp: FastMCP) -> None:
                         "choose a different version."
                     )
 
+                pin_group, pin_config = bump_cmd.apply_pin_override(
+                    target_group, config, group_opts
+                )
+                locks = bump_cmd.BumpLocks.measure(config, root)
                 changed_paths = bump_cmd.apply_bump_files(
-                    target_group, new, config, dry_run=dry_run
+                    pin_group, new, pin_config, dry_run=dry_run
                 )
 
                 effective_changelog_mode = bump_cmd.resolve_changelog_mode(target_group, None)
@@ -195,6 +205,10 @@ def register(mcp: FastMCP) -> None:
                     raise RuntimeError(
                         f"Generated asset refresh failed for group {target_group.name!r}."
                     )
+
+                changed_paths += locks.refresh(
+                    target_group, changed_paths, changelog=True, dry_run=dry_run
+                )
 
                 bump_cmd.finalize_bump_git(
                     target_group,
