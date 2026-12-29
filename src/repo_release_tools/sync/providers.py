@@ -5,12 +5,19 @@ Supported providers: pypi, npm, nuget, crates, packagist.
 
 from __future__ import annotations
 
-import json
-import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Literal
 
-from repo_release_tools.sync.pypi import fetch_pypi_versions
+from repo_release_tools.sync._http import FetchError, fetch_json, quote_path_segment
+from repo_release_tools.sync.pypi import (
+    PYPI_JSON_URL,
+    TESTPYPI_JSON_URL,
+    fetch_pypi_releases,
+    fetch_pypi_versions,
+)
 
 # ---------------------------------------------------------------------------
 # Public constants
@@ -20,21 +27,25 @@ USER_AGENT = "repo-release-tools (+https://github.com/Anselmoo/repo-release-tool
 
 PROVIDERS: frozenset[str] = frozenset({"pypi", "npm", "nuget", "crates", "packagist"})
 
-# ---------------------------------------------------------------------------
-# Shared HTTP helper
-# ---------------------------------------------------------------------------
+PYPI_INDEXES: dict[str, str] = {"pypi": PYPI_JSON_URL, "testpypi": TESTPYPI_JSON_URL}
+
+LookupStatus = Literal["ok", "package-missing", "unreachable"]
 
 
-def _fetch_json(
-    url: str, *, timeout: int = 10, headers: dict[str, str] | None = None
-) -> object | None:
-    """GET *url* and return parsed JSON, or None on any network/decode error."""
-    req = urllib.request.Request(url, headers=headers or {})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:  # noqa: S310
-            return json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, json.JSONDecodeError, OSError):
-        return None
+@dataclass(frozen=True)
+class RegistryLookup:
+    """The answer of a registry about one package.
+
+    Attributes:
+        status: ``ok`` when the registry listed the versions, ``package-missing``
+            when it answered HTTP 404, ``unreachable`` for every other outcome.
+        versions: Published versions in the registry's own spelling.
+        detail: Why the status is not ``ok``; empty otherwise.
+    """
+
+    status: LookupStatus
+    versions: tuple[str, ...] = ()
+    detail: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -57,14 +68,14 @@ def _quote_npm_package(package: str) -> str:
 
 
 def _fetch_npm_versions(package: str, *, timeout: int = 10) -> list[str]:
-    """Return all versions of *package* from the npm registry."""
+    """Return all versions of *package* from the npm registry; FetchError without an answer."""
     url = f"https://registry.npmjs.org/{_quote_npm_package(package)}"
-    data = _fetch_json(url, timeout=timeout)
+    data = fetch_json(urllib.request.Request(url), timeout=timeout)
     if not isinstance(data, dict):
-        return []
+        raise FetchError("unexpected answer")
     versions = data.get("versions")
     if not isinstance(versions, dict):
-        return []
+        raise FetchError("unexpected answer without 'versions'")
     return [str(k) for k in versions]
 
 
@@ -74,24 +85,25 @@ def _fetch_nuget_versions(package: str, *, timeout: int = 10) -> list[str]:
         "https://api.nuget.org/v3-flatcontainer/"
         f"{urllib.parse.quote(package.lower(), safe='')}/index.json"
     )
-    data = _fetch_json(url, timeout=timeout)
+    data = fetch_json(urllib.request.Request(url), timeout=timeout)
     if not isinstance(data, dict):
-        return []
+        raise FetchError("unexpected answer")
     versions = data.get("versions")
     if not isinstance(versions, list):
-        return []
+        raise FetchError("unexpected answer without 'versions'")
     return [str(v) for v in versions]
 
 
 def _fetch_crates_versions(package: str, *, timeout: int = 10) -> list[str]:
     """Return all versions of *package* from crates.io (requires User-Agent)."""
     url = f"https://crates.io/api/v1/crates/{urllib.parse.quote(package, safe='')}/versions"
-    data = _fetch_json(url, timeout=timeout, headers={"User-Agent": USER_AGENT})
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    data = fetch_json(request, timeout=timeout)
     if not isinstance(data, dict):
-        return []
+        raise FetchError("unexpected answer")
     versions = data.get("versions")
     if not isinstance(versions, list):
-        return []
+        raise FetchError("unexpected answer without 'versions'")
     result: list[str] = []
     for v in versions:
         if isinstance(v, dict):
@@ -111,43 +123,71 @@ def _quote_vendor_name_package(package: str) -> str:
     """
     vendor, sep, name = package.partition("/")
     if not sep:
-        return _quote_packagist_segment(package)
-    return f"{_quote_packagist_segment(vendor)}/{_quote_packagist_segment(name)}"
-
-
-def _quote_packagist_segment(segment: str) -> str:
-    """Percent-encode one Packagist path segment, closing the dot-segment gap.
-
-    ``.`` is an RFC 3986 unreserved character, so ``quote()`` never encodes
-    it — a segment that is *exactly* ``.`` or ``..`` would otherwise survive
-    as a literal dot-segment that a downstream proxy could remove via
-    RFC 3986 §5.2.4 normalization, escaping the intended ``/packages/``
-    prefix (CWE-22).
-    """
-    quoted = urllib.parse.quote(segment, safe="")
-    if quoted in (".", ".."):
-        quoted = quoted.replace(".", "%2E")
-    return quoted
+        return quote_path_segment(package)
+    return f"{quote_path_segment(vendor)}/{quote_path_segment(name)}"
 
 
 def _fetch_packagist_versions(package: str, *, timeout: int = 10) -> list[str]:
     """Return all versions of *package* from Packagist (vendor/name format)."""
     url = f"https://packagist.org/packages/{_quote_vendor_name_package(package)}.json"
-    data = _fetch_json(url, timeout=timeout)
+    data = fetch_json(urllib.request.Request(url), timeout=timeout)
     if not isinstance(data, dict):
-        return []
+        raise FetchError("unexpected answer")
     pkg = data.get("package")
     if not isinstance(pkg, dict):
-        return []
+        raise FetchError("unexpected answer without 'package'")
     versions = pkg.get("versions")
     if not isinstance(versions, dict):
-        return []
+        raise FetchError("unexpected answer without 'versions'")
     return [str(k) for k in versions]
 
 
 # ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
+
+
+_FETCHERS: dict[str, Callable[..., list[str]]] = {
+    "npm": _fetch_npm_versions,
+    "nuget": _fetch_nuget_versions,
+    "crates": _fetch_crates_versions,
+    "packagist": _fetch_packagist_versions,
+}
+
+
+def _published_pypi_versions(package: str, index: str, *, timeout: int) -> list[str]:
+    """Return the versions of *package* that hold at least one file on *index*."""
+    releases = fetch_pypi_releases(package, json_url=PYPI_INDEXES[index], timeout=timeout)
+    return [version for version, files in releases.items() if files]
+
+
+def lookup_versions(
+    package: str, provider: str = "pypi", *, index: str = "pypi", timeout: int = 10
+) -> RegistryLookup:
+    """Ask *provider* which versions of *package* are published.
+
+    Unlike :func:`fetch_versions`, a failed request is not an empty result. A PyPI
+    release whose file list is empty is left out, because nothing can be installed.
+
+    Args:
+        package: Package name in the provider's own form.
+        provider: One of :data:`PROVIDERS`.
+        index: Key of :data:`PYPI_INDEXES`; only read for ``pypi``.
+        timeout: Socket timeout in seconds.
+
+    Raises:
+        ValueError: For an unknown *provider*.
+    """
+    if provider not in PROVIDERS:
+        raise ValueError(f"unknown registry {provider!r}")
+    try:
+        if provider == "pypi":
+            versions = _published_pypi_versions(package, index, timeout=timeout)
+        else:
+            versions = _FETCHERS[provider](package, timeout=timeout)
+    except FetchError as exc:
+        return RegistryLookup("package-missing" if exc.missing else "unreachable", (), str(exc))
+    return RegistryLookup("ok", tuple(versions))
 
 
 def fetch_versions(package: str, provider: str = "pypi", *, timeout: int = 10) -> list[str]:
@@ -158,12 +198,6 @@ def fetch_versions(package: str, provider: str = "pypi", *, timeout: int = 10) -
     """
     if provider == "pypi":
         return fetch_pypi_versions(package, timeout=timeout)
-    if provider == "npm":
-        return _fetch_npm_versions(package, timeout=timeout)
-    if provider == "nuget":
-        return _fetch_nuget_versions(package, timeout=timeout)
-    if provider == "crates":
-        return _fetch_crates_versions(package, timeout=timeout)
-    if provider == "packagist":
-        return _fetch_packagist_versions(package, timeout=timeout)
-    return []
+    if provider not in PROVIDERS:
+        return []
+    return list(lookup_versions(package, provider, timeout=timeout).versions)
