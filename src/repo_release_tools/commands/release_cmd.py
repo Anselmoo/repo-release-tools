@@ -72,6 +72,7 @@ from repo_release_tools.commands._common import describe_config_load_error
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.commands.release_notes import register_subcommand as _register_notes
 from repo_release_tools.commands.release_repair import register_subcommand as _register_repair
+from repo_release_tools.commands.release_verify import register_subcommand as _register_verify
 from repo_release_tools.config import (
     PinTarget,
     RrtConfig,
@@ -426,3 +427,4 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
 
     _register_notes(release_subparsers)
     _register_repair(release_subparsers)
+    _register_verify(release_subparsers)
