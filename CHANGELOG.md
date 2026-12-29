@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Added
+- **bump**: follow pin_policy and add --pin-sync
+- **pins**: add the pin_policy config key
+
+### Fixed
+- close review findings on pins, locks and image tags
+- **bump**: keep the .rrt locks current across a bump
+- **bump**: announce when a changelog section is generated
+- **mcp**: survive a process that exits at the rrt_init_run timeout
+- **pins**: replace the full pinned version including its suffix
+
 ## [2.0.0] - 2026-12-11
 ### Breaking Changes
 - **tree**: `.rrt/tree.lock.toml` uses schema 2: git-tracked leaf paths only, hash-ordered, no timestamps or totals. rrt 1.x cannot read it, so every clone and CI job needs rrt 2.0
