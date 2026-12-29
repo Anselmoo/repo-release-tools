@@ -352,6 +352,28 @@ def _validate_bump(
     validate_bump_writes(pin_group, str(new), pin_config)
 
 
+def _validate_on_base(targets: Sequence[BumpTarget], config: RrtConfig, opts: Options) -> None:
+    """Run :func:`_validate_bump` for every target on the files the bump will edit.
+
+    With ``--base-branch`` those are the files of that branch, so a live run checks it
+    out for the duration of the check. The caller stays on the branch it was on. A dry
+    run never switches branches and checks the current files.
+
+    Raises:
+        RuntimeError: When a target cannot be updated or a checkout fails.
+    """
+    root, base = config.root, opts.base_branch
+    switches = not opts.dry_run and base is not None and base != git.current_branch(root)
+    if switches and base is not None:
+        git.run(["git", "checkout", base], root, dry_run=False, label="git checkout base")
+    try:
+        for target in targets:
+            _validate_bump(target.group, target.new, config, opts)
+    finally:
+        if switches:
+            git.run(["git", "checkout", "-"], root, dry_run=False, label="git checkout back")
+
+
 def _is_downgrade_or_equal(current: Version | CalVersion, new: Version | CalVersion | str) -> bool:
     """Return True when *new* is not strictly newer than *current* (RRT-VER-1 I5).
 
@@ -986,13 +1008,13 @@ def _cmd_bump_batch(
                 )
                 return 1
 
-        try:
-            _validate_bump(target.group, target.new, config, opts)
-        except RuntimeError as exc:
-            VerbosePrinter(verbose=verbose).line(str(exc), ok=False, stream=sys.stderr)
-            return 1
-
         validated.append((target, branch_name))
+
+    try:
+        _validate_on_base([target for target, _ in validated], config, opts)
+    except RuntimeError as exc:
+        VerbosePrinter(verbose=verbose).line(str(exc), ok=False, stream=sys.stderr)
+        return 1
 
     # --- Phase 2: apply every group ---------------------------------------------
     pr = DryRunPrinter(opts.dry_run, verbose=verbose)
@@ -1148,7 +1170,7 @@ def cmd_bump(args: argparse.Namespace) -> int:
     branch_exists = False
     try:
         run_preflight(config, dry_run=opts.dry_run, group=group)
-        _validate_bump(group, new, config, opts)
+        _validate_on_base([target], config, opts)
     except RuntimeError as exc:
         p = VerbosePrinter(verbose=verbose)
         p.line(str(exc), ok=False, stream=sys.stderr)

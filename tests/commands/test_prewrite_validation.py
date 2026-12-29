@@ -224,3 +224,41 @@ def test_bump_refuses_before_it_switches_to_the_base_branch(repo: Path) -> None:
     _git(repo, "branch", "develop")
     assert _rrt(["bump", "patch", "--group", "server", "--base-branch", "develop"]) == 1
     assert _git(repo, "branch", "--show-current") == "main"
+
+
+def _bump_state(root: Path) -> tuple[str, str, str]:
+    """Return the current branch, its files' status and all branch names."""
+    return (
+        _git(root, "branch", "--show-current"),
+        _git(root, "status", "--porcelain"),
+        _git(root, "branch", "--format=%(refname:short)"),
+    )
+
+
+@pytest.mark.parametrize("group", ["server", "app,server"])
+def test_bump_checks_the_files_of_the_base_branch(
+    repo: Path, capsys: pytest.CaptureFixture[str], group: str
+) -> None:
+    """A good file here does not hide the bad one that the bump would edit on the base."""
+    _git(repo, "checkout", "-q", "-b", "feat/x")
+    _write_server_json(repo / "server.json", tag="1.0.0")
+    _commit_all(repo, "fix: tag")
+    before = _bump_state(repo)
+
+    assert _rrt(["bump", "patch", "--group", group, "--base-branch", "main"]) == 1
+
+    assert "found tag 'latest'" in capsys.readouterr().err
+    assert _bump_state(repo) == before
+
+
+def test_bump_ignores_a_bad_file_that_the_base_branch_does_not_have(repo: Path) -> None:
+    _write_server_json(repo / "server.json", tag="1.0.0")
+    _commit_all(repo, "fix: tag")
+    _git(repo, "checkout", "-q", "-b", "feat/x")
+    _write_server_json(repo / "server.json", tag="latest")
+    _commit_all(repo, "chore: break")
+
+    argv = ["bump", "patch", "--group", "server", "--base-branch", "main", "--no-changelog"]
+    assert _rrt(argv) == 0
+
+    assert "ghcr.io/x/y:1.0.1" in (repo / "server.json").read_text(encoding="utf-8")
