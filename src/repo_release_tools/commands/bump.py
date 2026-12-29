@@ -96,6 +96,9 @@ The changelog update logic supports three modes:
 When an empty ``[Unreleased]`` placeholder exists, generated content is kept
 below it so the placeholder stays at the top of the file.
 
+Generated entries are commit subjects that nobody has reviewed. The command
+therefore prints a warning with the entry count, the commit range and the reason.
+
 ## Safety notes
 
 * The working tree must be clean unless ``--dry-run`` is used.
@@ -133,7 +136,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from repo_release_tools.changelog import (
+    ChangelogFormat,
     build_changelog_section,
+    count_section_entries,
     detect_changelog_format,
     get_unreleased_entries,
     has_unreleased_section,
@@ -673,6 +678,21 @@ def git_log_since_latest_tag(
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
+def describe_commit_range(root: Path, tag_prefix: str = DEFAULT_TAG_PREFIX) -> str:
+    """Name the commits :func:`git_log_since_latest_tag` reads, for the user."""
+    latest = git.latest_tag(root, tag_prefix)
+    return f"{latest}..HEAD" if latest else "all of HEAD, no earlier tag"
+
+
+def _generated_reason(existing: str, fmt: ChangelogFormat, changelog_mode: str) -> str:
+    """Say why a changelog section is generated instead of promoted."""
+    if changelog_mode == "generate":
+        return "changelog mode is 'generate', [Unreleased] is not promoted"
+    if has_unreleased_section(existing, fmt):
+        return "[Unreleased] was empty"
+    return "no [Unreleased] section found"
+
+
 def update_changelog(
     config: RrtConfig,
     version: str,
@@ -705,6 +725,9 @@ def update_changelog(
     after a previous release), the generated section is inserted *after* that
     placeholder so it stays at the top.  When no ``[Unreleased]`` section is
     present at all, a fresh empty placeholder is prepended (health-mode).
+
+    A generated section is unreviewed text, so it is announced as a warning
+    that names the entry count, the commit range and the reason (issue #253).
 
     The changelog format (Markdown vs. RST/plain-text underline notation) is
     inferred automatically from the file extension.
@@ -769,10 +792,17 @@ def update_changelog(
     # insert_generated_section handles both an empty [Unreleased] placeholder
     # (inserts after it) and a missing [Unreleased] section (health-mode prepend).
     section_text = insert_generated_section(existing, section, fmt)
+    count = count_section_entries(section)
+    origin = (
+        f"{count} {'entry' if count == 1 else 'entries'} from "
+        f"{describe_commit_range(config.root, tag_prefix)}; "
+        f"{_generated_reason(existing, fmt, changelog_mode)}"
+    )
 
     if dry_run:
         p = DryRunPrinter(True)
         p.would_write(str(path), "prepend generated entries")
+        p.warn(f"would generate {origin}")
         for line in section_text.splitlines()[:PREVIEW_LINES]:
             p.line(f"    > {line}")
         if len(section_text.splitlines()) > PREVIEW_LINES:
@@ -781,7 +811,7 @@ def update_changelog(
 
     path.write_text(section_text, encoding="utf-8")
     p = VerbosePrinter()
-    p.ok(f"{path} updated")
+    p.warn(f"{path} updated (generated {origin})")
 
 
 @dataclass(frozen=True)

@@ -181,6 +181,9 @@ The changelog update logic supports three modes:
 When an empty ``[Unreleased]`` placeholder exists, generated content is kept
 below it so the placeholder stays at the top of the file.
 
+Generated entries are commit subjects that nobody has reviewed. The command
+therefore prints a warning with the entry count, the commit range and the reason.
+
 ### Safety notes
 
 * The working tree must be clean unless ``--dry-run`` is used.
