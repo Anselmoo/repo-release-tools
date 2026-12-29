@@ -86,6 +86,13 @@ def test_found_in_the_registry_spelling(tmp_path: Path, monkeypatch: pytest.Monk
     assert result.message == "demo 1.4.0-rc.1 is on TestPyPI as 1.4.0rc1"
 
 
+def test_another_registry_has_no_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _answers(monkeypatch, RegistryLookup("ok", ("1.4.0-rc.1",)))
+    result = verify_release(_repo(tmp_path), registry="npm", package="@s/demo")
+    assert (result.registry, result.index_url) == ("npm", None)
+    assert result.message == "@s/demo 1.4.0rc1 is on npm as 1.4.0-rc.1"
+
+
 @pytest.mark.parametrize(
     ("answer", "status", "message"),
     [
