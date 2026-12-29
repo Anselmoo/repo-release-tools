@@ -437,6 +437,26 @@ class PublishTarget:
 
 
 @dataclass(frozen=True)
+class ReleaseConfig:
+    """Release settings under ``[tool.rrt.release]``, per version group.
+
+    Read by ``rrt release verify`` and ``rrt release preflight``. Unlike
+    ``[tool.rrt.upstream]``, which names a foreign package that rrt mirrors, it names
+    the package this repository publishes.
+
+    Attributes:
+        registry: Registry the group publishes to; ``None`` infers it from the
+            primary version target.
+        package: Name on that registry; ``None`` infers it the same way.
+        watch_workflows: Workflow file names whose latest runs must be healthy.
+    """
+
+    registry: str | None = None
+    package: str | None = None
+    watch_workflows: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class VersionGroup:
     """A coordinated release unit inside a repository."""
 
@@ -458,6 +478,7 @@ class VersionGroup:
     upstream_package: str | None = None
     upstream_provider: str = "pypi"
     upstream_commit_message: str = "Mirror: {version}"
+    release: ReleaseConfig = field(default_factory=ReleaseConfig)
 
     def primary_target(self) -> VersionTarget:
         """Return the target used as the canonical version source."""

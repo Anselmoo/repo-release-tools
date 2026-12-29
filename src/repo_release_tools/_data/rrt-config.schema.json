@@ -249,6 +249,16 @@
       },
       "additionalProperties": false
     },
+    "release": {
+      "type": "object",
+      "description": "Where this repository publishes, read by `rrt release verify` and `rrt release preflight`. A version_groups entry overrides each key. With several version groups, set `package` per group.",
+      "properties": {
+        "registry": { "type": "string", "enum": ["pypi", "npm", "nuget", "crates", "packagist"], "description": "Registry the release is published to. Unset, it is inferred from the primary version target: pyproject.toml gives pypi, package.json npm and Cargo.toml crates." },
+        "package": { "type": "string", "description": "Package name on that registry (vendor/name for packagist). Unset, it is the name in the primary version target." },
+        "watch_workflows": { "type": "array", "items": { "type": "string" }, "default": [], "description": "GitHub workflow file names whose latest completed runs on the default branch `rrt release preflight` checks (e.g. ['release-drafter.yml'])." }
+      },
+      "additionalProperties": false
+    },
     "version_groups": {
       "type": "array",
       "description": "Named release units for monorepo or multi-component projects.",
@@ -325,6 +335,9 @@
           },
           "upstream": {
             "$ref": "#/properties/upstream"
+          },
+          "release": {
+            "$ref": "#/properties/release"
           }
         }
       }

@@ -73,6 +73,7 @@ from .model import (
     MissingRrtConfigError,
     PinTarget,
     PublishTarget,
+    ReleaseConfig,
     RrtConfig,
     SharedBlock,
     TopicPageEntry,
@@ -82,6 +83,7 @@ from .model import (
     find_changelog_file,
     is_missing_tool_rrt_error,
 )
+from .release_config import _load_release_config
 
 
 def load_config(root: Path) -> RrtConfig:
@@ -797,6 +799,7 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
     extra_commit_types = _load_extra_commit_types(raw.get("extra_commit_types", []))
     extra_section_map = _load_extra_section_map(raw.get("extra_section_map", {}))
 
+    global_release = _load_release_config(raw.get("release"))
     group_defaults: dict[str, object] = {
         "release_branch": raw.get("release_branch", DEFAULT_RELEASE_BRANCH),
         "changelog_file": raw.get("changelog_file", DEFAULT_CHANGELOG),
@@ -809,6 +812,7 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
         "lock_command": raw.get("lock_command", _default_lock_command(config_file)),
         "generated_files": raw.get("generated_files", _default_generated_files(config_file)),
         "generated_assets": raw.get("generated_assets", []),
+        "release": global_release,
     }
 
     if raw_groups is None:
@@ -825,6 +829,11 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
     else:
         if not isinstance(raw_groups, list):
             raise ValueError("tool.rrt.version_groups must be an array of tables")
+        if len(raw_groups) > 1 and global_release.package is not None:
+            raise ValueError(
+                "tool.rrt.release.package must be set per version group "
+                "([tool.rrt.version_groups.release]) when several groups are configured"
+            )
         version_groups = []
         seen_names: set[str] = set()
         for item in raw_groups:
@@ -1687,6 +1696,9 @@ def _load_version_group(
         upstream_package=upstream_package,
         upstream_provider=upstream_provider,
         upstream_commit_message=upstream_commit_message,
+        release=_load_release_config(
+            raw_group.get("release"), defaults=cast("ReleaseConfig", defaults["release"])
+        ),
     )
 
 
