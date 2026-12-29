@@ -30,6 +30,7 @@ from .model import (
     DEFAULT_CHANGELOG_WORKFLOW,
     DEFAULT_INIT_CONFIG,
     DEFAULT_LOCK_COMMAND,
+    DEFAULT_PIN_POLICY,
     DEFAULT_PRERELEASE_BASE,
     DEFAULT_RELEASE_BRANCH,
     DEFAULT_TAG_PREFIX,
@@ -40,6 +41,7 @@ from .model import (
     RUST_TOOL_RRT_EXAMPLE,
     VALID_CHANGELOG_WORKFLOWS,
     VALID_CI_FORMATS,
+    VALID_PIN_POLICIES,
     VALID_PIN_TARGET_MISSING,
     VALID_PRERELEASE_BASES,
     VALID_TARGET_KINDS,
@@ -871,6 +873,7 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
         artifact_targets=_load_artifact_targets(raw.get("artifact_targets", [])),
         field_targets=_load_field_targets(raw.get("field_targets", [])),
         pin_target_missing=_load_pin_target_missing(raw.get("pin_target_missing")),
+        pin_policy=_load_pin_policy(raw.get("pin_policy")),
         primary_remote=_load_primary_remote(raw.get("primary_remote")),
         extra_commit_types=extra_commit_types,
         extra_section_map=extra_section_map,
@@ -1162,6 +1165,18 @@ def _load_pin_target_missing(value: object) -> str:
     return value
 
 
+def _load_pin_policy(value: object) -> str:
+    """Parse and validate the global ``pin_policy`` setting (issue #271 decision D-6)."""
+    if value is None:
+        return DEFAULT_PIN_POLICY
+    if not isinstance(value, str):
+        raise ValueError("pin_policy must be a string")
+    if value not in VALID_PIN_POLICIES:
+        allowed = ", ".join(sorted(VALID_PIN_POLICIES))
+        raise ValueError(f"pin_policy must be one of {allowed}, got {value!r}")
+    return value
+
+
 def _load_primary_remote(value: object) -> str:
     """Parse and validate the primary_remote setting."""
     if value is None:
@@ -1235,6 +1250,7 @@ def _opt_str_field(key: str, message: str) -> FieldSpec:
 _PIN_TARGET_FIELDS = [
     _str_field("path", "Each pin_targets entry must have a non-empty 'path' string"),
     _str_field("pattern", "Each pin_targets entry must have a non-empty 'pattern' string"),
+    _opt_str_field("policy", "pin_targets policy must be a string"),
 ]
 
 
@@ -1257,6 +1273,7 @@ def _load_pin_targets(root: Path, raw_pins: object) -> list[PinTarget]:
         fields = _walk_fields(typed_item, _PIN_TARGET_FIELDS)
         raw_path = cast("str", fields["path"])
         raw_pattern = cast("str", fields["pattern"])
+        policy = cast("str | None", fields["policy"])
 
         # Reject absolute paths early — pin targets must be repository-local
         # relative paths so downstream code can safely call ``relative_to(root)``.
@@ -1281,7 +1298,7 @@ def _load_pin_targets(root: Path, raw_pins: object) -> list[PinTarget]:
                     raise ValueError(
                         f"pin_targets path glob {raw_path!r} resolved to {matched_resolved} which is outside repository root {root_resolved}",
                     )
-                pin = PinTarget(path=matched_resolved, pattern=raw_pattern)
+                pin = PinTarget(path=matched_resolved, pattern=raw_pattern, policy=policy)
                 pin.validate()
                 pins.append(pin)
             continue
@@ -1295,7 +1312,7 @@ def _load_pin_targets(root: Path, raw_pins: object) -> list[PinTarget]:
             raise ValueError(
                 f"pin_targets path {raw_path!r} resolves to {candidate_resolved} which is outside repository root {root_resolved}",
             )
-        pin = PinTarget(path=candidate_resolved, pattern=raw_pattern)
+        pin = PinTarget(path=candidate_resolved, pattern=raw_pattern, policy=policy)
         pin.validate()
         pins.append(pin)
     return pins

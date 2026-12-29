@@ -445,3 +445,15 @@ def test_schema_accepts_tree_table() -> None:
     assert tree["properties"]["board_strict"]["default"] is False
     parsed = tomllib.loads(render_reference_toml(schema))["tool"]["rrt"]["tree"]
     assert parsed == {"gates": [], "board_strict": False}
+
+
+def test_real_schema_documents_pin_policy_like_the_config_model() -> None:
+    """pin_policy (decision D-6) has the model's values and default, globally and per pin."""
+    from repo_release_tools.commands.config_cmd import _load_schema
+    from repo_release_tools.config.model import DEFAULT_PIN_POLICY, VALID_PIN_POLICIES
+
+    properties = _load_schema()["properties"]
+    per_target = properties["pin_targets"]["items"]["properties"]["policy"]
+    assert properties["pin_policy"]["default"] == DEFAULT_PIN_POLICY
+    assert set(properties["pin_policy"]["enum"]) == VALID_PIN_POLICIES
+    assert set(per_target["enum"]) == VALID_PIN_POLICIES
