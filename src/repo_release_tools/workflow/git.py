@@ -563,6 +563,24 @@ def ref_exists(cwd: Path, ref: str) -> bool:
     return result.returncode == 0
 
 
+def read_file_at(cwd: Path, ref: str, path: str) -> str | None:
+    """Return the content of *path*, relative to *cwd*, at *ref*, or None when it is not there.
+
+    Like :func:`ref_exists`, a *ref* that looks like an option is never passed to git.
+    """
+    if ref.startswith("-"):
+        return None
+    result = subprocess.run(
+        ["git", "show", f"{ref}:./{path}"],
+        cwd=cwd,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
 def git_dir(cwd: Path) -> Path | None:
     """Return the resolved .git directory for the current work tree, if available."""
     result = subprocess.run(

@@ -14,11 +14,12 @@ from repo_release_tools.config.model import PIN_POLICY_FINAL_ONLY
 from repo_release_tools.ui import GLYPHS, DryRunPrinter, VerbosePrinter
 from repo_release_tools.version import pep440
 from repo_release_tools.version.calver import CalVersion
+from repo_release_tools.version.render import render_oci_tag, render_pep440, render_semver
 from repo_release_tools.version.scheme import infer_version_scheme
 from repo_release_tools.version.semver import Version
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
 PEP621_PATTERN = re.compile(r'(?ms)(^\[project\]\s.*?^version\s*=\s*")([^"]+)(")')
 # Allows optional leading whitespace; uses a backreference (\2) to enforce matching
@@ -107,6 +108,17 @@ _REGEX_KINDS: dict[str, _RegexVersionKind] = {
 }
 
 
+# Kinds stored as a JSON document with a top-level "version".
+_JSON_KINDS = frozenset({"package_json", "mcp_server_json"})
+# Of these, the ones whose "version" is always written in its SemVer spelling.
+_SEMVER_KINDS = frozenset({"mcp_server_json"})
+# server.json packages[].registryType -> spelling of that package's version.
+_PACKAGE_RENDERERS: dict[object, Callable[[str], str]] = {
+    "pypi": render_pep440,
+    "oci": render_oci_tag,
+}
+
+
 @dataclass(frozen=True, slots=True)
 class VersionWriteEvent:
     """One version-target write, actual or dry-run-previewed.
@@ -168,6 +180,59 @@ def _compute_updated_content(target: VersionTarget, text: str, new_version: str)
     )
 
 
+def _written_version(target: VersionTarget, new_version: str) -> str:
+    """Return *new_version* as *target* stores it; JSON manifests hold the SemVer spelling."""
+    return render_semver(new_version) if target.kind in _SEMVER_KINDS else new_version
+
+
+def _read_text(path: Path) -> str:
+    """Read *path* as UTF-8 text."""
+    return path.read_text(encoding="utf-8")
+
+
+def render_version_updates(
+    targets: Iterable[VersionTarget],
+    new_version: str,
+    *,
+    read_text: Callable[[Path], str] = _read_text,
+) -> list[tuple[Path, str, str]]:
+    """Return ``(path, old content, new content)`` for every target, writing nothing.
+
+    This is the check to run before the first write of a release: it raises for
+    everything that a later write of the same targets would refuse. *read_text*
+    supplies the file contents, so a caller can also render a git revision.
+
+    Raises:
+        RuntimeError: When a target rejects the version, cannot be read, already
+            holds it, or is a ``server.json`` whose image tag cannot be moved.
+        OSError: When *read_text* cannot read a file.
+    """
+    updates: list[tuple[Path, str, str]] = []
+    for target in targets:
+        _validate_pep440_target(target, new_version)
+        text = read_text(target.path)
+        if parse_version_string(target, text) == _written_version(target, new_version):
+            raise RuntimeError(f"{target.path} version replacement had no effect")
+        updates.append((target.path, text, _compute_updated_content(target, text, new_version)))
+    return updates
+
+
+def validate_bump_writes(group: VersionGroup, version: str) -> None:
+    """Raise when bumping *group* to *version* would fail on one of its files.
+
+    Every bump surface runs this for all of its groups before the first write, so a
+    file that cannot be updated leaves no half-finished release behind.
+
+    Raises:
+        RuntimeError: As :func:`render_version_updates` does, also for a file that
+            cannot be read or parsed.
+    """
+    try:
+        render_version_updates(group.version_targets, version)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
 def replace_version_in_file(
     target: VersionTarget,
     new_version: str,
@@ -180,21 +245,12 @@ def replace_version_in_file(
     dry-run mode, the write that would happen). This function performs no
     rendering — callers are responsible for printing.
     """
-    path = target.path
-    _validate_pep440_target(target, new_version)
-    text = path.read_text(encoding="utf-8")
-    current_version = read_version_string(target)
-
-    if current_version == new_version:
-        raise RuntimeError(f"{path} version replacement had no effect")
-
-    updated = _compute_updated_content(target, text, new_version)
-
-    if dry_run:
-        return VersionWriteEvent(path=path, new_version=new_version, dry_run=True)
-
-    path.write_text(updated, encoding="utf-8")
-    return VersionWriteEvent(path=path, new_version=new_version, dry_run=False)
+    [(path, _, updated)] = render_version_updates([target], new_version)
+    if not dry_run:
+        path.write_text(updated, encoding="utf-8")
+    return VersionWriteEvent(
+        path=path, new_version=_written_version(target, new_version), dry_run=dry_run
+    )
 
 
 def replace_all_versions_atomic(
@@ -206,33 +262,23 @@ def replace_all_versions_atomic(
     """Update all version targets atomically: validate all substitutions first, then flush.
 
     If any target fails to produce a valid substitution, no files are written and
-    the original content of any already-written files is restored.
+    the original content of any already-written files is restored. A dry run
+    validates in the same way, so it fails wherever the real write would.
 
     Returns the list of :class:`VersionWriteEvent` describing every write (or,
     in dry-run mode, every write that would happen), in target order. This
     function performs no rendering — callers are responsible for printing.
     """
-    for target in targets:
-        _validate_pep440_target(target, new_version)
-
+    pending = render_version_updates(targets, new_version)
+    events = [
+        VersionWriteEvent(
+            path=target.path, new_version=_written_version(target, new_version), dry_run=dry_run
+        )
+        for target in targets
+    ]
     if dry_run:
-        return [
-            VersionWriteEvent(path=target.path, new_version=new_version, dry_run=True)
-            for target in targets
-        ]
+        return events
 
-    # Phase 1: compute all updates in memory before touching disk.
-    pending: list[tuple[Path, str, str]] = []  # (path, old_content, new_content)
-    for target in targets:
-        path = target.path
-        text = path.read_text(encoding="utf-8")
-        current_version = read_version_string(target)
-        if current_version == new_version:
-            raise RuntimeError(f"{path} version replacement had no effect")
-        updated = _compute_updated_content(target, text, new_version)
-        pending.append((path, text, updated))
-
-    # Phase 2: flush all files; roll back on any failure.
     written: list[tuple[Path, str]] = []
     try:
         for path, _old, new_content in pending:
@@ -254,10 +300,7 @@ def replace_all_versions_atomic(
             ) from exc
         raise
 
-    return [
-        VersionWriteEvent(path=path, new_version=new_version, dry_run=False)
-        for path, _, _ in pending
-    ]
+    return events
 
 
 def read_current_version(config: RrtConfig) -> Version:
@@ -335,12 +378,13 @@ def check_autodetected_version_consistency(config: RrtConfig) -> str | None:
 
 def read_version_string(target: VersionTarget) -> str:
     """Read the current version string from a target."""
-    text = target.path.read_text(encoding="utf-8")
+    return parse_version_string(target, _read_text(target.path))
 
-    if target.kind == "package_json":
-        return read_package_json_version(target.path)
-    if target.kind == "mcp_server_json":
-        return read_mcp_server_json_version(target.path)
+
+def parse_version_string(target: VersionTarget, text: str) -> str:
+    """Return the version that *text*, the content of *target*'s file, holds."""
+    if target.kind in _JSON_KINDS:
+        return _parse_json_version(target.path, text)
     if target.kind == "pattern":
         assert target.pattern is not None
         m = search_pattern(text, target.pattern)
@@ -359,7 +403,9 @@ def read_version_string(target: VersionTarget) -> str:
             raise RuntimeError(f"Could not match configured pattern in {target.path}")
         return m.group(2)
 
-    return read_toml_field(target.path, section=target.section or "", field=target.field or "")
+    return _parse_toml_field(
+        target.path, text, section=target.section or "", field=target.field or ""
+    )
 
 
 def replace_toml_field(text: str, new_version: str, *, section: str, field: str) -> str:
@@ -371,8 +417,12 @@ def replace_toml_field(text: str, new_version: str, *, section: str, field: str)
 
 def read_toml_field(path: Path, *, section: str, field: str) -> str:
     """Read a field from a TOML file using a dotted section name."""
-    with path.open("rb") as handle:
-        data = tomllib.load(handle)
+    return _parse_toml_field(path, _read_text(path), section=section, field=field)
+
+
+def _parse_toml_field(path: Path, text: str, *, section: str, field: str) -> str:
+    """Return a field from the TOML document *text*; *path* only names it in errors."""
+    data = tomllib.loads(text)
 
     current: object = data
     for part in section.split("."):
@@ -390,38 +440,17 @@ def read_toml_field(path: Path, *, section: str, field: str) -> str:
 
 def read_package_json_version(path: Path) -> str:
     """Read the top-level version string from package.json."""
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise RuntimeError(f"{path} must contain a top-level object")
-    if "version" not in data:
-        raise RuntimeError(f"Could not find top-level version in {path}")
-    version = data["version"]
-    if not isinstance(version, str):
-        raise RuntimeError(f"Top-level version in {path} is not a string")
-    return version
-
-
-def replace_package_json_version(text: str, new_version: str) -> str:
-    """Replace the top-level version field in a package.json document."""
-    current = json.loads(text)
-    if not isinstance(current, dict):
-        raise RuntimeError("package.json must contain a top-level object")
-    if "version" not in current:
-        raise RuntimeError("Could not find top-level version in package.json")
-    if not isinstance(current["version"], str):
-        raise RuntimeError("Top-level version in package.json must be a string")
-
-    current["version"] = new_version
-    indent = _detect_json_indent(text)
-    updated = json.dumps(current, indent=indent, ensure_ascii=False)
-    if indent is not None or text.endswith("\n"):
-        updated += "\n"
-    return updated
+    return _parse_json_version(path, _read_text(path))
 
 
 def read_mcp_server_json_version(path: Path) -> str:
     """Read the top-level version string from an MCP registry server.json."""
-    data = json.loads(path.read_text(encoding="utf-8"))
+    return _parse_json_version(path, _read_text(path))
+
+
+def _parse_json_version(path: Path, text: str) -> str:
+    """Return the top-level version of the JSON document *text*; *path* names it in errors."""
+    data = json.loads(text)
     if not isinstance(data, dict):
         raise RuntimeError(f"{path} must contain a top-level object")
     if "version" not in data:
@@ -432,44 +461,99 @@ def read_mcp_server_json_version(path: Path) -> str:
     return version
 
 
-def replace_mcp_server_json_version(text: str, new_version: str) -> str:
-    """Replace the version everywhere it appears in an MCP registry server.json.
+def _load_versioned_json(text: str, name: str) -> tuple[dict[str, object], str]:
+    """Return the JSON object in *text* and its version; *name* is the file name in errors."""
+    document = json.loads(text)
+    if not isinstance(document, dict):
+        raise RuntimeError(f"{name} must contain a top-level object")
+    if "version" not in document:
+        raise RuntimeError(f"Could not find top-level version in {name}")
+    version = document["version"]
+    if not isinstance(version, str):
+        raise RuntimeError(f"Top-level version in {name} must be a string")
+    return document, version
 
-    Updates the top-level ``version`` field, the ``version`` field of every
-    entry in ``packages[]`` that has one (e.g. ``pypi``/``npm`` entries), and
-    the trailing ``:<version>`` tag of any ``oci`` package's ``identifier``
-    (e.g. ``ghcr.io/org/image:1.2.3``) — the three places a server.json
-    documents its own release version, per the MCP Registry server.json
-    schema (https://modelcontextprotocol.io/registry).
-    """
-    current = json.loads(text)
-    if not isinstance(current, dict):
-        raise RuntimeError("server.json must contain a top-level object")
-    if "version" not in current:
-        raise RuntimeError("Could not find top-level version in server.json")
-    old_version = current["version"]
-    if not isinstance(old_version, str):
-        raise RuntimeError("Top-level version in server.json must be a string")
 
-    current["version"] = new_version
-    for pkg in current.get("packages") or []:
-        if not isinstance(pkg, dict):
-            continue
-        if isinstance(pkg.get("version"), str):
-            pkg["version"] = new_version
-        identifier = pkg.get("identifier")
-        if (
-            pkg.get("registryType") == "oci"
-            and isinstance(identifier, str)
-            and identifier.endswith(f":{old_version}")
-        ):
-            pkg["identifier"] = identifier[: -len(old_version)] + new_version
-
+def _dump_json_like(document: dict[str, object], text: str) -> str:
+    """Serialise *document* with the indentation and final newline that *text* uses."""
     indent = _detect_json_indent(text)
-    updated = json.dumps(current, indent=indent, ensure_ascii=False)
+    updated = json.dumps(document, indent=indent, ensure_ascii=False)
     if indent is not None or text.endswith("\n"):
         updated += "\n"
     return updated
+
+
+def replace_package_json_version(text: str, new_version: str) -> str:
+    """Replace the top-level version field in a package.json document."""
+    document, _ = _load_versioned_json(text, "package.json")
+    document["version"] = new_version
+    return _dump_json_like(document, text)
+
+
+def replace_mcp_server_json_version(text: str, new_version: str) -> str:
+    """Set the version everywhere an MCP registry server.json names it.
+
+    Each field gets the spelling its consumer uses: SemVer for the top-level
+    ``version`` and for every package, except that a ``pypi`` package gets the
+    PEP 440 form and an ``oci`` package a valid image tag, which is part of its
+    ``identifier`` (``ghcr.io/org/image:1.2.3``). See the MCP Registry
+    server.json schema (https://modelcontextprotocol.io/registry). A document
+    that already holds *new_version* only has its fields normalised.
+
+    Raises:
+        RuntimeError: When the document has no version string, or an ``oci``
+            identifier has no tag that can be moved (:func:`_move_oci_tag`).
+    """
+    document, old_version = _load_versioned_json(text, "server.json")
+    document["version"] = render_semver(new_version)
+    packages = document.get("packages")
+    for package in packages if isinstance(packages, list) else []:
+        if not isinstance(package, dict):
+            continue
+        registry = package.get("registryType")
+        render = _PACKAGE_RENDERERS.get(registry, render_semver)
+        if isinstance(package.get("version"), str):
+            package["version"] = render(new_version)
+        if registry == "oci":
+            package["identifier"] = _move_oci_tag(
+                package.get("identifier"), old_version, new_version
+            )
+    return _dump_json_like(document, text)
+
+
+def _move_oci_tag(identifier: object, old_version: str, new_version: str) -> str:
+    """Return the image reference *identifier* with its tag set to *new_version*.
+
+    The tag has to name the old or the new version, spelled verbatim or as
+    :func:`~repo_release_tools.version.render.render_oci_tag` does. A colon before
+    a slash belongs to a registry port (``localhost:5000/image``), not to a tag.
+
+    Raises:
+        RuntimeError: When there is no such tag, or when a digest pins the image,
+            because the digest would keep pointing at the old image.
+    """
+    reference = identifier if isinstance(identifier, str) else ""
+    name, separator, tag = reference.rpartition(":")
+    has_tag = bool(separator) and "/" not in tag
+    known_tags = {
+        old_version,
+        new_version,
+        render_oci_tag(old_version),
+        render_oci_tag(new_version),
+    }
+    if "@" in reference:
+        found = "a digest"
+    elif not has_tag:
+        found = "no tag"
+    elif tag not in known_tags:
+        found = f"tag {tag!r}"
+    else:
+        return f"{name}:{render_oci_tag(new_version)}"
+    raise RuntimeError(
+        f"server.json: cannot move the OCI identifier {identifier!r} to "
+        f"{render_oci_tag(new_version)!r}: found {found}, expected tag "
+        f"{render_oci_tag(old_version)!r}. Set the identifier to '<image>:<current version>'."
+    )
 
 
 def replace_pattern_version(text: str, pattern: str, new_version: str) -> str:

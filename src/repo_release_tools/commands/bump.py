@@ -208,11 +208,12 @@ from repo_release_tools.version.targets import (
     read_group_current_version_for_scheme,
     replace_all_versions_atomic,
     replace_pin_in_file,
+    validate_bump_writes,
 )
 from repo_release_tools.workflow import git
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
 PREVIEW_LINES = 8
 
@@ -314,6 +315,28 @@ def resolve_bump_target(config: RrtConfig, opts: Options) -> BumpTarget:
         )
 
     return BumpTarget(group=group, current=current, new=new)
+
+
+def try_resolve_bump(config: RrtConfig, opts: Options) -> BumpTarget | str:
+    """Return :func:`resolve_bump_target`'s result, or its error text when it fails."""
+    try:
+        return resolve_bump_target(config, opts)
+    except (BumpResolutionError, RuntimeError, OSError, ValueError) as exc:
+        return str(exc)
+
+
+def find_unwritable_groups(targets: Iterable[BumpTarget]) -> dict[str, str]:
+    """Return the reason per group whose files could not be updated; writes nothing.
+
+    A caller that bumps several groups stops on a non-empty result before the first one.
+    """
+    reasons: dict[str, str] = {}
+    for target in targets:
+        try:
+            validate_bump_writes(target.group, str(target.new))
+        except RuntimeError as exc:
+            reasons[target.group.name] = str(exc)
+    return reasons
 
 
 def _is_downgrade_or_equal(current: Version | CalVersion, new: Version | CalVersion | str) -> bool:
@@ -948,6 +971,12 @@ def _cmd_bump_batch(
                 )
                 return 1
 
+        try:
+            validate_bump_writes(target.group, str(target.new))
+        except RuntimeError as exc:
+            VerbosePrinter(verbose=verbose).line(str(exc), ok=False, stream=sys.stderr)
+            return 1
+
         validated.append((target, branch_name))
 
     # --- Phase 2: apply every group ---------------------------------------------
@@ -1104,7 +1133,8 @@ def cmd_bump(args: argparse.Namespace) -> int:
     branch_exists = False
     try:
         run_preflight(config, dry_run=opts.dry_run, group=group)
-    except PreflightError as exc:
+        validate_bump_writes(group, str(new))
+    except RuntimeError as exc:
         p = VerbosePrinter(verbose=verbose)
         p.line(str(exc), ok=False, stream=sys.stderr)
         return 1
@@ -1379,6 +1409,25 @@ path = "docs/conf.py"
 kind = "pattern"
 pattern = '^release = "([^"]+)"$'
 ```
+
+### `kind='mcp_server_json'` targets
+
+An MCP Registry `server.json` names the release several times. One bump writes
+each field in the spelling its consumer uses:
+
+| Field | Spelling | `1.2.0-rc.1` |
+|---|---|---|
+| `version` | SemVer | `1.2.0-rc.1` |
+| `packages[].version`, `pypi` | PEP 440 | `1.2.0rc1` |
+| `packages[].version`, other registries | SemVer | `1.2.0-rc.1` |
+| `packages[].identifier` tag, `oci` | SemVer, `+` becomes `-` | `1.2.0-rc.1` |
+
+Calendar versions such as `2026.05.15` stay as they are. An `oci` identifier must
+carry the current or the new version as its tag. A `latest` tag, a missing tag or a
+digest (`@sha256:...`) is an error, because rrt could not move it.
+
+That error comes before the first write, also with `--dry-run`. With several groups,
+no group is bumped until the files of all of them can be updated.
 
 ### `pin_target_missing`
 

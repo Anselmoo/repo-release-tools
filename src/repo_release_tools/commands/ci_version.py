@@ -63,6 +63,7 @@ from repo_release_tools.commands._registry import CommandCategory, CommandGroup,
 from repo_release_tools.commands._version_render import render_version_write_events
 from repo_release_tools.config import (
     VALID_CI_FORMATS,
+    VersionTarget,
     find_repo_root,
     format_autodetected_config_notice,
     load_or_autodetect_config,
@@ -80,6 +81,7 @@ from repo_release_tools.version.pep440 import pep440_dev_to_semver
 from repo_release_tools.version.targets import (
     check_autodetected_version_consistency,
     read_group_current_version,
+    render_version_updates,
     replace_version_in_file,
 )
 
@@ -298,12 +300,31 @@ def cmd_ci_version_compute(args: argparse.Namespace) -> int:
     return 0
 
 
+def _version_for_target(target: VersionTarget, version: str) -> str:
+    """Return the CI *version* in the format that *target*'s ``ci_format`` names.
+
+    Raises:
+        RuntimeError: When a dev version has no Cargo-compatible SemVer spelling,
+            because :func:`pep440_dev_to_semver` only converts a trailing ``.devN``.
+    """
+    if target.ci_format != "semver_pre":
+        return version
+    converted = pep440_dev_to_semver(version)
+    if converted == version and ".dev" in version:
+        raise RuntimeError(
+            f"Cannot convert {version!r} to a Cargo-compatible SemVer prerelease. "
+            "Only versions ending in '.dev<digits>' are supported (e.g. 0.2.0.dev42)."
+        )
+    return converted
+
+
 def cmd_ci_version_apply(args: argparse.Namespace) -> int:
     """Apply an explicit version string to all ``ci_format``-configured targets.
 
     Python targets (``ci_format = "pep440"``) receive the version as-is.
     Cargo / TOML targets (``ci_format = "semver_pre"``) receive the version
     after conversion via :func:`~repo_release_tools.version.pep440.pep440_dev_to_semver`.
+    Every target is checked before the first one is written.
     """
     opts = ApplyOptions.from_args(args)
     root = find_repo_root(Path.cwd())
@@ -344,34 +365,23 @@ def cmd_ci_version_apply(args: argparse.Namespace) -> int:
     p = DryRunPrinter(opts.dry_run, verbose=opts.verbose)
     p.line(rule("Applying CI versions", width=terminal_width()))
     total = len(ci_targets)
-    for i, target in enumerate(ci_targets, 1):
-        if target.ci_format == "semver_pre":
-            version_str = pep440_dev_to_semver(version)
-            # If the version contains a PEP 440 dev marker but pep440_dev_to_semver()
-            # made no change, the suffix pattern was not a plain `.devN`. Fail fast
-            # rather than writing an invalid Cargo SemVer string.
-            if version_str == version and ".dev" in version:
-                progress.clear()
-                p_err = VerbosePrinter(verbose=opts.verbose)
-                p_err.line(
-                    f"Cannot convert {version!r} to a Cargo-compatible SemVer prerelease. "
-                    "Only versions ending in '.dev<digits>' are supported (e.g. 0.2.0.dev42).",
-                    ok=False,
-                    stream=sys.stderr,
-                )
-                return 1
-        else:
-            version_str = version
+    try:
+        writes: list[tuple[VersionTarget, str]] = []
+        for target in ci_targets:
+            version_str = _version_for_target(target, version)
+            render_version_updates([target], version_str)
+            writes.append((target, version_str))
+    except (FileNotFoundError, RuntimeError) as exc:
+        progress.clear()
+        p = VerbosePrinter(verbose=opts.verbose)
+        p.line(str(exc), ok=False, stream=sys.stderr)
+        return 1
+
+    for i, (target, version_str) in enumerate(writes, 1):
         if total > 1 and i > 1:
             progress.clear()
-        try:
-            event = replace_version_in_file(target, version_str, dry_run=opts.dry_run)
-            render_version_write_events([event])
-        except (FileNotFoundError, RuntimeError) as exc:
-            progress.clear()
-            p = VerbosePrinter(verbose=opts.verbose)
-            p.line(str(exc), ok=False, stream=sys.stderr)
-            return 1
+        event = replace_version_in_file(target, version_str, dry_run=opts.dry_run)
+        render_version_write_events([event])
         if total > 1:
             progress.update_bar(i / total)
 
