@@ -117,6 +117,16 @@ Result of `rrt_release_check`: one `ReleaseCheckEntry` per version-target, pin-t
 changelog-file check, grouped into a `ReleaseGroupCheck` per `[tool.rrt]` version group,
 aggregated into `ReleaseCheckResponse.groups` with an overall `all_ok` flag.
 
+### `ReleaseVerifyResponse`
+Result of `rrt_release_verify`, the same object as `rrt release verify --json`. `status`
+is `found`, `not-found`, `unreachable` or `error`, so a registry that gave no answer is
+never mistaken for a missing version. `published_as` is the registry's own spelling.
+
+### `PreflightCheckEntry` / `ReleasePreflightResponse`
+Result of `rrt_release_preflight`, the same object as `rrt release preflight --json`: one
+`PreflightCheckEntry` per check with a `status` of `ok`, `warn`, `fail` or `skipped`. `ok`
+is false when a check failed or when `error` says why no check ran.
+
 ### `SyncCheckResponse`
 Result of `rrt_sync_check`: upstream package versions newer than the current project
 version for one version group's `[tool.rrt.upstream]` package.
@@ -336,6 +346,37 @@ class ReleaseCheckResponse(BaseModel):
 
     all_ok: bool
     groups: list[ReleaseGroupCheck] = Field(default_factory=list)
+    error: str | None = None
+
+
+class ReleaseVerifyResponse(BaseModel):
+    """Whether one version is on its registry; the ``rrt release verify --json`` object."""
+
+    status: Literal["found", "not-found", "unreachable", "error"]
+    message: str
+    group: str | None = None
+    version: str | None = None
+    registry: str | None = None
+    package: str | None = None
+    index_url: str | None = None
+    published_as: str | None = None
+
+
+class PreflightCheckEntry(BaseModel):
+    """One preflight check; ``skipped`` means it got no answer and did not pass."""
+
+    name: str
+    status: Literal["ok", "warn", "fail", "skipped"]
+    message: str
+
+
+class ReleasePreflightResponse(BaseModel):
+    """Blockers before a release; the ``rrt release preflight --json`` object."""
+
+    ok: bool
+    group: str | None = None
+    version: str | None = None
+    checks: list[PreflightCheckEntry] = Field(default_factory=list)
     error: str | None = None
 
 

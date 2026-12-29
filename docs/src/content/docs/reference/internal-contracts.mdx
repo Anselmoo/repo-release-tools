@@ -199,6 +199,12 @@ message, where the CLI keeps it in `problems`.
 Only `dry_run=False` merges, as only `--apply` does on the CLI. Both refuse
 the same cases, and neither ever pushes or rebases.
 
+`rrt_release_verify` and `rrt_release_preflight` (MCP) call the same
+`verify_release` and `run_preflight` as `rrt release verify` and
+`rrt release preflight`. Each returns the CLI's `--json` object. One difference is
+deliberate: the MCP tool asks the registry once and has no `wait`, because a tool
+call should not block for minutes.
+
 **Legitimate, intentional differences** (API contract, not divergence):
 
 - **Return shape.** MCP tools return typed Pydantic models
@@ -265,13 +271,21 @@ command that loads config checks it to:
 **Exit codes.** Every `cmd_*` function across `commands/*.py` returns `0` for
 success and `1` for failure — confirmed by spot-checking `commands/bump.py`,
 and consistent across the package (no `cmd_*` function returns any other
-integer). `cli.py`'s `main()` return value is passed straight to
+integer, except `cmd_release_verify`, see below). `cli.py`'s `main()` return
+value is passed straight to
 `sys.exit(...)`. `workflow/hooks.py`'s `main()` follows the identical
 convention and is wired to the `rrt-hooks` console-script entry point in
-`pyproject.toml`. The one exception outside this convention is argparse
+`pyproject.toml`. The other exception is argparse
 itself: a malformed invocation (unknown flag, missing required subcommand)
 raises `SystemExit(2)` from argparse before any `cmd_*`/hook handler runs —
 this is Python's argparse default and is not overridden.
+
+**Verify exit codes.** `rrt release verify` is the only command with a third code. It
+exits 0 when the version is on the registry and 1 when it is not, or when the
+configuration or a flag is wrong. It exits 3 when the registry gave no usable
+answer. A release workflow can then tell a failed upload from an outage. 2 stays
+reserved for argparse. `rrt release preflight` keeps the 0 or 1 convention: a
+failed check exits 1, a warning or a skipped check does not.
 
 **Board exit codes.** `rrt tree board` keeps the 0 or 1 convention. Its cause
 is not an exit code but the `status` field of its `--json` object: `ok`,
