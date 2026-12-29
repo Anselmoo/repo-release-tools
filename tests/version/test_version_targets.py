@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ import pytest
 
 from repo_release_tools.config import VALID_TARGET_KINDS, RrtConfig, VersionGroup, VersionTarget
 from repo_release_tools.version.targets import (
+    _JSON_KINDS,
     _REGEX_KINDS,
     VersionWriteEvent,
     _detect_json_indent,
@@ -20,9 +22,11 @@ from repo_release_tools.version.targets import (
     read_package_json_version,
     read_toml_field,
     read_version_string,
+    render_version_updates,
     replace_all_versions_atomic,
     replace_kind_pattern_version,
     replace_mcp_server_json_version,
+    replace_mcpb_manifest_version,
     replace_package_json_version,
     replace_pattern_version,
     replace_version_in_file,
@@ -732,14 +736,122 @@ def test_replace_mcp_server_json_version_skips_non_object_package_entries() -> N
     assert data["packages"][1]["version"] == "1.2.3"
 
 
-def test_replace_mcp_server_json_version_ignores_oci_identifier_not_ending_in_old_version() -> None:
-    """An oci identifier whose tag doesn't match the old version is left untouched."""
-    text = '{"version": "1.0.0", "packages": [{"registryType": "oci", "identifier": "ghcr.io/acme/tool:latest"}]}'
-    updated = replace_mcp_server_json_version(text, "1.2.3")
-    import json as _json
+def _server_json(
+    *, version: str = "1.18.0", pypi: str = "1.18.0", identifier: object = "ghcr.io/x/y:1.18.0"
+) -> str:
+    """Return a server.json with one pypi, one npm and one oci package."""
+    return json.dumps(
+        {
+            "version": version,
+            "packages": [
+                {"registryType": "pypi", "identifier": "y", "version": pypi},
+                {"registryType": "npm", "identifier": "@x/y", "version": version},
+                {"registryType": "oci", "identifier": identifier},
+            ],
+        }
+    )
 
-    data = _json.loads(updated)
-    assert data["packages"][0]["identifier"] == "ghcr.io/acme/tool:latest"
+
+def test_replace_mcp_server_json_version_renders_each_field_in_its_format() -> None:
+    """Issue #271 F25: semver for the server and npm, PEP 440 for pypi, a tag for oci."""
+    data = json.loads(replace_mcp_server_json_version(_server_json(), "1.19.0-rc.1"))
+
+    assert data["version"] == "1.19.0-rc.1"
+    pypi, npm, oci = data["packages"]
+    assert pypi["version"] == "1.19.0rc1"
+    assert npm["version"] == "1.19.0-rc.1"
+    assert oci["identifier"] == "ghcr.io/x/y:1.19.0-rc.1"
+
+
+@pytest.mark.parametrize(
+    ("old", "identifier", "new", "expected"),
+    [
+        ("1.18.0", "ghcr.io/x/y:1.18.0", "1.19.0", "ghcr.io/x/y:1.19.0"),
+        ("1.18.0+b.1", "ghcr.io/x/y:1.18.0-b.1", "1.19.0+b.2", "ghcr.io/x/y:1.19.0-b.2"),
+        ("1.19.0rc1", "ghcr.io/x/y:1.19.0rc1", "1.19.0", "ghcr.io/x/y:1.19.0"),
+        ("1.18.0", "ghcr.io/x/y:1.19.0-rc.1", "1.19.0-rc.1", "ghcr.io/x/y:1.19.0-rc.1"),
+        ("1.18.0", "ghcr.io/x/y:1.19.0rc1", "1.19.0rc1", "ghcr.io/x/y:1.19.0-rc.1"),
+        ("1.18.0", "localhost:5000/y:1.18.0", "1.19.0", "localhost:5000/y:1.19.0"),
+        ("2026.05.14", "ghcr.io/x/y:2026.05.14", "2026.05.15", "ghcr.io/x/y:2026.05.15"),
+    ],
+)
+def test_replace_mcp_server_json_version_moves_the_oci_tag(
+    old: str, identifier: str, new: str, expected: str
+) -> None:
+    """The tag may hold the old or the new version, raw or rendered."""
+    text = _server_json(version=old, pypi=old, identifier=identifier)
+    data = json.loads(replace_mcp_server_json_version(text, new))
+    assert data["packages"][2]["identifier"] == expected
+
+
+@pytest.mark.parametrize(
+    ("identifier", "found"),
+    [
+        ("ghcr.io/x/y:latest", "tag 'latest'"),
+        ("ghcr.io/x/y:1.17.0", "tag '1.17.0'"),
+        ("ghcr.io/x/y", "no tag"),
+        ("localhost:5000/y", "no tag"),
+        ("ghcr.io/x/y@sha256:abc", "a digest"),
+        ("ghcr.io/x/y:1.18.0@sha256:abc", "a digest"),
+        ("", "no tag"),
+        (None, "no tag"),
+    ],
+)
+def test_replace_mcp_server_json_version_refuses_an_oci_identifier_it_cannot_move(
+    identifier: object, found: str
+) -> None:
+    """The error names the identifier, what was found and the expected tag."""
+    with pytest.raises(RuntimeError) as excinfo:
+        replace_mcp_server_json_version(_server_json(identifier=identifier), "1.19.0")
+    message = str(excinfo.value)
+    assert repr(identifier) in message
+    assert found in message
+    assert "'1.18.0'" in message
+
+
+def test_replace_mcp_server_json_version_normalises_a_current_file() -> None:
+    """Same version in, same version out: only the wrongly spelled pypi field changes."""
+    text = _server_json(
+        version="1.19.0-rc.1", pypi="1.19.0-rc.1", identifier="ghcr.io/x/y:1.19.0-rc.1"
+    )
+    once = replace_mcp_server_json_version(text, "1.19.0-rc.1")
+    assert json.loads(once)["packages"][0]["version"] == "1.19.0rc1"
+    assert replace_mcp_server_json_version(once, "1.19.0-rc.1") == once
+
+
+def test_atomic_write_checks_the_oci_tag_before_any_file_changes(tmp_path: Path) -> None:
+    """Dry-run and live report the bad identifier, and neither touches another target."""
+    py = tmp_path / "__init__.py"
+    py.write_text('__version__ = "1.18.0"\n', encoding="utf-8")
+    server = tmp_path / "server.json"
+    server.write_text(_server_json(identifier="ghcr.io/x/y:latest"), encoding="utf-8")
+    targets = [
+        VersionTarget(path=py, kind="python_version"),
+        VersionTarget(path=server, kind="mcp_server_json"),
+    ]
+
+    for dry_run in (True, False):
+        with pytest.raises(RuntimeError, match="ghcr.io/x/y:latest"):
+            replace_all_versions_atomic(targets, "1.19.0", dry_run=dry_run)
+        assert py.read_text(encoding="utf-8") == '__version__ = "1.18.0"\n'
+
+
+def test_render_version_updates_reads_through_the_given_reader(tmp_path: Path) -> None:
+    """The pure render step can run on file contents that are not on disk."""
+    target = VersionTarget(path=tmp_path / "not-there.py", kind="python_version")
+
+    updates = render_version_updates(
+        [target], "1.1.0", read_text=lambda path: f'__version__ = "1.0.0"  # {path.name}\n'
+    )
+
+    assert updates == [
+        (
+            target.path,
+            '__version__ = "1.0.0"  # not-there.py\n',
+            '__version__ = "1.1.0"  # not-there.py\n',
+        )
+    ]
+    assert not target.path.exists()
 
 
 def test_mcp_server_json_target_round_trips_through_read_and_replace_version_in_file(
@@ -945,6 +1057,50 @@ def test_validate_csproj_kind() -> None:
     target.validate()
 
 
+def test_validate_mcpb_manifest_kind() -> None:
+    target = VersionTarget(path=Path("manifest.json"), kind="mcpb_manifest")
+    target.validate()
+
+
+def test_mcpb_manifest_target_writes_the_semver_spelling(tmp_path: Path) -> None:
+    """Issue #271 F29: only the top-level version moves, in the form the manifest needs."""
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        '{\n  "manifest_version": "0.3",\n  "name": "y",\n  "version": "1.18.0",\n'
+        '  "server": {"type": "uv", "version": "1.18.0"}\n}\n',
+        encoding="utf-8",
+    )
+    target = VersionTarget(path=manifest, kind="mcpb_manifest")
+    assert read_version_string(target) == "1.18.0"
+
+    preview = replace_version_in_file(target, "1.19.0rc1", dry_run=True)
+    assert preview == VersionWriteEvent(manifest, "1.19.0-rc.1", dry_run=True)
+    assert read_version_string(target) == "1.18.0"
+
+    replace_version_in_file(target, "1.19.0rc1", dry_run=False)
+
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    assert data["version"] == "1.19.0-rc.1"
+    assert data["manifest_version"] == "0.3"
+    assert data["server"]["version"] == "1.18.0"
+    with pytest.raises(RuntimeError, match="had no effect"):
+        replace_version_in_file(target, "1.19.0rc1", dry_run=False)
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("[]", "top-level object"),
+        ('{"name": "y"}', "Could not find top-level version"),
+        ('{"version": 1}', "must be a string"),
+    ],
+)
+def test_replace_mcpb_manifest_version_error_paths(text: str, message: str) -> None:
+    with pytest.raises(RuntimeError, match=message) as excinfo:
+        replace_mcpb_manifest_version(text, "1.2.3")
+    assert "manifest.json" in str(excinfo.value)
+
+
 def test_validate_mcp_server_json_kind() -> None:
     target = VersionTarget(path=Path("server.json"), kind="mcp_server_json")
     target.validate()
@@ -954,11 +1110,12 @@ def test_regex_kinds_cover_all_regex_shaped_target_kinds() -> None:
     """Guard against #210: the two match blocks silently drifting apart.
 
     ``_REGEX_KINDS`` is the single source of truth for every regex-shaped
-    kind; it must cover exactly every valid kind except ``package_json`` and
-    ``mcp_server_json`` (JSON-shaped) and ``pattern`` (user-supplied, not in
+    kind; it must cover exactly every valid kind except the JSON-shaped ones
+    (``_JSON_KINDS``) and ``pattern`` (user-supplied, not in
     VALID_TARGET_KINDS).
     """
-    assert set(_REGEX_KINDS) == VALID_TARGET_KINDS - {"package_json", "mcp_server_json"}
+    assert _JSON_KINDS == {"package_json", "mcp_server_json", "mcpb_manifest"}
+    assert set(_REGEX_KINDS) == VALID_TARGET_KINDS - _JSON_KINDS
 
 
 # ---------------------------------------------------------------------------

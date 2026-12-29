@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ from fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 
 from repo_release_tools import __version__ as _PKG_VERSION
+from repo_release_tools.config import VersionGroup
 from repo_release_tools.mcp.models import BumpGroupResult, ConfigError, VersionGroupResult
 from repo_release_tools.version.scheme import VERSION_SCHEMES
 from repo_release_tools.version.semver import PRERELEASE_BASES
@@ -75,7 +77,9 @@ def register(mcp: FastMCP) -> None:
 
         level: major | minor | patch | alpha | beta | rc. dry_run=True by default.
         group: restrict the bump to one ``[tool.rrt]`` version group; omit to bump every
-        configured group (one :class:`BumpGroupResult` per group either way).
+        configured group (one :class:`BumpGroupResult` per group either way). Every
+        group's files are checked before the first write: when one cannot be updated,
+        no group is bumped and each result says why in `error`.
         base: patch | minor | major | auto — the core an alpha/beta/rc bump targets
         when the current version is FINAL. Same as the CLI's ``rrt bump rc --base``.
         Omit it to use the group's ``prerelease_base`` config, which defaults to the
@@ -126,34 +130,54 @@ def register(mcp: FastMCP) -> None:
             groups = [config.resolve_group(group)] if group is not None else config.version_groups
         except ValueError as exc:
             return {"error": str(exc)}
+
+        run_opts = bump_cmd.Options(
+            bump=level,
+            group=None,
+            dry_run=dry_run,
+            force=False,
+            no_commit=False,
+            no_verify=False,
+            no_changelog=False,
+            no_pin_sync=pin_sync is False,
+            pin_sync=pin_sync is True,
+            no_update=False,
+            include_maintenance=False,
+            changelog_mode=None,
+            base_branch=None,
+            calver_scheme="YYYY.MM.DD",
+            verbose=0,
+            prerelease_base=base,
+            version_scheme=scheme,
+        )
+        plans: list[tuple[VersionGroup, bump_cmd.Options, bump_cmd.BumpTarget | str]] = []
+        for target_group in groups:
+            group_opts = dataclasses.replace(run_opts, group=target_group.name)
+            resolution = bump_cmd.try_resolve_bump(config, group_opts)
+            plans.append((target_group, group_opts, resolution))
+        unwritable = bump_cmd.find_unwritable_groups(
+            (resolved for _, _, resolved in plans if not isinstance(resolved, str)),
+            config,
+            run_opts,
+        )
         total = float(len(groups))
         results: list[BumpGroupResult] = []
-        for i, target_group in enumerate(groups):
-            group_opts = bump_cmd.Options(
-                bump=level,
-                group=target_group.name,
-                dry_run=dry_run,
-                force=False,
-                no_commit=False,
-                no_verify=False,
-                no_changelog=False,
-                no_pin_sync=pin_sync is False,
-                pin_sync=pin_sync is True,
-                no_update=False,
-                include_maintenance=False,
-                changelog_mode=None,
-                base_branch=None,
-                calver_scheme="YYYY.MM.DD",
-                verbose=0,
-                prerelease_base=base,
-                version_scheme=scheme,
-            )
-            try:
-                resolved = bump_cmd.resolve_bump_target(config, group_opts)
-            except (bump_cmd.BumpResolutionError, RuntimeError, OSError, ValueError) as exc:
-                results.append(BumpGroupResult(group=target_group.name, error=str(exc)))
+        for i, (target_group, group_opts, resolved) in enumerate(plans):
+            if isinstance(resolved, str):
+                results.append(BumpGroupResult(group=target_group.name, error=resolved))
                 if total > 0:
                     await ctx.report_progress(float(i + 1), total)
+                continue
+
+            if unwritable:
+                blockers = ", ".join(repr(name) for name in unwritable)
+                error = unwritable.get(
+                    target_group.name,
+                    f"Not bumped: the files of {blockers} cannot be updated, and nothing is "
+                    "written before every group passes. Pass group= to bump this one alone.",
+                )
+                results.append(BumpGroupResult(group=target_group.name, error=error))
+                await ctx.report_progress(float(i + 1), total)
                 continue
 
             current, new = resolved.current, resolved.new

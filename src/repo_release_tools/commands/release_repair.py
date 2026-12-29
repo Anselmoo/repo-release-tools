@@ -78,10 +78,12 @@ from repo_release_tools.version.targets import (
     expected_pin,
     find_pins,
     find_stale_pin,
+    parse_version_string,
     partition_pins,
     pins_frozen,
     read_group_current_version,
     read_version_string,
+    render_version_updates,
     replace_all_versions_atomic,
     replace_pin_in_file,
 )
@@ -256,6 +258,12 @@ def _recreate(
                 stream=sys.stderr,
             )
             return 1
+
+    try:
+        _check_rewrite_at_ref(group, declared_version, root, base_ref)
+    except (RuntimeError, ValueError) as exc:
+        p.line(f"Repair refused: at {base_ref}, {exc}", ok=False, stream=sys.stderr)
+        return 1
 
     apply = bool(getattr(args, "yes", False) or getattr(args, "hotfix", False))
 
@@ -596,6 +604,25 @@ def _stamp_version_section(
     else:
         section = f"## [{version}] - {today}\n\n{body}\n"
     return insert_generated_section(base_changelog, section, fmt)
+
+
+def _check_rewrite_at_ref(
+    group: VersionGroup, declared_version: str, root: Path, base_ref: str
+) -> None:
+    """Raise when *group*'s files at *base_ref* cannot be set to *declared_version*.
+
+    The recreate replays the bump on the files of *base_ref*, so a refusal has to
+    come from their content there, before ``git reset --hard`` drops the current one.
+    Targets that are absent at *base_ref* or already hold the version are not written.
+    """
+    contents = {
+        target.path: git.read_file_at(root, base_ref, target.path.relative_to(root).as_posix())
+        for target in group.version_targets
+    }
+    for target in group.version_targets:
+        text = contents[target.path]
+        if text is not None and parse_version_string(target, text) != declared_version:
+            render_version_updates([target], declared_version, read_text=lambda _, t=text: t)
 
 
 def _targets_needing_rewrite(

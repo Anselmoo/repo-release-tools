@@ -289,7 +289,7 @@ def test_release_check_pin_no_match_warns_not_errors(
     rc = release_cmd.cmd_release_check(_ARGS)
 
     assert rc == 0
-    assert "no match" in capsys.readouterr().out
+    assert "pin target matched 0 pins across 1 file" in capsys.readouterr().out
 
 
 def test_release_check_pin_matches_canonical_version(

@@ -2898,6 +2898,7 @@ def test_cmd_bump_defaults_to_generate_for_squash_workflow(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.0.0"\n', encoding="utf-8")
     target = VersionTarget(path=tmp_path / "pyproject.toml", kind="pep621")
     group = VersionGroup(
         name="default",

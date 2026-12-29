@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import dataclasses
+import json
+from importlib import resources
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -14,6 +16,7 @@ from repo_release_tools.config import (
     DEFAULT_PRERELEASE_BASE,
     DEFAULT_TAG_PREFIX,
     VALID_PRERELEASE_BASES,
+    VALID_TARGET_KINDS,
     VALID_VERSION_SCHEMES,
     DocsConfig,
     DocsSkeletonConfig,
@@ -3334,6 +3337,22 @@ def test_describe_version_target_package_json(tmp_path: Path) -> None:
     target = VersionTarget(path=tmp_path / "package.json", kind="package_json")
     result = _describe_version_target(target, root=tmp_path)
     assert result == "package.json (version)"
+
+
+def test_describe_version_target_mcpb_manifest(tmp_path: Path) -> None:
+    target = VersionTarget(path=tmp_path / "manifest.json", kind="mcpb_manifest")
+    assert _describe_version_target(target, root=tmp_path) == "manifest.json (version)"
+
+
+def test_schema_lists_every_target_kind() -> None:
+    """The JSON schema accepts exactly the kinds that the config loader accepts."""
+    schema = json.loads(
+        resources.files("repo_release_tools")
+        .joinpath("_data/rrt-config.schema.json")
+        .read_text(encoding="utf-8")
+    )
+    target = schema["properties"]["version_targets"]["items"]["properties"]["kind"]
+    assert set(target["enum"]) == VALID_TARGET_KINDS | {"pattern"}
 
 
 def test_describe_version_target_mcp_server_json(tmp_path: Path) -> None:

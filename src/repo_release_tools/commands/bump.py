@@ -171,6 +171,7 @@ from repo_release_tools.commands._common import (
 )
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.commands._version_render import (
+    render_dead_pins,
     render_kept_pins,
     render_version_write_events,
 )
@@ -204,15 +205,16 @@ from repo_release_tools.version.semver import PRE_RELEASE_CHANNELS, PRERELEASE_B
 from repo_release_tools.version.targets import (
     check_autodetected_version_consistency,
     count_pins,
-    partition_pins,
+    plan_pins,
     read_group_current_version_for_scheme,
     replace_all_versions_atomic,
     replace_pin_in_file,
+    validate_bump_writes,
 )
 from repo_release_tools.workflow import git
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
 PREVIEW_LINES = 8
 
@@ -314,6 +316,40 @@ def resolve_bump_target(config: RrtConfig, opts: Options) -> BumpTarget:
         )
 
     return BumpTarget(group=group, current=current, new=new)
+
+
+def try_resolve_bump(config: RrtConfig, opts: Options) -> BumpTarget | str:
+    """Return :func:`resolve_bump_target`'s result, or its error text when it fails."""
+    try:
+        return resolve_bump_target(config, opts)
+    except (BumpResolutionError, RuntimeError, OSError, ValueError) as exc:
+        return str(exc)
+
+
+def find_unwritable_groups(
+    targets: Iterable[BumpTarget], config: RrtConfig, opts: Options
+) -> dict[str, str]:
+    """Return the reason per group whose files could not be updated; writes nothing.
+
+    Of *opts* only the pin override counts, which decides the pin targets to check.
+
+    A caller that bumps several groups stops on a non-empty result before the first one.
+    """
+    reasons: dict[str, str] = {}
+    for target in targets:
+        try:
+            _validate_bump(target.group, target.new, config, opts)
+        except RuntimeError as exc:
+            reasons[target.group.name] = str(exc)
+    return reasons
+
+
+def _validate_bump(
+    group: VersionGroup, new: Version | CalVersion | str, config: RrtConfig, opts: Options
+) -> None:
+    """Run :func:`validate_bump_writes` with the pin override of this run applied."""
+    pin_group, pin_config = apply_pin_override(group, config, opts)
+    validate_bump_writes(pin_group, str(new), pin_config)
 
 
 def _is_downgrade_or_equal(current: Version | CalVersion, new: Version | CalVersion | str) -> bool:
@@ -634,26 +670,28 @@ def apply_version(
        by ``(path, pattern)`` and honouring ``config.pin_target_missing``.
        Pins whose policy is ``final-only`` stay untouched for a pre-release or
        dev *version*; one line reports how many, and their files are not
-       returned. This is decided before anything is written.
+       returned. A target that matches nothing gets one warning, or is an error.
+       This is decided before anything is written (:func:`plan_pins`).
 
     Returns a deduplicated list of :class:`~pathlib.Path` objects for every
     file that was (or, in dry-run, would be) modified.  Callers use this list
     to stage the changes with ``git add``.
     """
-    pins, kept = partition_pins(group.pin_targets + config.global_pin_targets, version, config)
-    kept_count = count_pins(kept)
+    plan = plan_pins(group.pin_targets + config.global_pin_targets, version, config)
+    kept_count = count_pins(plan.kept)
 
     events = replace_all_versions_atomic(group.version_targets, version, dry_run=dry_run)
     render_version_write_events(events)
     changed: list[Path] = [target.path for target in group.version_targets]
 
-    for pin in pins:
+    for pin in plan.to_update:
         replace_pin_in_file(
             pin, version, dry_run=dry_run, pin_target_missing=config.pin_target_missing
         )
         changed.append(pin.path)
-    if kept:
+    if plan.kept:
         render_kept_pins(kept_count, version, dry_run=dry_run)
+    render_dead_pins(plan.dead, dry_run=dry_run)
 
     return changed
 
@@ -948,6 +986,12 @@ def _cmd_bump_batch(
                 )
                 return 1
 
+        try:
+            _validate_bump(target.group, target.new, config, opts)
+        except RuntimeError as exc:
+            VerbosePrinter(verbose=verbose).line(str(exc), ok=False, stream=sys.stderr)
+            return 1
+
         validated.append((target, branch_name))
 
     # --- Phase 2: apply every group ---------------------------------------------
@@ -1104,7 +1148,8 @@ def cmd_bump(args: argparse.Namespace) -> int:
     branch_exists = False
     try:
         run_preflight(config, dry_run=opts.dry_run, group=group)
-    except PreflightError as exc:
+        _validate_bump(group, new, config, opts)
+    except RuntimeError as exc:
         p = VerbosePrinter(verbose=verbose)
         p.line(str(exc), ok=False, stream=sys.stderr)
         return 1
@@ -1380,6 +1425,36 @@ kind = "pattern"
 pattern = '^release = "([^"]+)"$'
 ```
 
+### `kind='mcp_server_json'` targets
+
+An MCP Registry `server.json` names the release several times. One bump writes
+each field in the spelling its consumer uses:
+
+| Field | Spelling | `1.2.0-rc.1` |
+|---|---|---|
+| `version` | SemVer | `1.2.0-rc.1` |
+| `packages[].version`, `pypi` | PEP 440 | `1.2.0rc1` |
+| `packages[].version`, other registries | SemVer | `1.2.0-rc.1` |
+| `packages[].identifier` tag, `oci` | SemVer, `+` becomes `-` | `1.2.0-rc.1` |
+
+Calendar versions such as `2026.05.15` stay as they are. An `oci` identifier must
+carry the current or the new version as its tag. A `latest` tag, a missing tag or a
+digest (`@sha256:...`) is an error, because rrt could not move it.
+
+That error comes before the first write, also with `--dry-run`. With several groups,
+no group is bumped until the files of all of them can be updated.
+
+### `kind='mcpb_manifest'` targets
+
+Keeps the top-level `version` of an `.mcpb` bundle's `manifest.json` in step with the
+release, spelled as SemVer. The `manifest_version` field stays as it is.
+
+```toml
+[[tool.rrt.version_targets]]
+path = "manifest.json"
+kind = "mcpb_manifest"
+```
+
 ### `pin_target_missing`
 
 Controls what happens when a `[[tool.rrt.pin_targets]]` entry pattern
@@ -1396,6 +1471,16 @@ Set in `[tool.rrt]`:
 [tool.rrt]
 pin_target_missing = "warn"
 ```
+
+The decision comes before the first write, so a failing bump changes no file.
+
+A target that has no match in any of its files is reported once, for example
+`docs/*.md: pin target matched 0 pins across 11 files`. That usually means a wrong
+pattern or a pin that is gone, so fix or remove the entry. When only some files of a
+glob have no match, each of them is named on its own.
+
+Pins that `pin_policy` keeps in place are not written. A target without any match
+there is only a warning, whatever this setting says.
 
 Use `"warn"` during a migration where some pin files may not yet contain
 the expected pattern, or when a pin target is intentionally optional.

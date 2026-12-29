@@ -6,7 +6,8 @@ rendering routine shared by every surface that consumes those events
 (`bump.py`, `workspace.py`, `ci_version.py`, `release_repair.py`, and the MCP
 bump tool), so the exact `--dry-run` / applied output produced before the
 seam was introduced stays byte-identical no matter which command triggered
-the write. It also holds the one line that reports pins a bump left alone.
+the write. It also holds the lines that report pins a bump left alone and pin
+targets that match nothing.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from repo_release_tools.ui import GLYPHS, DryRunPrinter, VerbosePrinter
-from repo_release_tools.version.targets import VersionWriteEvent
+from repo_release_tools.version.targets import DeadPinTarget, VersionWriteEvent
 
 
 def render_kept_pins(count: int, version: str, *, dry_run: bool) -> None:
@@ -24,6 +25,12 @@ def render_kept_pins(count: int, version: str, *, dry_run: bool) -> None:
         f'{count} {noun} kept: {version} is not a final release and the pin policy is "final-only"',
         ok=None,
     )
+
+
+def render_dead_pins(dead: Iterable[DeadPinTarget], *, dry_run: bool) -> None:
+    """Print one warning per configured pin target that matches nothing at all."""
+    for target in dead:
+        DryRunPrinter(dry_run=dry_run).warn(target.message)
 
 
 def render_version_write_events(events: Iterable[VersionWriteEvent]) -> None:

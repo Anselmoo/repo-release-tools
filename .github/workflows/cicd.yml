@@ -459,16 +459,29 @@ jobs:
           curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
           chmod +x mcp-publisher
 
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # Same renderer as `rrt bump`, run from the checkout (rrt has no runtime
+      # dependencies). A server.json that already holds the tag's version is fine.
       - name: Sync server.json version with release tag
+        env:
+          TAG: ${{ github.ref_name }}
+          PYTHONPATH: src
         run: |
-          VERSION=${GITHUB_REF#refs/tags/v}
-          jq --arg v "$VERSION" '
-            .version = $v
-            | .packages |= map(
-                if .registryType == "pypi" then .version = $v
-                elif .registryType == "oci" then .identifier |= sub(":[^:]+$"; ":" + $v)
-                else . end)
-          ' server.json > server.tmp.json && mv server.tmp.json server.json
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          from repo_release_tools.version.targets import replace_mcp_server_json_version
+
+          path = Path("server.json")
+          version = os.environ["TAG"].removeprefix("v")
+          text = replace_mcp_server_json_version(path.read_text(encoding="utf-8"), version)
+          path.write_text(text, encoding="utf-8")
+          PY
 
       - name: Validate server.json
         run: ./mcp-publisher validate

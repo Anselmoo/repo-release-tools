@@ -1030,3 +1030,18 @@ def test_remote_branch_exists_reports_a_git_that_cannot_answer(
     with pytest.raises(RuntimeError) as caught:
         git.remote_branch_exists(tmp_path, "origin", "b")
     assert str(caught.value) == message
+
+
+def test_read_file_at_returns_the_content_of_that_revision(tmp_path: Path) -> None:
+    """The text comes back unstripped and relative to the directory; no file means None."""
+    _init_repo(tmp_path)
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "a.txt").write_text("old\n\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "chore: x"], cwd=tmp_path, check=True)
+    (package / "a.txt").write_text("new\n", encoding="utf-8")
+
+    assert git.read_file_at(package, "HEAD", "a.txt") == "old\n\n"
+    assert git.read_file_at(tmp_path, "HEAD", "a.txt") is None
+    assert git.read_file_at(package, "--output=x", "a.txt") is None
