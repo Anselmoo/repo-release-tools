@@ -16,6 +16,7 @@ description: "Generated command reference for the Version & Release command grou
   - [What the command updates](#what-the-command-updates)
   - [Release workflow](#release-workflow)
   - [Changelog behavior](#changelog-behavior)
+  - [State locks](#state-locks)
   - [Safety notes](#safety-notes)
   - [Examples](#examples)
   - [Version target configuration reference](#version-target-configuration-reference)
@@ -155,6 +156,7 @@ Depending on the selected version group, the command can update:
 * dependency or documentation pins configured for the group, as the pin policy allows
 * the changelog file
 * lockfiles, when the group defines a lock command
+* the ``.rrt/`` docs, drift and artifacts locks that the bump makes stale
 
 ### Release workflow
 
@@ -166,7 +168,9 @@ Depending on the selected version group, the command can update:
 5. Update the changelog unless ``--no-changelog`` is set.
 6. Run the configured lock and generated-asset commands unless
    ``--no-update`` is set.
-7. Create the release branch and stage or commit the resulting changes.
+7. Refresh the ``.rrt/`` locks the bump made stale, unless ``--no-update``
+   is set.
+8. Create the release branch and stage or commit the resulting changes.
 
 ### Changelog behavior
 
@@ -183,6 +187,19 @@ below it so the placeholder stays at the top of the file.
 
 Generated entries are commit subjects that nobody has reviewed. The command
 therefore prints a warning with the entry count, the commit range and the reason.
+
+### State locks
+
+A bump can change files that the ``.rrt/`` docs, drift and artifacts locks
+fingerprint. Each lock that was current before the bump is regenerated and
+staged with the release.
+
+A lock that was already stale is left alone, because refreshing it would accept
+drift unrelated to the release. The command prints a warning with the fix command
+instead. A missing lock is never created.
+
+The artifacts lock is also left alone when the bump changes the ``inputs`` of a
+target. Its outputs may be out of date, so run ``rrt artifacts --regenerate``.
 
 ### Safety notes
 

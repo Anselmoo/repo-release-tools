@@ -794,6 +794,8 @@ def extract_docs_from_dir(
     """Recursively extract docs from all matching source files under *root*.
 
     Hidden directories (starting with ``.``) and ``__pycache__`` are skipped.
+    Only the path below *root* counts, so a checkout inside a hidden directory
+    gives the same entries for an absolute *root* as for ``Path(".")``.
     """
     all_entries: list[DocEntry] = []
     valid_exts = {ext for lang in config.languages for ext in _LANG_EXTENSIONS.get(lang, ())}
@@ -801,7 +803,9 @@ def extract_docs_from_dir(
 
     for path in sorted(src_dir.rglob("*")):
         # Skip hidden dirs and pycache
-        if any(part.startswith(".") or part == "__pycache__" for part in path.parts):
+        if any(
+            part.startswith(".") or part == "__pycache__" for part in path.relative_to(root).parts
+        ):
             continue
         if path.suffix in valid_exts and path.is_file():
             all_entries.extend(extract_docs(path, config, relative_to=root))

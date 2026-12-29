@@ -70,6 +70,7 @@ Depending on the selected version group, the command can update:
 * dependency or documentation pins configured for the group, as the pin policy allows
 * the changelog file
 * lockfiles, when the group defines a lock command
+* the ``.rrt/`` docs, drift and artifacts locks that the bump makes stale
 
 ## Release workflow
 
@@ -81,7 +82,9 @@ Depending on the selected version group, the command can update:
 5. Update the changelog unless ``--no-changelog`` is set.
 6. Run the configured lock and generated-asset commands unless
    ``--no-update`` is set.
-7. Create the release branch and stage or commit the resulting changes.
+7. Refresh the ``.rrt/`` locks the bump made stale, unless ``--no-update``
+   is set.
+8. Create the release branch and stage or commit the resulting changes.
 
 ## Changelog behavior
 
@@ -98,6 +101,19 @@ below it so the placeholder stays at the top of the file.
 
 Generated entries are commit subjects that nobody has reviewed. The command
 therefore prints a warning with the entry count, the commit range and the reason.
+
+## State locks
+
+A bump can change files that the ``.rrt/`` docs, drift and artifacts locks
+fingerprint. Each lock that was current before the bump is regenerated and
+staged with the release.
+
+A lock that was already stale is left alone, because refreshing it would accept
+drift unrelated to the release. The command prints a warning with the fix command
+instead. A missing lock is never created.
+
+The artifacts lock is also left alone when the bump changes the ``inputs`` of a
+target. Its outputs may be out of date, so run ``rrt artifacts --regenerate``.
 
 ## Safety notes
 
@@ -146,6 +162,7 @@ from repo_release_tools.changelog import (
     parse_conventional_commit,
     promote_unreleased,
 )
+from repo_release_tools.commands._bump_locks import BumpLocks
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._common import (
     describe_config_load_error,
@@ -547,7 +564,7 @@ def finalize_bump_git(
         label=f"git checkout {create_flag}",
     )
 
-    # changed_paths contains version-target paths followed by pin paths (already deduplicated).
+    # changed_paths contains version-target paths followed by pin paths and refreshed .rrt locks.
     files_to_stage = [str(path.relative_to(root)) for path in changed_paths]
     for path in group.generated_files:
         if path.exists():
@@ -885,10 +902,10 @@ def _cmd_bump_batch(
     Reuses every per-group helper ``cmd_bump`` already has --
     :func:`resolve_bump_target`, :func:`run_preflight`, :func:`apply_bump_files`,
     :func:`resolve_changelog_mode`, :func:`update_changelog`,
-    :func:`refresh_bump_lockfile`, :func:`refresh_bump_generated_assets`, and
-    :func:`finalize_bump_git` -- unchanged. Each group gets its own release
-    branch and commit, identical to running ``rrt bump`` once per group by
-    hand. Every group is resolved and validated before anything is written
+    :func:`refresh_bump_lockfile`, :func:`refresh_bump_generated_assets`,
+    :class:`BumpLocks`, and :func:`finalize_bump_git` -- unchanged. Each group
+    gets its own release branch and commit, identical to running ``rrt bump``
+    once per group by hand. Every group is resolved and validated before anything is written
     (fail-fast, no partial state); any failure -- in validation or during
     apply -- stops the whole batch immediately.
     """
@@ -962,6 +979,8 @@ def _cmd_bump_batch(
                     f"Branch '{branch_name}' already exists. Resetting it with --force."
                 )
 
+        locks = BumpLocks.measure(config, root, enabled=not opts.no_update)
+
         pr.section("Updating version strings")
 
         apply_group, apply_config = apply_pin_override(group, config, opts)
@@ -993,6 +1012,14 @@ def _cmd_bump_batch(
                 group, root, dry_run=opts.dry_run, verbose=verbose
             ):
                 return 1
+
+        changed_paths += locks.refresh(
+            group,
+            changed_paths,
+            changelog=not opts.no_changelog,
+            dry_run=opts.dry_run,
+            verbose=verbose,
+        )
 
         finalize_bump_git(
             group,
@@ -1099,6 +1126,8 @@ def cmd_bump(args: argparse.Namespace) -> int:
             p = VerbosePrinter(verbose=verbose)
             p.line(msg)
 
+    locks = BumpLocks.measure(config, root, enabled=not opts.no_update)
+
     p.section("Updating version strings")
 
     apply_group, apply_config = apply_pin_override(group, config, opts)
@@ -1132,6 +1161,14 @@ def cmd_bump(args: argparse.Namespace) -> int:
     if group.generated_assets and not opts.no_update:
         if not refresh_bump_generated_assets(group, root, dry_run=opts.dry_run, verbose=verbose):
             return 1
+
+    changed_paths += locks.refresh(
+        group,
+        changed_paths,
+        changelog=not opts.no_changelog,
+        dry_run=opts.dry_run,
+        verbose=verbose,
+    )
 
     finalize_bump_git(
         group,

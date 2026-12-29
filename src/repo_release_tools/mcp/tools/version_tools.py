@@ -177,6 +177,7 @@ def register(mcp: FastMCP) -> None:
                 pin_group, pin_config = bump_cmd.apply_pin_override(
                     target_group, config, group_opts
                 )
+                locks = bump_cmd.BumpLocks.measure(config, root)
                 changed_paths = bump_cmd.apply_bump_files(
                     pin_group, new, pin_config, dry_run=dry_run
                 )
@@ -204,6 +205,10 @@ def register(mcp: FastMCP) -> None:
                     raise RuntimeError(
                         f"Generated asset refresh failed for group {target_group.name!r}."
                     )
+
+                changed_paths += locks.refresh(
+                    target_group, changed_paths, changelog=True, dry_run=dry_run
+                )
 
                 bump_cmd.finalize_bump_git(
                     target_group,

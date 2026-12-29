@@ -835,6 +835,19 @@ def _compute_inputs_hash(inputs_globs: list[str], repo_root: Path) -> str | None
     return f"sha256:{combined.hexdigest()}"
 
 
+def artifact_inputs_hashes(
+    artifact_targets: list[dict[str, Any]], repo_root: Path
+) -> list[str | None]:
+    """Return the combined ``inputs`` hash of each artifact target, in order.
+
+    An entry is ``None`` when the target has no ``inputs`` or none match a file.
+    Comparing two results shows which targets' inputs changed in between.
+    """
+    return [
+        _compute_inputs_hash(target.get("inputs", []), repo_root) for target in artifact_targets
+    ]
+
+
 def build_artifacts_lock(
     artifact_targets: list[dict[str, Any]],
     repo_root: Path,

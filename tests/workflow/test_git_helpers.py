@@ -968,3 +968,14 @@ def test_default_branch_without_remote_is_none(isolated_git: None, tmp_path: Pat
     _commit_file(tmp_path, "a.txt", "one")
 
     assert git.default_branch(tmp_path) is None
+
+
+def test_is_ignored_skips_tracked_files_and_plain_directories(tmp_path: Path) -> None:
+    assert git.is_ignored(tmp_path, "a.lock") is False
+    _init_repo(tmp_path)
+    (tmp_path / "a.lock").write_text("", encoding="utf-8")
+    subprocess.run(["git", "add", "a.lock"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text("*.lock\n", encoding="utf-8")
+    assert git.is_ignored(tmp_path, "a.lock") is False
+    assert git.is_ignored(tmp_path, "b.lock") is True
+    assert git.is_ignored(tmp_path, "b.txt") is False
