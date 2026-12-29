@@ -1296,7 +1296,9 @@ def _load_pin_targets(root: Path, raw_pins: object) -> list[PinTarget]:
                     raise ValueError(
                         f"pin_targets path glob {raw_path!r} resolved to {matched_resolved} which is outside repository root {root_resolved}",
                     )
-                pin = PinTarget(path=matched_resolved, pattern=raw_pattern, policy=policy)
+                pin = PinTarget(
+                    path=matched_resolved, pattern=raw_pattern, policy=policy, origin=raw_path
+                )
                 pin.validate()
                 pins.append(pin)
             continue
@@ -1310,7 +1312,9 @@ def _load_pin_targets(root: Path, raw_pins: object) -> list[PinTarget]:
             raise ValueError(
                 f"pin_targets path {raw_path!r} resolves to {candidate_resolved} which is outside repository root {root_resolved}",
             )
-        pin = PinTarget(path=candidate_resolved, pattern=raw_pattern, policy=policy)
+        pin = PinTarget(
+            path=candidate_resolved, pattern=raw_pattern, policy=policy, origin=raw_path
+        )
         pin.validate()
         pins.append(pin)
     return pins

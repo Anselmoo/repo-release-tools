@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ from fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 
 from repo_release_tools import __version__ as _PKG_VERSION
+from repo_release_tools.config import VersionGroup
 from repo_release_tools.mcp.models import BumpGroupResult, ConfigError, VersionGroupResult
 from repo_release_tools.version.scheme import VERSION_SCHEMES
 from repo_release_tools.version.semver import PRERELEASE_BASES
@@ -129,39 +131,38 @@ def register(mcp: FastMCP) -> None:
         except ValueError as exc:
             return {"error": str(exc)}
 
-        def options_for(group_name: str) -> bump_cmd.Options:
-            """Return the CLI options that this call stands for, for one group."""
-            return bump_cmd.Options(
-                bump=level,
-                group=group_name,
-                dry_run=dry_run,
-                force=False,
-                no_commit=False,
-                no_verify=False,
-                no_changelog=False,
-                no_pin_sync=pin_sync is False,
-                pin_sync=pin_sync is True,
-                no_update=False,
-                include_maintenance=False,
-                changelog_mode=None,
-                base_branch=None,
-                calver_scheme="YYYY.MM.DD",
-                verbose=0,
-                prerelease_base=base,
-                version_scheme=scheme,
-            )
-
-        plans = [
-            (target_group, bump_cmd.try_resolve_bump(config, options_for(target_group.name)))
-            for target_group in groups
-        ]
+        run_opts = bump_cmd.Options(
+            bump=level,
+            group=None,
+            dry_run=dry_run,
+            force=False,
+            no_commit=False,
+            no_verify=False,
+            no_changelog=False,
+            no_pin_sync=pin_sync is False,
+            pin_sync=pin_sync is True,
+            no_update=False,
+            include_maintenance=False,
+            changelog_mode=None,
+            base_branch=None,
+            calver_scheme="YYYY.MM.DD",
+            verbose=0,
+            prerelease_base=base,
+            version_scheme=scheme,
+        )
+        plans: list[tuple[VersionGroup, bump_cmd.Options, bump_cmd.BumpTarget | str]] = []
+        for target_group in groups:
+            group_opts = dataclasses.replace(run_opts, group=target_group.name)
+            resolution = bump_cmd.try_resolve_bump(config, group_opts)
+            plans.append((target_group, group_opts, resolution))
         unwritable = bump_cmd.find_unwritable_groups(
-            resolved for _, resolved in plans if not isinstance(resolved, str)
+            (resolved for _, _, resolved in plans if not isinstance(resolved, str)),
+            config,
+            run_opts,
         )
         total = float(len(groups))
         results: list[BumpGroupResult] = []
-        for i, (target_group, resolved) in enumerate(plans):
-            group_opts = options_for(target_group.name)
+        for i, (target_group, group_opts, resolved) in enumerate(plans):
             if isinstance(resolved, str):
                 results.append(BumpGroupResult(group=target_group.name, error=resolved))
                 if total > 0:

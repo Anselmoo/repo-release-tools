@@ -219,18 +219,23 @@ def render_version_updates(
     return updates
 
 
-def validate_bump_writes(group: VersionGroup, version: str) -> None:
+def validate_bump_writes(
+    group: VersionGroup, version: str, config: RrtConfig | None = None
+) -> None:
     """Raise when bumping *group* to *version* would fail on one of its files.
 
     Every bump surface runs this for all of its groups before the first write, so a
-    file that cannot be updated leaves no half-finished release behind.
+    file that cannot be updated leaves no half-finished release behind. *config* adds
+    the pin targets to the check; a bump that never writes pins leaves it out.
 
     Raises:
-        RuntimeError: As :func:`render_version_updates` does, also for a file that
-            cannot be read or parsed.
+        RuntimeError: As :func:`render_version_updates` and :func:`plan_pins` do, also
+            for a file that cannot be read or parsed.
     """
     try:
         render_version_updates(group.version_targets, version)
+        if config is not None:
+            plan_pins(group.pin_targets + config.global_pin_targets, version, config)
     except (OSError, ValueError) as exc:
         raise RuntimeError(str(exc)) from exc
 
@@ -754,6 +759,102 @@ def partition_pins(
     return to_update, kept
 
 
+@dataclass(frozen=True, slots=True)
+class DeadPinTarget:
+    """One configured pin target whose pattern matches in none of its files.
+
+    *origin* is the configured path or glob and *file_count* the number of files it
+    covers. A glob where at least one file has a pin is not dead.
+    """
+
+    origin: str
+    pattern: str
+    file_count: int
+    policy: str | None
+
+    @property
+    def message(self) -> str:
+        """Return the diagnostic that every surface reports for this target."""
+        noun = "file" if self.file_count == 1 else "files"
+        return f"{self.origin}: pin target matched 0 pins across {self.file_count} {noun}"
+
+
+def split_dead_pins(
+    pins: Iterable[PinTarget],
+) -> tuple[list[PinTarget], list[DeadPinTarget]]:
+    """Split *pins* into the usable ones and the configured targets that match nothing.
+
+    Pins belong to one target when they share origin and pattern; a pin without an
+    origin stands alone. A target with a missing file or an invalid pattern counts as
+    usable, because those have their own, more precise errors.
+    """
+    entries: dict[tuple[str, str], list[PinTarget]] = {}
+    for pin in pins:
+        entries.setdefault((pin.origin or str(pin.path), pin.pattern), []).append(pin)
+
+    live: list[PinTarget] = []
+    dead: list[DeadPinTarget] = []
+    for (origin, pattern), members in entries.items():
+        if any(_may_hold_pin(pin) for pin in members):
+            live.extend(members)
+        else:
+            file_count = len({pin.path for pin in members})
+            dead.append(DeadPinTarget(origin, pattern, file_count, members[0].policy))
+    return live, dead
+
+
+def _may_hold_pin(pin: PinTarget) -> bool:
+    """Return False only when *pin*'s file is there and holds no match for its pattern."""
+    if not pin.path.exists():
+        return True
+    try:
+        return bool(find_pins(_read_text(pin.path), pin.pattern))
+    except re.error:
+        return True
+
+
+@dataclass(frozen=True, slots=True)
+class PinPlan:
+    """What a bump does with its pin targets: write, leave to the policy, or only report."""
+
+    to_update: list[PinTarget]
+    kept: list[PinTarget]
+    dead: list[DeadPinTarget]
+
+
+def plan_pins(pins: Iterable[PinTarget], version: str, config: RrtConfig) -> PinPlan:
+    """Decide what bumping to *version* does with *pins*, without writing.
+
+    Under ``pin_target_missing = "warn"`` a target or a file without a pin is left
+    for the caller to report. Targets that the pin policy keeps in place are never
+    written, so they cannot fail a bump, but a dead one is still in the plan.
+
+    Raises:
+        RuntimeError: When a file to update is missing, or, unless the setting is
+            ``"warn"``, when a target or file to update holds no pin.
+    """
+    live, dead = split_dead_pins(pins)
+    to_update, kept = partition_pins(live, version, config)
+    strict = config.pin_target_missing != "warn"
+    for target in dead:
+        if strict and not pins_frozen(version, target.policy or config.pin_policy):
+            raise RuntimeError(f"{target.message}. {_PIN_WARN_HINT}")
+    for pin in to_update:
+        if not pin.path.exists():
+            raise RuntimeError(f"Pin target file {pin.path} does not exist")
+        if strict and not find_pins(_read_text(pin.path), pin.pattern):
+            raise RuntimeError(_no_pin_message(pin.path))
+    return PinPlan(to_update, kept, dead)
+
+
+_PIN_WARN_HINT = 'Set pin_target_missing = "warn" in [tool.rrt] to downgrade to a warning.'
+
+
+def _no_pin_message(path: Path) -> str:
+    """Return the error for one file of a pin target that holds no pin."""
+    return f"Pin pattern did not match in {path}. {_PIN_WARN_HINT}"
+
+
 def count_pins(pins: Iterable[PinTarget]) -> int:
     """Count the versions pinned by *pins*; a missing file holds none."""
     return sum(
@@ -788,10 +889,7 @@ def replace_pin_in_file(
         if pin_target_missing == "warn":
             p.warn(f"Pin pattern did not match in {path} — skipping")
             return
-        raise RuntimeError(
-            f"Pin pattern did not match in {path}. "
-            'Set pin_target_missing = "warn" in [tool.rrt] to downgrade to a warning.'
-        )
+        raise RuntimeError(_no_pin_message(path))
 
     updated = replace_pins(text, target.pattern, new_version)
     if updated == text:

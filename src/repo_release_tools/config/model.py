@@ -290,11 +290,16 @@ class PinTarget:
     With an empty group 3, rrt also reads the version suffix that directly
     follows group 2 (``-rc.1``, ``.dev2``, ``+build.5``), so a pattern that
     captures only ``X.Y.Z`` still replaces the whole pinned version.
+
+    ``origin`` is the configured ``path`` before glob expansion. Pin targets that
+    share it come from one ``[[pin_targets]]`` entry and are reported together. It
+    is only a label, so it takes no part in equality.
     """
 
     path: Path
     pattern: str
     policy: str | None = None
+    origin: str | None = field(default=None, compare=False)
 
     def validate(self) -> None:
         """Validate the pin target."""
