@@ -570,6 +570,19 @@ class ReleaseConfig:
 
 
 @dataclass(frozen=True)
+class McpConfig:
+    """MCP Registry settings under ``[tool.rrt.mcp]``, shared by all version groups.
+
+    Attributes:
+        publish_prereleases: Whether alpha, beta and rc versions go to the MCP
+            Registry. The registry marks the highest SemVer as its latest version, so
+            a published pre-release becomes the version that clients get.
+    """
+
+    publish_prereleases: bool = False
+
+
+@dataclass(frozen=True)
 class VersionGroup:
     """A coordinated release unit inside a repository."""
 
@@ -1386,6 +1399,7 @@ class RrtConfig:
     architecture: ArchitectureConfig | None = None
     artifact_protection: ArtifactProtection | None = None
     git: GitConfig = field(default_factory=GitConfig)
+    mcp: McpConfig = field(default_factory=McpConfig)
     tree: TreeConfig = field(default_factory=TreeConfig)
     gates: tuple[GateSpec, ...] = ()
     artifact_targets: list[ArtifactTarget] = field(default_factory=list)

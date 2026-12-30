@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from repo_release_tools.config import load_config
-from repo_release_tools.config.model import ReleaseConfig
+from repo_release_tools.config.model import McpConfig, ReleaseConfig
 from repo_release_tools.config.reference import render_reference_toml
 from repo_release_tools.sync.providers import PROVIDERS
 
@@ -124,3 +124,34 @@ def test_schema_describes_release() -> None:
     assert group["release"] == {"$ref": "#/properties/release"}
     parsed = tomllib.loads(render_reference_toml(schema))["tool"]["rrt"]
     assert set(parsed["release"]) == set(release["properties"])
+
+
+@pytest.mark.parametrize(
+    ("table", "expected"),
+    [("", False), ("[tool.rrt.mcp]\n", False)]
+    + [(f"[tool.rrt.mcp]\npublish_prereleases = {str(v).lower()}\n", v) for v in (True, False)],
+)
+def test_mcp_table(tmp_path: Path, table: str, expected: bool) -> None:
+    config = load_config(_write(tmp_path, table + _TARGET))
+    assert config.mcp == McpConfig(publish_prereleases=expected)
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        ("mcp = 1", "tool.rrt.mcp must be a table"),
+        ("mcp = { publish_prereleases = 1 }", "publish_prereleases must be a boolean"),
+        ("mcp = { publish_prerelease = true }", "mcp has unknown keys: publish_prerelease"),
+    ],
+)
+def test_mcp_rejects_bad_values(tmp_path: Path, table: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        load_config(_write(tmp_path, f"[tool.rrt]\n{table}\n{_TARGET}"))
+
+
+def test_schema_describes_mcp() -> None:
+    schema = json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))["properties"]["mcp"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["properties"]) == {field.name for field in fields(McpConfig)}
+    default = schema["properties"]["publish_prereleases"]["default"]
+    assert default is McpConfig().publish_prereleases

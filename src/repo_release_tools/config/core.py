@@ -88,7 +88,7 @@ from .model import (
     find_changelog_file,
     is_missing_tool_rrt_error,
 )
-from .release_config import _load_release_config
+from .release_config import _load_mcp_config, _load_release_config
 
 
 def load_config(root: Path) -> RrtConfig:
@@ -901,6 +901,7 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
         architecture=_load_architecture_config(raw.get("architecture")),
         artifact_protection=_load_artifact_protection(raw.get("artifact_protection")),
         git=_load_git_config(raw.get("git")),
+        mcp=_load_mcp_config(raw.get("mcp")),
         tree=_load_tree_config(raw.get("tree")),
         gates=_load_gates(raw.get("gates")),
         artifact_targets=_load_artifact_targets(raw.get("artifact_targets", [])),
