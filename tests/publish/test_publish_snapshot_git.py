@@ -93,7 +93,8 @@ def _spec(root: Path, *, exclude: tuple[str, ...] = (), **changes: str) -> Snaps
         "branch": "main",
         "message": "Initial commit",
     }
-    return build_snapshot(root, **{**options, **changes}, exclude=exclude)
+    options.update(changes)
+    return build_snapshot(root, **options, exclude=exclude)
 
 
 # --- resolve_push_url ------------------------------------------------------

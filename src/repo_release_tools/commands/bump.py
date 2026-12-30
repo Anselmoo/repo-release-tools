@@ -1514,6 +1514,25 @@ kind = "package_lock_json"
 Give the target the same `ci_format` as its `package.json`, if that one has any.
 Otherwise `rrt ci-version apply` changes only one of the two files.
 
+### Citation files
+
+`citation_cff`, `codemeta_json` and `zenodo_json` change the version and the release date
+together. The date is the day of the bump in UTC. A file without a date field gets none.
+
+| Kind | File | Date field |
+|---|---|---|
+| `citation_cff` | `CITATION.cff` | `date-released` |
+| `codemeta_json` | `codemeta.json` | `dateModified` |
+| `zenodo_json` | `.zenodo.json` | `publication_date` |
+
+```toml
+[[tool.rrt.version_targets]]
+path = "CITATION.cff"
+kind = "citation_cff"
+```
+
+The version must already be there. Dates below `preferred-citation` stay as they are.
+
 ### `pin_target_missing`
 
 Controls what happens when a `[[tool.rrt.pin_targets]]` entry pattern

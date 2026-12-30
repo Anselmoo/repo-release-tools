@@ -1237,7 +1237,7 @@ def test_single_group_renders_group_token_from_configured_prefix(
 
 
 def _spelled(config: RrtConfig, **fields: str) -> RrtConfig:
-    groups = [dataclasses.replace(group, **fields) for group in config.version_groups]  # ty: ignore[invalid-argument-type]
+    groups = [dataclasses.replace(group, **fields) for group in config.version_groups]
     return dataclasses.replace(config, version_groups=groups)
 
 

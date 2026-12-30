@@ -806,31 +806,24 @@ _LOCK_MERGE_FALLBACK = (
 )
 
 
-def _read_tree_lock_paths(path: Path, *, as_base: bool = False) -> set[str]:
+def _read_tree_lock_paths(path: Path) -> set[str]:
     """Return the ``snapshot.paths`` of the schema-2 tree lock at *path*.
 
     Args:
         path: Lock file to read.
-        as_base: Read the merge base. A missing, empty or legacy (schema-less)
-            base is an empty path set, so the merge keeps everything both
-            sides have. That covers the add/add case and a branch that was
-            cut before the lock moved to schema 2.
 
     Returns:
         The locked paths.
 
     Raises:
         ValueError: The file is unreadable, not valid TOML, a legacy lock
-            without a schema (unless *as_base*), or its ``snapshot.paths`` is
-            not a string list.
+            without a schema, or its ``snapshot.paths`` is not a string list.
     """
     try:
         data = read_lock(path)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ValueError(f"{path}: cannot be parsed ({exc})") from exc
     if tree_lock_is_legacy(data):
-        if as_base:
-            return set()
         raise ValueError(f"{path}: not a schema-2 tree lock (missing or legacy format)")
     snapshot = data.get("snapshot")
     paths = snapshot.get("paths") if isinstance(snapshot, dict) else None
@@ -843,11 +836,11 @@ def run_lock_merge(base: Path, ours: Path, theirs: Path, *, target: str = "") ->
     """Run the tree-lock merge driver and write the result into *ours*.
 
     Git calls the driver as ``lock-merge %O %A %B %P``. The merged lock is
-    the three-way set merge of the three path lists. A missing, empty or
-    legacy *base* is an empty set, so the result is *ours* and *theirs*
-    combined. A legacy or unparsable *ours* or *theirs*, or an unparsable
-    *base*, leaves *ours* untouched and returns 1, so git keeps its normal
-    conflict; the fix is then ``rrt tree --snapshot`` on the merged tree. The
+    the three-way set merge of the three path lists. A missing, legacy or
+    unparsable file, the *base* included, leaves *ours* untouched and returns
+    1, so git keeps its normal conflict. Without a base, a path that one side
+    deleted looks like one that the other side added, and would come back. The
+    fix is then ``rrt tree --snapshot`` on the merged tree. The
     result replaces *ours* atomically, so a failed write keeps it intact too.
 
     Args:
@@ -861,7 +854,7 @@ def run_lock_merge(base: Path, ours: Path, theirs: Path, *, target: str = "") ->
     """
     try:
         merged = merge_tree_lock_paths(
-            _read_tree_lock_paths(base, as_base=True),
+            _read_tree_lock_paths(base),
             _read_tree_lock_paths(ours),
             _read_tree_lock_paths(theirs),
         )
@@ -2111,7 +2104,7 @@ git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"
 
 Without them git falls back to its normal text merge. Nothing breaks, but the lock may conflict.
 A legacy or unparsable side makes the driver exit 1 and leave git's normal conflict.
-A legacy merge base is treated as empty, so the merge keeps both sides.
+So does a missing or legacy merge base, because deleted paths would come back without it.
 Whatever the driver cannot settle is fixed by running `rrt tree --snapshot` on the merged tree.
 
 Projects that install `rrt-hooks` only through pre-commit have no `rrt-hooks` on

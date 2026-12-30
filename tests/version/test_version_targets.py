@@ -1145,7 +1145,7 @@ def test_regex_kinds_cover_all_regex_shaped_target_kinds() -> None:
 
     ``_REGEX_KINDS`` is the single source of truth for every regex-shaped
     kind; it must cover exactly every valid kind except the JSON-shaped ones
-    (``_JSON_KINDS``) and ``pattern`` (user-supplied, not in
+    (``_JSON_KINDS``), ``citation_cff`` (version and date) and ``pattern`` (user-supplied, not in
     VALID_TARGET_KINDS).
     """
     assert _JSON_KINDS == {
@@ -1153,8 +1153,10 @@ def test_regex_kinds_cover_all_regex_shaped_target_kinds() -> None:
         "package_lock_json",
         "mcp_server_json",
         "mcpb_manifest",
+        "codemeta_json",
+        "zenodo_json",
     }
-    assert set(_REGEX_KINDS) == VALID_TARGET_KINDS - _JSON_KINDS
+    assert set(_REGEX_KINDS) == VALID_TARGET_KINDS - _JSON_KINDS - {"citation_cff"}
 
 
 # ---------------------------------------------------------------------------
@@ -1310,3 +1312,81 @@ def test_npm_and_cargo_manifests_keep_the_semver_spelling(tmp_path: Path) -> Non
     pep440 = VersionTarget(path=package, kind="package_json", ci_format="pep440")
     replace_version_in_file(pep440, "1.1.0rc2", dry_run=False)
     assert '"1.1.0rc2"' in package.read_text(encoding="utf-8")
+
+
+# -- citation files -----------------------------------------------------------
+
+_CFF = """cff-version: 1.2.0
+version: {version}
+date-released: {date}
+preferred-citation:
+  version: 0.1.0
+  date-released: 2001-01-01
+"""
+
+
+@pytest.fixture
+def today(monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setattr("repo_release_tools.version.targets._release_date", lambda: "2030-02-03")
+    return "2030-02-03"
+
+
+@pytest.mark.parametrize(
+    ("before", "date", "new", "after", "new_date"),
+    [
+        ("1.0.0", "2020-01-01", "1.1.0", "1.1.0", "2030-02-03"),
+        ('"1.0.0"  # x', "'2020-01-01'", "1.1.0", '"1.1.0"  # x', "'2030-02-03'"),
+        ("1.0.0", "2020-01-01 # x", "2030.02", '"2030.02"', "2030-02-03 # x"),
+    ],
+)
+def test_citation_cff(
+    tmp_path: Path, today: str, before: str, date: str, new: str, after: str, new_date: str
+) -> None:
+    from repo_release_tools.config import VersionTarget
+    from repo_release_tools.version.targets import read_version_string, replace_version_in_file
+
+    path = tmp_path / "CITATION.cff"
+    path.write_text(_CFF.format(version=before, date=date), encoding="utf-8")
+    target = VersionTarget(path=path, kind="citation_cff")
+    assert read_version_string(target) == "1.0.0"
+    replace_version_in_file(target, new, dry_run=False)
+    assert path.read_text(encoding="utf-8") == _CFF.format(version=after, date=new_date)
+    assert read_version_string(target) == new
+
+
+def test_citation_cff_without_a_version_or_date(tmp_path: Path, today: str) -> None:
+    from repo_release_tools.config import VersionTarget
+    from repo_release_tools.version import targets
+
+    assert targets.replace_citation_cff_version("version: 1.0.0\n", "1.1.0") == "version: 1.1.0\n"
+    path = tmp_path / "CITATION.cff"
+    path.write_text("cff-version: 1.2.0\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="top-level version"):
+        targets.read_version_string(VersionTarget(path=path, kind="citation_cff"))
+
+
+@pytest.mark.parametrize(
+    ("kind", "field"), [("codemeta_json", "dateModified"), ("zenodo_json", "publication_date")]
+)
+def test_citation_json(tmp_path: Path, today: str, kind: str, field: str) -> None:
+    import json
+
+    from repo_release_tools.config import VersionTarget
+    from repo_release_tools.version.targets import read_version_string, replace_version_in_file
+
+    path = tmp_path / "citation.json"
+    target = VersionTarget(path=path, kind=kind)
+    for dates in ({field: "2020-01-01", "datePublished": "2001-01-01"}, {}):
+        path.write_text(json.dumps({"version": "1.0.0", **dates}), encoding="utf-8")
+        assert read_version_string(target) == "1.0.0"
+        replace_version_in_file(target, "1.1.0", dry_run=False)
+        expected = {"version": "1.1.0", **dates} | ({field: today} if dates else {})
+        assert json.loads(path.read_text(encoding="utf-8")) == expected
+
+
+def test_release_date_is_an_iso_date() -> None:
+    import datetime as dt
+
+    from repo_release_tools.version.targets import _release_date
+
+    assert dt.date.fromisoformat(_release_date())

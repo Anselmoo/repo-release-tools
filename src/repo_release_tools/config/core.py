@@ -624,6 +624,8 @@ def _describe_version_target(target: VersionTarget, *, root: Path) -> str:
             return f"{relative} ([project].version)"
         case "package_json" | "package_lock_json" | "mcp_server_json" | "mcpb_manifest":
             return f"{relative} (version)"
+        case "citation_cff" | "codemeta_json" | "zenodo_json":
+            return f"{relative} (version and date)"
         case "python_version":
             return f"{relative} (__version__)"
         case "go_version":

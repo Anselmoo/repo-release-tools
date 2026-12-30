@@ -11,6 +11,7 @@ The command is read-only and intentionally deterministic:
 - optional depth limiting for large repositories
 - optional hidden-file inclusion
 - optional directories-only mode
+- optional path filters
 
 ## Ignore behavior
 
@@ -36,6 +37,12 @@ local skip list for well-known transient directories (for example `.git`,
 - `--max-depth N` limits recursion depth (unlimited by default)
 - `--dirs-only` suppresses files
 - `--show-hidden` includes dotfiles and dot-directories
+- `--only GLOB` shows the matching paths and the folders that lead to them
+- `--exclude GLOB` leaves the matching paths out
+
+Both filters can be repeated, and `--exclude` wins. A glob is matched against the path
+below the root. `*` stays inside one folder and `**` crosses folders. A matching folder
+stands for everything in it.
 
 ## Failure behavior
 
@@ -95,6 +102,7 @@ rrt tree
 rrt tree --format ascii
 rrt tree --format markdown --max-depth 3
 rrt tree --root src/repo_release_tools --dirs-only
+rrt tree --only src --only 'docs/**/*.md' --exclude '**/_*'
 rrt tree --format markdown --inject README.md --anchor project-tree
 rrt tree --format markdown --inject README.md --anchor project-tree --dry-run
 rrt tree --check --strict --json
@@ -147,6 +155,10 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     `--dirs-only` leaves symlinks to directories out.
 - A repo with a tracked symlink to a directory and a legacy hash lock shows
     drift once. Run `rrt tree --snapshot` to clear it.
+- `--only` and `--exclude` change what is shown, never what is recorded. They are refused
+    with `--snapshot`, `--check`, `--manifest`, `--compressed` and `--fix-empty-dirs`.
+- A filter sees only what the other options leave. With `--dirs-only`, a glob for files
+    matches nothing.
 - The root itself is not printed as a tree node; output begins with its
     children.
 - Rich formatting is optional and never required for baseline output.
@@ -276,6 +288,7 @@ from repo_release_tools.tools.inject import (
     ANCHOR_START_TOKEN,
     replace_anchored_block,
 )
+from repo_release_tools.tools.path_globs import matches_any
 from repo_release_tools.ui import GLYPHS, IS_LEGACY_TERMINAL, DryRunPrinter
 from repo_release_tools.workflow import git
 
@@ -805,6 +818,39 @@ def _build_entries(
     return result
 
 
+def filter_entries(
+    entries: list[TreeEntry], *, only: tuple[str, ...] = (), exclude: tuple[str, ...] = ()
+) -> list[TreeEntry]:
+    """Return the *entries* that the path globs leave.
+
+    A matching directory stands for everything in it. Directories that lead to a match stay,
+    and directories that the filter emptied go.
+
+    Args:
+        entries: The walked tree model.
+        only: Globs of the paths to keep; empty keeps all.
+        exclude: Globs of the paths to drop; they win over *only*.
+
+    Raises:
+        ValueError: For an invalid glob.
+    """
+    only, exclude = (tuple(glob.rstrip("/") for glob in globs) for globs in (only, exclude))
+
+    def visit(nodes: list[TreeEntry], prefix: str, inside: bool) -> list[TreeEntry]:
+        kept: list[TreeEntry] = []
+        for name, is_dir, children in nodes:
+            path = f"{prefix}{name}"
+            if matches_any(path, exclude):
+                continue
+            wanted = inside or matches_any(path, only)
+            left = visit(children, f"{path}/", wanted) if children else children
+            if left or (wanted and not children):
+                kept.append((name, is_dir, left))
+        return kept
+
+    return visit(entries, "", not only)
+
+
 def _warn_for_empty_directories(
     entries: list[TreeEntry],
     warnings: list[str],
@@ -1248,6 +1294,8 @@ class Options:
     compressed: bool
     output: str | None
     json: bool
+    only: tuple[str, ...]
+    exclude: tuple[str, ...]
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> Options:
@@ -1300,6 +1348,8 @@ class Options:
             compressed=getattr(args, "compressed", False),
             output=getattr(args, "output", None),
             json=getattr(args, "json", False),
+            only=tuple(getattr(args, "only", None) or ()),
+            exclude=tuple(getattr(args, "exclude", None) or ()),
         )
 
 
@@ -1327,6 +1377,16 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
     if bool(inject_file) != bool(anchor_id):
         return _tree_error(
             p, "--inject and --anchor must be used together.", as_json=as_json, json_out=json_out
+        )
+
+    recording = opts.snapshot or opts.check or opts.manifest or opts.compressed
+    if (opts.only or opts.exclude) and (recording or opts.fix_empty_dirs):
+        return _tree_error(
+            p,
+            "--only and --exclude change the shown tree only; they cannot be used with "
+            "--snapshot, --check, --manifest, --compressed or --fix-empty-dirs.",
+            as_json=as_json,
+            json_out=json_out,
         )
 
     # The positional `path` argument, when given, takes precedence over `--root`.
@@ -1385,6 +1445,12 @@ def _cmd_tree(args: argparse.Namespace, json_out: IO[str]) -> int:
                 json_out=json_out,
             )
         return rc
+
+    if opts.only or opts.exclude:
+        try:
+            entries = filter_entries(entries, only=opts.only, exclude=opts.exclude)
+        except ValueError as exc:
+            return _tree_error(p, str(exc), as_json=as_json, json_out=json_out)
 
     fmt = opts.format
     absolute_paths: bool = opts.absolute
@@ -1575,6 +1641,20 @@ def _add_tree_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         default=False,
         help="Include dotfiles and dot-directories.",
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=None,
+        metavar="GLOB",
+        help="Show only matching paths, such as 'docs/**/*.md' or 'src'. Repeatable.",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=None,
+        metavar="GLOB",
+        help="Leave matching paths out; wins over --only. Repeatable.",
     )
     parser.add_argument(
         "--root",
