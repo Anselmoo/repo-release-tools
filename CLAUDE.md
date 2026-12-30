@@ -44,6 +44,7 @@ Three product surfaces share the same codebase:
 | `changelog.py` | Changelog parsing, `[Unreleased]` management, conventional commit → Keep-a-Changelog bullet. `SECTION_MAP` controls which commit type lands in which section (`chore/ci/build/test/deps` → Maintenance, which does **not** require a changelog entry) |
 | `config/` | Configuration loading and model management — loads `[tool.rrt]` from `pyproject.toml`, `.rrt.toml`, `Cargo.toml`, or `package.json`. Contains `core.py` (parsing/discovery), `model.py` (type-safe config schema), and `docs_config.py` (docs-specific rules). |
 | `version/targets.py` | Read/write versions across pep621, package.json, go_version, python_version, and custom regex targets |
+| `version/distribution.py` | Compares the files that ship one release: version targets of a group, `server.json` fields, Dockerfile label. Shared by `rrt release check`, `rrt doctor` and their MCP tools. |
 | `version/semver.py` | Semantic versioning bump logic (MAJOR.MINOR.PATCH with pre-release/build support per semver 2.0). |
 | `version/calver.py` | Calendar versioning bump logic (YYYY.MM, YYYY.MM.DD, YYYY.M.D schemes; bumps to current date or increments micro if today's version exists). |
 | `workflow/git.py` | Low-level git helpers |
