@@ -176,6 +176,7 @@
               "pep621",
               "package_json",
               "mcp_server_json",
+              "mcpb_manifest",
               "python_version",
               "go_version",
               "cargo_toml",
@@ -246,6 +247,16 @@
         "package": { "type": "string", "description": "Upstream package name (vendor/name for packagist)." },
         "provider": { "type": "string", "enum": ["pypi", "npm", "nuget", "crates", "packagist"], "default": "pypi" },
         "commit_message": { "type": "string", "default": "Mirror: {version}", "description": "Commit message template for 'rrt sync --bump --commit'; {version} is substituted." }
+      },
+      "additionalProperties": false
+    },
+    "release": {
+      "type": "object",
+      "description": "Where this repository publishes, read by `rrt release verify` and `rrt release preflight`. A version_groups entry overrides each key. With several version groups, set `package` per group.",
+      "properties": {
+        "registry": { "type": "string", "enum": ["pypi", "npm", "nuget", "crates", "packagist"], "description": "Registry the release is published to. Unset, it is inferred from the primary version target: pyproject.toml gives pypi, package.json npm and Cargo.toml crates." },
+        "package": { "type": "string", "description": "Package name on that registry (vendor/name for packagist). Unset, it is the name in the primary version target." },
+        "watch_workflows": { "type": "array", "items": { "type": "string" }, "default": [], "description": "GitHub workflow file names whose latest completed runs on the default branch `rrt release preflight` checks (e.g. ['release-drafter.yml'])." }
       },
       "additionalProperties": false
     },
@@ -325,6 +336,9 @@
           },
           "upstream": {
             "$ref": "#/properties/upstream"
+          },
+          "release": {
+            "$ref": "#/properties/release"
           }
         }
       }

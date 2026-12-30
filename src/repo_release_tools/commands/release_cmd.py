@@ -13,7 +13,7 @@ For each resolved version group, the command checks:
 - version target files exist
 - version target values can be read
 - pin target patterns compile as regular expressions
-- pin target files contain at least one match
+- pin targets match, both as a whole and in each file
 - every pinned version, suffix included, matches the group's canonical version
 - the group changelog file exists
 
@@ -27,7 +27,9 @@ the end.
 
 - missing targets and missing changelog files are errors
 - unreadable version content is reported as a warning
-- pin patterns that compile but do not match are reported as a warning
+- a pin target that matches nothing in any of its files is one warning, such as
+  `docs/*.md: pin target matched 0 pins across 11 files`
+- a single file of a glob without a match is a warning that names the file
 - pins that hold a stale or corrupted version (drift from the group's
   canonical version) are reported as a warning
 - valid matches and readable targets are reported as OK
@@ -71,7 +73,11 @@ from pathlib import Path
 from repo_release_tools.commands._common import describe_config_load_error
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.commands.release_notes import register_subcommand as _register_notes
+from repo_release_tools.commands.release_preflight import (
+    register_subcommand as _register_preflight,
+)
 from repo_release_tools.commands.release_repair import register_subcommand as _register_repair
+from repo_release_tools.commands.release_verify import register_subcommand as _register_verify
 from repo_release_tools.config import (
     PinTarget,
     RrtConfig,
@@ -90,6 +96,7 @@ from repo_release_tools.version.targets import (
     find_pins,
     find_stale_pin,
     read_version_string,
+    split_dead_pins,
 )
 
 RELEASE_CHECK_EPILOG = "  $ rrt release check"
@@ -119,10 +126,11 @@ Error: version target 'src/myapp/__init__.py' not found
 → The file was moved or renamed. Update `path` in `pyproject.toml`.
 
 ```
-Error: pin target pattern has no matches in 'docs/conf.py'
+Warning: docs/*.md: pin target matched 0 pins across 11 files
 ```
-→ The pattern compiles but matches nothing. Check the regex, or set
-`pin_target_missing = "warn"` to downgrade to a warning during migration.
+→ The pattern compiles but matches nothing in any file. Fix the regex, or remove
+the entry when the pin is gone. `rrt bump` stops on it unless
+`pin_target_missing = "warn"` is set.
 
 ```
 Warning: docs/README.md drift: pin has '0.15.17', expected '0.15.18'
@@ -251,6 +259,29 @@ def _resolve_expected_version(group: VersionGroup) -> tuple[str | None, str | No
         return None, None
 
 
+def _check_pins(group: VersionGroup, config: RrtConfig, root: Path) -> list[tuple[str, bool, str]]:
+    """Return ``(message, ok, severity)`` for every pin that applies to *group*.
+
+    A configured target without a match in any of its files gives one warning of its
+    own; every other pin goes through :func:`_check_pin_target`, once per path and
+    pattern.
+    """
+    all_pins = group.pin_targets + config.global_pin_targets
+    if not all_pins:
+        return []
+    expected_version, warning = _resolve_expected_version(group)
+    results = [(warning, True, "warning")] if warning is not None else []
+
+    live, dead = split_dead_pins(all_pins)
+    unique: dict[tuple[Path, str], PinTarget] = {}
+    for pin in live:
+        unique.setdefault((pin.path, pin.pattern), pin)
+    for pin in unique.values():
+        results.append(_check_pin_target(config.resolve_pin(pin), root, expected_version))
+    results += [(target.message, True, "warning") for target in dead]
+    return results
+
+
 @dataclass(frozen=True)
 class ReleaseCheckOptions:
     """Typed view of ``argparse.Namespace`` for ``rrt release check``.
@@ -297,27 +328,10 @@ def _check_release_group(
         if not ok:
             group_ok = False
 
-    all_pins = group.pin_targets + config.global_pin_targets
-    if all_pins:
-        expected_version, warning = _resolve_expected_version(group)
-        if warning is not None:
-            statuses.append((warning, "warning"))
-
-        seen: set[tuple[object, str]] = set()
-        unique_pins = []
-        for pin in all_pins:
-            key = (pin.path, pin.pattern)
-            if key not in seen:
-                seen.add(key)
-                unique_pins.append(pin)
-
-        for pin in unique_pins:
-            message, ok, severity = _check_pin_target(
-                config.resolve_pin(pin), root, expected_version
-            )
-            statuses.append((message, severity))
-            if not ok:
-                group_ok = False
+    for message, ok, severity in _check_pins(group, config, root):
+        statuses.append((message, severity))
+        if not ok:
+            group_ok = False
 
     changelog = group.changelog_file
     if changelog.exists():
@@ -426,3 +440,5 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
 
     _register_notes(release_subparsers)
     _register_repair(release_subparsers)
+    _register_verify(release_subparsers)
+    _register_preflight(release_subparsers)

@@ -73,6 +73,7 @@ from .model import (
     MissingRrtConfigError,
     PinTarget,
     PublishTarget,
+    ReleaseConfig,
     RrtConfig,
     SharedBlock,
     TopicPageEntry,
@@ -82,6 +83,7 @@ from .model import (
     find_changelog_file,
     is_missing_tool_rrt_error,
 )
+from .release_config import _load_release_config
 
 
 def load_config(root: Path) -> RrtConfig:
@@ -519,9 +521,7 @@ def _describe_version_target(target: VersionTarget, *, root: Path) -> str:
     match target.kind:
         case "pep621":
             return f"{relative} ([project].version)"
-        case "package_json":
-            return f"{relative} (version)"
-        case "mcp_server_json":
+        case "package_json" | "mcp_server_json" | "mcpb_manifest":
             return f"{relative} (version)"
         case "python_version":
             return f"{relative} (__version__)"
@@ -797,6 +797,7 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
     extra_commit_types = _load_extra_commit_types(raw.get("extra_commit_types", []))
     extra_section_map = _load_extra_section_map(raw.get("extra_section_map", {}))
 
+    global_release = _load_release_config(raw.get("release"))
     group_defaults: dict[str, object] = {
         "release_branch": raw.get("release_branch", DEFAULT_RELEASE_BRANCH),
         "changelog_file": raw.get("changelog_file", DEFAULT_CHANGELOG),
@@ -809,6 +810,7 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
         "lock_command": raw.get("lock_command", _default_lock_command(config_file)),
         "generated_files": raw.get("generated_files", _default_generated_files(config_file)),
         "generated_assets": raw.get("generated_assets", []),
+        "release": global_release,
     }
 
     if raw_groups is None:
@@ -825,6 +827,11 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
     else:
         if not isinstance(raw_groups, list):
             raise ValueError("tool.rrt.version_groups must be an array of tables")
+        if len(raw_groups) > 1 and global_release.package is not None:
+            raise ValueError(
+                "tool.rrt.release.package must be set per version group "
+                "([tool.rrt.version_groups.release]) when several groups are configured"
+            )
         version_groups = []
         seen_names: set[str] = set()
         for item in raw_groups:
@@ -1298,7 +1305,9 @@ def _load_pin_targets(root: Path, raw_pins: object) -> list[PinTarget]:
                     raise ValueError(
                         f"pin_targets path glob {raw_path!r} resolved to {matched_resolved} which is outside repository root {root_resolved}",
                     )
-                pin = PinTarget(path=matched_resolved, pattern=raw_pattern, policy=policy)
+                pin = PinTarget(
+                    path=matched_resolved, pattern=raw_pattern, policy=policy, origin=raw_path
+                )
                 pin.validate()
                 pins.append(pin)
             continue
@@ -1312,7 +1321,9 @@ def _load_pin_targets(root: Path, raw_pins: object) -> list[PinTarget]:
             raise ValueError(
                 f"pin_targets path {raw_path!r} resolves to {candidate_resolved} which is outside repository root {root_resolved}",
             )
-        pin = PinTarget(path=candidate_resolved, pattern=raw_pattern, policy=policy)
+        pin = PinTarget(
+            path=candidate_resolved, pattern=raw_pattern, policy=policy, origin=raw_path
+        )
         pin.validate()
         pins.append(pin)
     return pins
@@ -1687,6 +1698,9 @@ def _load_version_group(
         upstream_package=upstream_package,
         upstream_provider=upstream_provider,
         upstream_commit_message=upstream_commit_message,
+        release=_load_release_config(
+            raw_group.get("release"), defaults=cast("ReleaseConfig", defaults["release"])
+        ),
     )
 
 

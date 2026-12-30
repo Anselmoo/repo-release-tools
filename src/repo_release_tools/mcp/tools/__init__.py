@@ -97,11 +97,18 @@ registration in dependency order.
   for one or more languages. Read-only — never writes `.rrt/health.lock.toml`. Returns
   an `EolResponse` with one `EolCheckEntry` per host/project check.
 
-### `release_tools` → `rrt_release_check`
+### `release_tools` → `rrt_release_check`, `rrt_release_verify`, `rrt_release_preflight`
 
 - **`rrt_release_check`** — Validates version targets, pin targets, and changelog files
   for every configured version group. Read-only — never modifies files. Returns a
   `ReleaseCheckResponse` with one `ReleaseGroupCheck` per version group.
+- **`rrt_release_verify`** — Asks the package registry once whether a version is
+  published. Read-only, needs network access, not idempotent. Returns a
+  `ReleaseVerifyResponse` that keeps "not found" apart from "unreachable".
+- **`rrt_release_preflight`** — Compares the version with the newest draft release and
+  checks the release branch, the watched workflows and the registry. Read-only, needs
+  network access, not idempotent. Returns a `ReleasePreflightResponse`; without a GitHub
+  token its GitHub checks are `skipped`.
 
 ### `sync_tools` → `rrt_sync_check`
 

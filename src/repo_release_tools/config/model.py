@@ -70,6 +70,7 @@ VALID_TARGET_KINDS = frozenset(
         "pep621",
         "package_json",
         "mcp_server_json",
+        "mcpb_manifest",
         "python_version",
         "go_version",
         "cargo_toml",
@@ -289,11 +290,16 @@ class PinTarget:
     With an empty group 3, rrt also reads the version suffix that directly
     follows group 2 (``-rc.1``, ``.dev2``, ``+build.5``), so a pattern that
     captures only ``X.Y.Z`` still replaces the whole pinned version.
+
+    ``origin`` is the configured ``path`` before glob expansion. Pin targets that
+    share it come from one ``[[pin_targets]]`` entry and are reported together. It
+    is only a label, so it takes no part in equality.
     """
 
     path: Path
     pattern: str
     policy: str | None = None
+    origin: str | None = field(default=None, compare=False)
 
     def validate(self) -> None:
         """Validate the pin target."""
@@ -437,6 +443,26 @@ class PublishTarget:
 
 
 @dataclass(frozen=True)
+class ReleaseConfig:
+    """Release settings under ``[tool.rrt.release]``, per version group.
+
+    Read by ``rrt release verify`` and ``rrt release preflight``. Unlike
+    ``[tool.rrt.upstream]``, which names a foreign package that rrt mirrors, it names
+    the package this repository publishes.
+
+    Attributes:
+        registry: Registry the group publishes to; ``None`` infers it from the
+            primary version target.
+        package: Name on that registry; ``None`` infers it the same way.
+        watch_workflows: Workflow file names whose latest runs must be healthy.
+    """
+
+    registry: str | None = None
+    package: str | None = None
+    watch_workflows: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class VersionGroup:
     """A coordinated release unit inside a repository."""
 
@@ -458,6 +484,7 @@ class VersionGroup:
     upstream_package: str | None = None
     upstream_provider: str = "pypi"
     upstream_commit_message: str = "Mirror: {version}"
+    release: ReleaseConfig = field(default_factory=ReleaseConfig)
 
     def primary_target(self) -> VersionTarget:
         """Return the target used as the canonical version source."""

@@ -104,6 +104,8 @@ def test_register_tools_all_present() -> None:
         "rrt_branch_new",
         "rrt_eol",
         "rrt_release_check",
+        "rrt_release_verify",
+        "rrt_release_preflight",
         "rrt_sync_check",
         "rrt_folder_check",
         "rrt_arch_check",

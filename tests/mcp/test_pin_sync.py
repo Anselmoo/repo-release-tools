@@ -121,3 +121,20 @@ def test_rrt_release_check_uses_the_same_pin_decision(
     entry = next(e for e in result.groups[0].entries if e.message.startswith("README.md"))
     assert ("drift" in entry.message) is drift
     assert entry.severity == ("warning" if drift else "ok")
+
+
+def test_dead_pin_target_is_reported_by_both_tools(tmp_path: Path) -> None:
+    """Issue #271 F31: `rrt_release_check` warns, `rrt_bump` refuses under the error policy."""
+    init_git_repo(tmp_path, branch="main")
+    config = _config(tmp_path, version="1.18.0", pin="1.18.0")
+    (tmp_path / "README.md").write_text("no pin here\n", encoding="utf-8")
+    ctx = _ctx(tmp_path, config)
+    message = "README.md: pin target matched 0 pins across 1 file"
+
+    check = _tools()["rrt_release_check"](ctx)
+    [entry] = [e for e in check.groups[0].entries if "matched 0 pins" in e.message]
+    assert (entry.message.endswith(message), entry.ok, entry.severity) == (True, True, "warning")
+    assert check.all_ok
+
+    [result] = asyncio.run(_tools()["rrt_bump"](ctx, level="patch", dry_run=True))
+    assert message in result.error

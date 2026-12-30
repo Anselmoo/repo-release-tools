@@ -119,8 +119,10 @@ Version targets also support common language/project files such as Python
 (`pep621`, `python_version`), Node/JS/TS (`package_json`), Go (`go_version`),
 Rust (`cargo_toml`), and .NET (`csproj`) so multi-language repositories can
 keep their release versions aligned. A `mcp_server_json` target keeps an MCP
-Registry `server.json` (top-level `version`, each package's `version`, and
-any `oci` package's image tag) in sync alongside a project's primary target.
+Registry `server.json` in sync alongside a project's primary target: SemVer for
+the top-level `version`, PEP 440 for a `pypi` package, and the image tag for an
+`oci` package. A `mcpb_manifest` target does the same for the `version` in the
+`manifest.json` of an `.mcpb` bundle.
 
 ## Changelog workflows
 

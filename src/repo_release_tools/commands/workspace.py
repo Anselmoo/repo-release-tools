@@ -53,7 +53,9 @@ written.
 
 An impossible bump for any package also aborts before any write. Examples
 are `pre-release` on a stable version or `release` on a final version. The
-error line names the package and the reason.
+error line names the package and the reason. The same holds for a version
+file that rrt cannot update, such as a `server.json` with an image tag that
+is not the current version.
 
 `release` drops the pre-release suffix, so `1.2.0-rc.1` becomes `1.2.0`.
 
@@ -109,6 +111,7 @@ from repo_release_tools.version.semver import Version
 from repo_release_tools.version.targets import (
     read_group_current_version_for_scheme,
     replace_all_versions_atomic,
+    validate_bump_writes,
 )
 
 
@@ -294,6 +297,13 @@ def cmd_workspace_bump(args: argparse.Namespace) -> int:
         if new is None:
             p = VerbosePrinter(verbose=verbose)
             p.line(f"Invalid bump value: {bump_kind!r}", ok=False, stream=sys.stderr)
+            return 1
+
+        try:
+            validate_bump_writes(group, str(new))
+        except RuntimeError as exc:
+            p = VerbosePrinter(verbose=verbose)
+            p.line(f"{pkg_path.name}: {exc}", ok=False, stream=sys.stderr)
             return 1
 
         loaded.append((pkg_path, config, new))

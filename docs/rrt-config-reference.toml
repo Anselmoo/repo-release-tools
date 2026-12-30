@@ -321,6 +321,25 @@ pattern = "..."
 # one of: all, final-only
 policy = "all"
 
+# Where this repository publishes, read by `rrt release verify` and `rrt
+# release preflight`. A version_groups entry overrides each key. With several
+# version groups, set `package` per group.
+[tool.rrt.release]
+
+# Package name on that registry (vendor/name for packagist). Unset, it is the
+# name in the primary version target.
+package = "..."
+
+# Registry the release is published to. Unset, it is inferred from the primary
+# version target: pyproject.toml gives pypi, package.json npm and Cargo.toml
+# crates.
+# one of: crates, npm, nuget, packagist, pypi
+registry = "crates"
+
+# GitHub workflow file names whose latest completed runs on the default branch
+# `rrt release preflight` checks (e.g. ['release-drafter.yml']).
+watch_workflows = []
+
 # Tree-board settings read by `rrt tree board`.
 [tool.rrt.tree]
 
@@ -369,6 +388,8 @@ name = "..."
 # one of: auto, major, minor, patch
 prerelease_base = "auto"
 
+# release: ($ref — see the referenced section for details)
+
 release_branch = "..."
 
 tag_prefix = "..."
@@ -396,7 +417,7 @@ field = "..."
 # Well-known target type. Use 'pattern' with a 1-capture-group regex to read
 # the version from a dependency pin or arbitrary string. All other kinds are
 # mutually exclusive with 'pattern' and 'section'+'field'.
-# one of: cargo_toml, csproj, gemspec, go_version, maven_pom, mcp_server_json, package_json, pattern, pep621, python_version
+# one of: cargo_toml, csproj, gemspec, go_version, maven_pom, mcp_server_json, mcpb_manifest, package_json, pattern, pep621, python_version
 kind = "cargo_toml"
 
 # Path to the file containing the version string, relative to the project
