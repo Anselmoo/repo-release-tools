@@ -48,8 +48,11 @@ def _fields(directory: Path) -> tuple[str, str, str]:
 def server_json(tmp_path: Path) -> Path:
     """Copy this repository's server.json, set to version 1.0.0, into a directory."""
     text = (ROOT / "server.json").read_text(encoding="utf-8")
-    current = json.loads(text)["version"]
-    (tmp_path / "server.json").write_text(text.replace(current, "1.0.0"), encoding="utf-8")
+    data = json.loads(text)
+    # On a pre-release the pypi package names the PEP 440 form of the version.
+    for current in {data["version"], *(p["version"] for p in data["packages"] if "version" in p)}:
+        text = text.replace(current, "1.0.0")
+    (tmp_path / "server.json").write_text(text, encoding="utf-8")
     return tmp_path
 
 

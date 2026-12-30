@@ -1,5 +1,6 @@
 ## [Unreleased]
 
+## [2.1.0-rc.1] - 2026-12-30
 ### Added
 - **config**: add the mcp-server preset and detect an MCP server.json
 - **release**: list the workflow jobs that a release starts in rrt release preflight
