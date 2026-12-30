@@ -17,8 +17,9 @@ registration in dependency order.
 - **`rrt_config`** — Returns the current `[tool.rrt]` configuration as a JSON object.
   When no config is found the tool returns `{"error": "..."}` rather than raising.
 - **`rrt_doctor`** — Checks whether the project's automation tooling is wired correctly:
-  pre-commit hooks, lefthook, husky, and GitHub Actions workflow files.  Returns a
-  `DoctorResponse` with a `CheckResult` per component.
+  pre-commit hooks, lefthook, husky, and GitHub Actions workflow files.  Also compares
+  the files that ship a release.  Returns a `DoctorResponse` with a `CheckResult` per
+  component.
 
 ### `lock_tools` → `rrt_health`, `rrt_drift`, `rrt_tree`, `rrt_artifacts`
 

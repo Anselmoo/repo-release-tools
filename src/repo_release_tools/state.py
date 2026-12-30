@@ -298,8 +298,10 @@ def health_lock_is_current(
 ) -> tuple[bool, list[str]]:
     """Compare current check statuses against the health lockfile.
 
-    Only regressions are reported (ok/obsolete→warning/error, or new check added).
-    Improvements (warning→ok/obsolete) are silently accepted.
+    Only regressions are reported (ok/obsolete→warning/error, or a new check with a
+    problem). Improvements (warning→ok/obsolete) are silently accepted, and so is a new
+    check without a problem: a newer rrt can add one to a lock that is still right.
+    Without any locked check there is no baseline, so every check is reported.
 
     Returns ``(is_current, list_of_regression_messages)``.
     """
@@ -314,7 +316,8 @@ def health_lock_is_current(
         new_status = entry["status"]
         locked = locked_checks.get(name)
         if locked is None:
-            regressions.append(f"New check not in health snapshot: {name} ({new_status})")
+            if not locked_checks or _SEVERITY.get(new_status, 0) > 0:
+                regressions.append(f"New check not in health snapshot: {name} ({new_status})")
         else:
             old_severity = _SEVERITY.get(locked.get("status", "ok"), 0)
             new_severity = _SEVERITY.get(new_status, 0)

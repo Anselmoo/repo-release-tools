@@ -46,13 +46,13 @@ def register(mcp: FastMCP) -> None:
     def rrt_release_check(ctx: Context) -> ReleaseCheckResponse:
         """Verify every version target, pin target, and changelog file resolves and agrees, per version group.
 
+        Also compares the fields of an MCP Registry server.json and the server name label
+        in the Dockerfile next to it. Returns the entries of `rrt release check`.
+
         Use as the pre-release gate and after any edit that touches a version string in
         docs or config — pin drift is silent otherwise. Read-only — never modifies files.
         """
-        from repo_release_tools.commands.release_cmd import (
-            _check_pins,
-            _check_version_target,
-        )
+        from repo_release_tools.commands.release_cmd import check_release_group
 
         config_error = ctx.lifespan_context.get("config_error")
         if config_error is not None:
@@ -64,46 +64,19 @@ def register(mcp: FastMCP) -> None:
             return ReleaseCheckResponse(all_ok=False, error="No rrt configuration found.")
 
         root: Path = ctx.lifespan_context.get("root", Path.cwd())
-        all_ok = True
         groups: list[ReleaseGroupCheck] = []
-
         for group in config.version_groups:
-            group_ok = True
-            entries: list[ReleaseCheckEntry] = []
-
-            for target in group.version_targets:
-                message, ok, severity = _check_version_target(target, root)
-                entries.append(ReleaseCheckEntry(message=message, ok=ok, severity=severity))
-                if not ok:
-                    group_ok = False
-
-            for message, ok, severity in _check_pins(group, config, root):
-                entries.append(ReleaseCheckEntry(message=message, ok=ok, severity=severity))
-                if not ok:
-                    group_ok = False
-
-            changelog = group.changelog_file
-            if changelog.exists():
-                entries.append(
-                    ReleaseCheckEntry(
-                        message=f"{changelog.relative_to(root)} exists", ok=True, severity="ok"
-                    )
+            entries = [
+                ReleaseCheckEntry(message=message, ok=ok, severity=severity)
+                for message, ok, severity in check_release_group(group, config, root)
+            ]
+            groups.append(
+                ReleaseGroupCheck(
+                    group=group.name, ok=all(entry.ok for entry in entries), entries=entries
                 )
-            else:
-                entries.append(
-                    ReleaseCheckEntry(
-                        message=f"{changelog.relative_to(root)} not found",
-                        ok=False,
-                        severity="error",
-                    )
-                )
-                group_ok = False
+            )
 
-            groups.append(ReleaseGroupCheck(group=group.name, ok=group_ok, entries=entries))
-            if not group_ok:
-                all_ok = False
-
-        return ReleaseCheckResponse(all_ok=all_ok, groups=groups)
+        return ReleaseCheckResponse(all_ok=all(group.ok for group in groups), groups=groups)
 
     @mcp.tool(
         title="Is this version really on its package registry?",

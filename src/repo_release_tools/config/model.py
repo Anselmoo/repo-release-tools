@@ -174,6 +174,31 @@ GO_TOOL_RRT_EXAMPLE = dedent(
     """,
 ).strip()
 
+MCP_SERVER_TOOL_RRT_EXAMPLE = dedent(
+    """\
+    [tool.rrt]
+    release_branch = "release/v{version}"
+    version_source = "pyproject.toml"
+
+    [[tool.rrt.version_targets]]
+    path = "pyproject.toml"
+    kind = "pep621"
+
+    [[tool.rrt.version_targets]]
+    path = "server.json"
+    kind = "mcp_server_json"
+    """,
+).strip()
+
+MCPB_TARGET_COMMENT = dedent(
+    """\
+    # Uncomment when the repository builds an .mcpb bundle:
+    # [[tool.rrt.version_targets]]
+    # path = "manifest.json"
+    # kind = "mcpb_manifest"
+    """,
+).strip()
+
 GENERIC_TOOL_RRT_EXAMPLE = dedent(
     """\
     [tool.rrt]
@@ -1389,6 +1414,8 @@ class RrtConfig:
     version_groups: list[VersionGroup]
     default_group_name: str | None = None
     autodetected: bool = False
+    # Why autodetection left a file out; shown in the autodetection notice.
+    autodetect_notes: tuple[str, ...] = ()
     extra_branch_types: tuple[str, ...] = ()
     global_pin_targets: list[PinTarget] = field(default_factory=list)
     publish_targets: dict[str, PublishTarget] = field(default_factory=dict)

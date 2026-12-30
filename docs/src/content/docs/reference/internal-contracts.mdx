@@ -25,7 +25,7 @@ baseline has `arch_baseline_compare()` in the same shape.
 | Lock file | Guarantees (what it snapshots) | Invalidated by | Owning command |
 |---|---|---|---|
 | `docs.lock.toml` | Hash of every extracted source-doc block (`docs/extractor.py` output) at generation time | Any tracked source file's extracted doc block changing | `rrt docs generate --format toml` (write), `rrt docs check` / `rrt-docs-check` hook (verify) |
-| `health.lock.toml` | Per-check status (`ok` / `obsolete` / `warning` / `error`) from doctor, folder, and EOL checks, merged into one namespace | A check's status *regressing* to a higher severity than what's locked (improvements are silently accepted — see `health_lock_is_current`) | `rrt doctor --snapshot` (write), `rrt doctor --check` (verify); `rrt folder check --snapshot` and `rrt eol check --snapshot` merge their own checks in without clobbering others |
+| `health.lock.toml` | Per-check status (`ok` / `obsolete` / `warning` / `error`) from doctor, folder, and EOL checks, merged into one namespace | A check's status *regressing* to a higher severity than what's locked (improvements are silently accepted — see `health_lock_is_current`), or a check that the lock does not know having a problem (without one it is accepted, so a newer rrt can add a check) | `rrt doctor --snapshot` (write), `rrt doctor --check` (verify); `rrt folder check --snapshot` and `rrt eol check --snapshot` merge their own checks in without clobbering others |
 | `tree.lock.toml` | Schema 2: `[meta] schema = 2` and `[snapshot] paths`, the git-tracked leaf paths of the project (a directory is listed only when nothing beneath it is), one per line, ordered by SHA-256 of the path. Hidden paths such as `.github/` and `.rrt/` are excluded unless `--show-hidden` is set. No timestamps, version, hash or counts are stored. | A tracked path being added, removed, or renamed (legacy single-hash locks compare `tree_hash` instead and still pass) | `rrt tree --snapshot` (write, only when the paths change), `rrt tree --check` (verify, lists `+ added` / `- removed`); the `rrt-tree-update` hook at pre-commit, the `rrt-tree-check` hook at pre-push, and the `check-tree` action input; `rrt-hooks lock-merge` as an optional merge driver |
 | `artifacts.lock.toml` | Per-file SHA-256 + size for every file matched by `artifact_targets` globs, plus an optional combined `inputs_hash` per target (for source→output staleness) | A tracked file's hash changing, a new file matching the glob, a locked file going missing, or (when `inputs` is configured) the input-file hash changing | `rrt artifacts --snapshot` (write), `rrt artifacts --check` (verify), `rrt artifacts --regenerate` (runs each target's generation command, then re-snapshots) |
 | `drift.lock.toml` | SHA-256 of every tracked agent-facing surface file (`.claude/settings.json`, `.claude/hooks/*.py`, `.github/copilot-instructions.md`, `.github/instructions/*.md`, `.github/skills/*/SKILL.md`, `.github/agents/*.agent.md`) | Any tracked surface file's content changing, or a tracked file appearing/disappearing | `rrt drift generate` (write), `rrt drift check` / `rrt-drift-check` hook at pre-push (verify) |
@@ -179,6 +179,12 @@ Bump, `rrt release check`, `rrt_release_check` and `rrt release repair` find pin
 through `version.targets.find_pins` and decide through `pins_frozen`, so they
 agree on what a pin holds and whether it is stale.
 
+`rrt release check` and `rrt_release_check` report the same entries, because both call
+`commands/release_cmd.py`'s `check_release_group`. The agreement of version targets,
+`server.json` and the Dockerfile label comes from `version/distribution.py`. `rrt doctor`
+and `rrt_doctor` use it as well, through `check_distribution_health`. The check is absent
+from the CLI report, and `distribution` is null on MCP, when there is nothing to compare.
+
 `rrt_publish_snapshot` (MCP) now requires **both** `dry_run=False` **and**
 `confirm=True` to force-push — if `confirm` is omitted or `False`, the call
 always behaves as a dry-run preview regardless of `dry_run`. This mirrors the
@@ -261,7 +267,10 @@ used; a second file's config (if present) is ignored entirely.
 `autodetect_config()` builds a synthetic config from recognizable project
 files (PEP 621 `[project].version`, Poetry `[tool.poetry].version`,
 `package.json`, `Cargo.toml`, or multiple simultaneously-detected version
-files) without requiring any `[tool.rrt]` section at all.
+files) without requiring any `[tool.rrt]` section at all. An MCP Registry
+`server.json` is added last when all of its fields already hold the primary version.
+It never starts a config on its own and is never the version source. If it is left
+out, `RrtConfig.autodetect_notes` carries the reason into the notice.
 
 **The `autodetected` flag:** every `RrtConfig` carries `autodetected: bool`.
 When `True`, it signals to callers that the config was *synthesized* rather
@@ -275,8 +284,9 @@ command that loads config checks it to:
   explicitly with `rrt init` (`rrt bump`, `rrt ci-version`)
 - run an extra `check_autodetected_version_consistency(...)` guard in `rrt
   bump` that fails the bump if the auto-detected version sources disagree
-  with each other — a check that doesn't apply to explicit config, since an
-  explicit `[tool.rrt]` config declares its version targets deliberately
+  with each other, whatever their spelling. An explicit config is not stopped there,
+  because a bump overwrites every declared target. `rrt release check` and
+  `rrt doctor` do report the disagreement
 
 ## 5. Cross-surface exit-code / output contract
 

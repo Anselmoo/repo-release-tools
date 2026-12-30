@@ -90,7 +90,8 @@ Given a list of severity strings, returns `(label, variant)` for the worst:
 ## `RrtInitForm`
 
 Pydantic `BaseModel` used as the form schema for `rrt_init`.  Fields:
-- `target` — config format: one of `"rrt-toml"`, `"pyproject"`, `"cargo"`, `"node"`, `"go"`
+- `target` — config format: one of `"rrt-toml"`, `"pyproject"`, `"cargo"`, `"node"`, `"go"`,
+  `"mcp-server"`
   (default `"rrt-toml"`)
 - `dry_run` — preview without writing (default `True`)
 - `force` — overwrite existing config (default `False`)
@@ -186,13 +187,20 @@ def _overall_badge(severities: list[str]) -> tuple[str, str]:
 # Mirrors the --target choices in commands/init.py's argparse spec (SEC-007:
 # rrt_init_run validates LLM-supplied `target` against this set before it
 # reaches subprocess argv, the same pattern git_tools.py uses for commit_type).
-INIT_TARGETS: tuple[str, ...] = ("rrt-toml", "pyproject", "cargo", "node", "go")
+INIT_TARGETS: tuple[str, ...] = (
+    "rrt-toml",
+    "pyproject",
+    "cargo",
+    "node",
+    "go",
+    "mcp-server",
+)
 
 
 class RrtInitForm(BaseModel):
     """Form model for rrt init configuration."""
 
-    target: Literal["rrt-toml", "pyproject", "cargo", "node", "go"] = Field(
+    target: Literal["rrt-toml", "pyproject", "cargo", "node", "go", "mcp-server"] = Field(
         default="rrt-toml", title="Config target"
     )
     dry_run: bool = Field(default=True, title="Dry run (preview only)")

@@ -37,6 +37,8 @@ Fields — one `CheckResult` per toolchain component:
 - `artifact_protection` — mirrors the CLI's `_check_artifact_protection` lens
   (`commands/doctor.py`), joining scanned CI artifact fetches against the declared
   `[tool.rrt.artifact_protection.consumed]` policy
+- `distribution` — whether version targets, `server.json` and the Dockerfile label agree;
+  `None` when the repository has only one version target
 
 ### `VersionGroupResult`
 Reports the current version string for one version group as defined in `[tool.rrt]`.
@@ -249,6 +251,7 @@ class DoctorResponse(BaseModel):
     husky: CheckResult
     workflows: CheckResult
     artifact_protection: CheckResult
+    distribution: CheckResult | None = None
 
 
 class VersionGroupResult(BaseModel):
