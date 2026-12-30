@@ -18,6 +18,7 @@ from dataclasses import astuple, dataclass, replace
 from repo_release_tools.config.model import ContentException, ContentRule, PublishTarget
 from repo_release_tools.publish.extract import decode, extract
 from repo_release_tools.publish.models import (
+    COMMIT,
     IDENTITY_PATH,
     MESSAGE_PATH,
     FileChange,
@@ -144,7 +145,7 @@ class _Scanner:
         findings = list(self.scan(path, [(0, path), *enumerate(_lines(content.text or ""), 1)]))
         if not self._rules:
             return findings
-        stored = [(finding.rule, finding.text) for finding in findings]
+        stored = [(finding.rule, finding.text) for finding in findings if finding.line]
         for name, text in extract(path, content.raw):
             lines = enumerate(_lines(text), 1) if text else [(0, name)]
             findings += (
@@ -228,12 +229,19 @@ def _digest(
 
 
 def _pending(
-    spec: SnapshotSpec, undecided: Iterable[str], findings: Iterable[Finding]
+    spec: SnapshotSpec,
+    published: PublishedState,
+    undecided: Iterable[str],
+    findings: Iterable[Finding],
 ) -> dict[str, str]:
     """Return the digest of everything a person has to decide on, by path.
 
     The digest leaves out the source commit and all other files, so an approval of one file
     outlives a new commit that does not touch it.
+
+    The review of a commit shows a changed file only as the difference to the parent. Its
+    digest holds the parent's version too, so that approval never counts where the whole file
+    would become public.
     """
     marks: dict[str, list[tuple[str, str, str]]] = {path: [] for path in undecided}
     for finding in findings:
@@ -245,8 +253,13 @@ def _pending(
         IDENTITY_PATH: ("", spec.identity),
     }
     mirror = [spec.target, normalize_remote_url(spec.remote_url), spec.branch]
+    parent = published.files if spec.kind == COMMIT else {}
+    shown = {path: ["changed from", *astuple(entry)] for path, entry in parent.items()}
     return {
-        path: _hash([DIGEST_VERSION, "file", *mirror, path, entries[path], sorted(found)])
+        path: _hash(
+            [DIGEST_VERSION, "file", *mirror, path, entries[path], sorted(found)]
+            + shown.get(path, [])
+        )
         for path, found in sorted(marks.items())
     }
 
@@ -305,5 +318,7 @@ def evaluate(
         findings=open_findings,
         excepted=tuple(f for f in findings if f.reason is not None),
         digest=_digest(spec, published, open_findings, policy_hash),
-        pending=_pending(spec, [*(change.path for change in new), *unchecked], open_findings),
+        pending=_pending(
+            spec, published, [*(change.path for change in new), *unchecked], open_findings
+        ),
     )

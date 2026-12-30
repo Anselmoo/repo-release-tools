@@ -292,7 +292,8 @@ def with_source_trailer(root: Path, message: str, commit: str) -> str:
     Raises:
         PublishReviewError: When git fails.
     """
-    trailer = ("--if-exists=replace", "--trailer", f"{SOURCE_TRAILER}: {commit}")
+    # Without --no-divider, a "---" line in the message ends it and git log finds no trailer.
+    trailer = ("--no-divider", "--if-exists=replace", "--trailer", f"{SOURCE_TRAILER}: {commit}")
     text = os.fsencode(message.rstrip("\n") + "\n")
     return os.fsdecode(_git(root, "interpret-trailers", *trailer, data=text)).rstrip("\n")
 

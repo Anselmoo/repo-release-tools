@@ -76,6 +76,10 @@ class Part(NamedTuple):
     text: str
 
 
+type _Unpack = Callable[[bytes], bytes]
+"""Inflate zlib data within the limits of the whole file, or raise ``ValueError``."""
+
+
 class _Decompressor(Protocol):
     """The part of the standard decompressors that is used."""
 
@@ -150,7 +154,7 @@ def _images(value: object) -> Iterator[bytes]:
             yield from _images(item)
 
 
-def _png_texts(data: bytes) -> Iterator[str]:
+def _png_texts(data: bytes, unpack: _Unpack) -> Iterator[str]:
     """Yield the text chunks and the EXIF strings of a PNG file."""
     position = 8
     while position + 8 <= len(data):
@@ -163,18 +167,18 @@ def _png_texts(data: bytes) -> Iterator[str]:
             yield chunk.replace(b"\0", b": ", 1).decode("latin-1")
         elif kind == b"zTXt":
             key, _, packed = chunk.partition(b"\0")
-            text = zlib.decompressobj().decompress(packed[1:], MAX_BYTES)
+            text = unpack(packed[1:])
             yield f"{key.decode('latin-1')}: {text.decode('latin-1')}"
         elif kind == b"iTXt":
             key, _, rest = chunk.partition(b"\0")
             _, _, body = rest[2:].partition(b"\0")
             _, _, text = body.partition(b"\0")
             if rest[:1] == b"\1":
-                text = zlib.decompressobj().decompress(text, MAX_BYTES)
+                text = unpack(text)
             yield f"{key.decode('latin-1')}: {text.decode('utf-8', 'replace')}"
 
 
-def _jpeg_texts(data: bytes) -> Iterator[str]:
+def _jpeg_texts(data: bytes, _unpack: _Unpack) -> Iterator[str]:
     """Yield the readable strings of the comment and application segments of a JPEG file."""
     position = 2
     while position + 4 <= len(data) and data[position] == 0xFF:
@@ -206,23 +210,22 @@ def _pdf_string(raw: bytes) -> str:
     return value.removeprefix(b"\xef\xbb\xbf").decode("utf-8", "replace")
 
 
-def _pdf_texts(data: bytes) -> Iterator[str]:
+def _pdf_texts(data: bytes, unpack: _Unpack) -> Iterator[str]:
     """Yield the document information and the XMP metadata of a PDF file, not its pages."""
-    left = MAX_BYTES
     sources = [data]
     for packed in _PDF_STREAM_RE.findall(data):
         try:
-            stream = zlib.decompressobj().decompress(packed, max(left, 1))
+            sources.append(unpack(packed))
         except zlib.error:
             continue
-        left -= len(stream)
-        sources.append(stream)
+        except ValueError:  # Too large. What was unpacked so far is still searched.
+            break
     for source in sources:
         yield from (_pdf_string(raw) for raw in _PDF_FIELD_RE.findall(source))
         yield from (packet.decode("utf-8", "replace") for packet in _XMP_RE.findall(source))
 
 
-_METADATA: tuple[tuple[bytes, Callable[[bytes], Iterator[str]]], ...] = (
+_METADATA: tuple[tuple[bytes, Callable[[bytes, _Unpack], Iterator[str]]], ...] = (
     (b"\x89PNG\r\n\x1a\n", _png_texts),
     (b"\xff\xd8\xff", _jpeg_texts),
     (b"%PDF-", _pdf_texts),
@@ -253,8 +256,18 @@ class _Extractor:
         if self._bytes_left < 0:
             raise ValueError("the unpacked content is too large")
 
-    def _member(self, name: str) -> None:
-        """Count one archive member and keep its name.
+    def _unpack(self, data: bytes) -> bytes:
+        """Inflate zlib *data* and count it.
+
+        Raises:
+            ValueError: Beyond the limit.
+        """
+        content = zlib.decompressobj().decompress(data, self._limit)
+        self._take(len(content))
+        return content
+
+    def _count(self) -> None:
+        """Count one archive member or compressed stream.
 
         Raises:
             ValueError: Beyond the limit.
@@ -262,6 +275,10 @@ class _Extractor:
         self._members_left -= 1
         if self._members_left < 0:
             raise ValueError("the archive has too many members")
+
+    def _member(self, name: str) -> None:
+        """Count one archive member and keep its name; raises as :meth:`_count` does."""
+        self._count()
         self.parts.append(Part(name, ""))
 
     def _inner(self, name: str, data: bytes, depth: int) -> None:
@@ -309,6 +326,7 @@ class _Extractor:
         """Unpack a gzip, bzip2 or xz file, whose streams may follow each other."""
         chunks: list[bytes] = []
         while data:
+            self._count()
             decompressor = new()
             try:
                 chunk = decompressor.decompress(data, self._limit)
@@ -359,7 +377,11 @@ class _Extractor:
                     self._compressed(prefix, name, data, new, depth)
             for magic, read in _METADATA:
                 if data.startswith(magic):
-                    self._metadata(prefix, list(read(data)))
+                    texts: list[str] = []
+                    try:
+                        texts.extend(read(data, self._unpack))
+                    finally:  # Broken or too large: search what came before.
+                        self._metadata(prefix, texts)
         except _ERRORS:
             return
 

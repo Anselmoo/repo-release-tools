@@ -470,3 +470,26 @@ def test_policy_hash_ignores_order_and_counts_excludes_of_the_command_line() -> 
     assert policy_hash(reordered) == policy_hash(_TARGET)
     assert policy_hash(_TARGET, extra_exclude=("a",)) == policy_hash(_TARGET)
     assert policy_hash(_TARGET, extra_exclude=("c",)) != policy_hash(_TARGET)
+
+
+def test_a_commit_review_approves_a_changed_file_for_that_review_only() -> None:
+    """Only the difference to the parent was shown, so the rest of the file is unseen."""
+    files: dict[str, bytes | str | TreeEntry] = {"a": "secret\ninternal.example", "b": "\0"}
+    parent: dict[str, bytes | str | TreeEntry] = {"a": "secret"}
+    seen = _review(files, parent, kind="commit")
+    assert list(seen.pending) == ["a", "b"]
+    snapshot = _review(files, {})
+    assert seen.pending["a"] != snapshot.pending["a"]
+    # A new file was shown in full.
+    assert seen.pending["b"] == snapshot.pending["b"]
+
+
+def test_a_finding_in_the_file_name_hides_none_inside_the_file() -> None:
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as archive:
+        archive.writestr("cfg.txt", "internal.example")
+    review = _review({"internal.example.zip": packed.getvalue()})
+    assert [(f.path, f.line) for f in review.findings] == [
+        ("internal.example.zip", 0),
+        ("internal.example.zip!/cfg.txt", 1),
+    ]

@@ -475,6 +475,11 @@ rrt git publish-review mirror --commit HEAD         # one commit against its par
 `--tree` compares the tree with the mirror as it is, without `include` and
 `exclude`. `--commit` does not read the mirror. Push only after exit code 0.
 
+Push exactly what was reviewed. A reviewed tree says nothing about the history of
+a commit, so publish it as a commit of its own. `--commit` shows a changed file as
+the difference to the parent. The approval of such a file counts for this commit
+only, never for a snapshot that would publish the whole file.
+
 ### Approve on GitHub
 
 Create an environment named `publish`. Add required reviewers and restrict it to

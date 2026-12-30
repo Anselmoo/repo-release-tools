@@ -232,3 +232,24 @@ def test_pdf_information() -> None:
         xmp.decode(),
         "in an object stream",
     ]
+
+
+def test_the_text_chunks_of_an_image_share_one_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(module, "MAX_BYTES", 10)
+    chunk = _chunk(b"zTXt", b"k\0\0" + zlib.compress(b"12345678"))
+    # What was read before the limit is kept.
+    assert _texts("a.png", _png(chunk, chunk, chunk)) == {"<metadata>": "k: 12345678"}
+
+
+def test_the_streams_of_a_pdf_share_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(module, "MAX_BYTES", 20)
+    stream = b"stream\n%s\nendstream\n"
+    first = stream % zlib.compress(b"/Author (Jo)")
+    second = stream % zlib.compress(b"/Title (not reached)")
+    assert _texts("a.pdf", b"%PDF-1.7\n" + first + second) == {"<metadata>": "Jo"}
+
+
+def test_compressed_streams_count_as_members(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(module, "MAX_MEMBERS", 3)
+    assert _texts("a.gz", gzip.compress(b"x") * 3) == {"a": "xxx"}
+    assert _texts("a.gz", gzip.compress(b"x") * 4) == {}

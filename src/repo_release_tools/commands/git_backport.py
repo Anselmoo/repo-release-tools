@@ -9,7 +9,9 @@ a human decision, not automation.
 
 A commit that `publish-snapshot` made is never listed: it has no parent, or a trailer that
 names its source commit. A commit that is on the primary already is left out too, which
-git recognises by its content or by the note that `git cherry-pick -x` writes.
+git recognises by its content or by the note that `git cherry-pick -x` writes. Merge commits
+are not listed, so a change made only while resolving a merge conflict on the mirror has to be
+carried over by hand.
 """
 
 from __future__ import annotations

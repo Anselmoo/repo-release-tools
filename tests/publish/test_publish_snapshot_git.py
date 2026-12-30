@@ -534,3 +534,12 @@ def test_blob_reader_refuses_a_truncated_object(tmp_path: Path, repo: Path) -> N
         reader = BlobReader(repo)
     with reader as read, pytest.raises(PublishReviewError, match="incomplete"):
         read("1" * 40)
+
+
+def test_the_trailer_is_found_behind_a_divider_line(repo: Path) -> None:
+    from repo_release_tools.publish.snapshot import with_source_trailer
+
+    message = with_source_trailer(repo, "Update\n\n---\nfooter", "a" * 40)
+    commit = _git(repo, "commit-tree", "HEAD^{tree}", "-m", message)
+    form = "--format=%(trailers:key=Rrt-Source-Commit,valueonly)"
+    assert _git(repo, "log", "-1", form, commit).strip() == "a" * 40
