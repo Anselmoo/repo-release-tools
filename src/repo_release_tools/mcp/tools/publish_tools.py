@@ -8,7 +8,10 @@ from fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 
 from repo_release_tools import __version__ as _PKG_VERSION
-from repo_release_tools.commands.git_sync import resolve_excluded_paths
+from repo_release_tools.commands.git_sync import (
+    snapshot_dirty_reason,
+    snapshot_excluded_paths,
+)
 from repo_release_tools.mcp.models import PublishSnapshotResult
 from repo_release_tools.workflow import git
 
@@ -54,6 +57,8 @@ def register(mcp: FastMCP) -> None:
                 error=f"{root} is not inside a Git work tree.",
             )
 
+        root = git.repository_root(root) or root
+
         from repo_release_tools.config import load_primary_remote
 
         primary_remote = load_primary_remote(root)
@@ -77,13 +82,23 @@ def register(mcp: FastMCP) -> None:
                 error=f"Cannot publish while a {operation} is in progress.",
             )
 
-        exclude_patterns = tuple(exclude or ())
-        excluded_paths: tuple[str, ...] = ()
-        if exclude_patterns:
-            tracked = git.capture(["git", "ls-files"], root).splitlines()
-            excluded_paths = tuple(resolve_excluded_paths(tracked, exclude_patterns))
+        try:
+            dirty = snapshot_dirty_reason(root)
+            if dirty is not None and not dry_run:
+                raise RuntimeError(dirty)
+            excluded_paths = snapshot_excluded_paths(root, tuple(exclude or ()))
+        except RuntimeError as exc:
+            return PublishSnapshotResult(
+                remote=remote,
+                branch=branch,
+                published=False,
+                dry_run=dry_run,
+                error=f"Refusing to publish: {exc}",
+            )
 
         await ctx.info(f"Publish target: {remote}:{branch}")
+        if dirty is not None:
+            await ctx.warning(f"A real run would refuse: {dirty}")
         if dry_run:
             return PublishSnapshotResult(
                 remote=remote,
@@ -107,7 +122,7 @@ def register(mcp: FastMCP) -> None:
             )
             if excluded_paths:
                 git.run(
-                    ["git", "rm", "-f", "-r", "--ignore-unmatch", "--", *excluded_paths],
+                    ["git", "--literal-pathspecs", "rm", "-f", "-r", "--", *excluded_paths],
                     root,
                     dry_run=False,
                     label="git rm",

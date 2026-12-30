@@ -823,6 +823,7 @@ def test_publish_snapshot_allows_origin_when_primary_remote_configured(
     )
     monkeypatch.setattr(git_sync, "load_primary_remote", lambda root: "gitlab")
     monkeypatch.setattr(git_sync.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(git_sync.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(git_sync.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         git_sync.git, "unique_snapshot_branch_name", lambda root: "rrt-snapshot-tmp-20260705120000"
@@ -854,6 +855,7 @@ def test_publish_snapshot_without_confirmation_flag_forces_preview(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(git_sync.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(git_sync.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(git_sync.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         git_sync.git, "unique_snapshot_branch_name", lambda root: "rrt-snapshot-tmp-20260705120000"
@@ -890,6 +892,7 @@ def test_publish_snapshot_happy_path_pushes_and_cleans_up(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(git_sync.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(git_sync.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(git_sync.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         git_sync.git, "unique_snapshot_branch_name", lambda root: "rrt-snapshot-tmp-20260705120000"
@@ -928,10 +931,11 @@ def test_publish_snapshot_excludes_matching_paths_before_commit(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(git_sync.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(git_sync.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(git_sync.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(git_sync.git, "unique_snapshot_branch_name", lambda root: "rrt-snap-tmp")
     monkeypatch.setattr(
-        git_sync.git, "capture", lambda cmd, cwd: "README.md\ndocs/superpowers/plans/x.md"
+        git_sync.git, "tracked_paths", lambda root: {"README.md", "docs/superpowers/plans/x.md"}
     )
     commands: list[list[str]] = []
     monkeypatch.setattr(
@@ -950,7 +954,7 @@ def test_publish_snapshot_excludes_matching_paths_before_commit(
     assert git_sync.cmd_publish_snapshot(args) == 0
     assert commands == [
         ["git", "checkout", "--orphan", "rrt-snap-tmp"],
-        ["git", "rm", "-f", "-r", "--ignore-unmatch", "--", "docs/superpowers/plans/x.md"],
+        ["git", "--literal-pathspecs", "rm", "-f", "-r", "--", "docs/superpowers/plans/x.md"],
         ["git", "add", "-u"],
         ["git", "commit", "-m", "Initial commit"],
         ["git", "push", "--force", "--", "mirror", "rrt-snap-tmp:main"],
@@ -959,29 +963,27 @@ def test_publish_snapshot_excludes_matching_paths_before_commit(
     ]
 
 
-def test_publish_snapshot_keeps_configured_excludes_off_the_mirror(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The exclude list of the config entry must reach the push, read from a real file."""
+def _run_git(*cmd: str, cwd: pathlib.Path) -> str:
+    return subprocess.run(["git", *cmd], cwd=cwd, check=True, capture_output=True).stdout.decode()
 
-    def run(*cmd: str, cwd: pathlib.Path) -> str:
-        return subprocess.run(
-            ["git", *cmd], cwd=cwd, check=True, capture_output=True, text=True
-        ).stdout
 
+def _publish_repo(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Return ``(source, mirror)``: a repository with one publish target, and its bare mirror."""
     mirror, source = tmp_path / "mirror.git", tmp_path / "source"
-    run("init", "-q", "--bare", str(mirror), cwd=tmp_path)
-    run("init", "-q", "-b", "main", str(source), cwd=tmp_path)
+    _run_git("init", "-q", "--bare", str(mirror), cwd=tmp_path)
+    _run_git("init", "-q", "-b", "main", str(source), cwd=tmp_path)
     for key, value in (
         ("user.name", "Test"),
         ("user.email", "test@example.invalid"),
         ("commit.gpgsign", "false"),
     ):
-        run("config", key, value, cwd=source)
-    (source / "internal").mkdir()
-    (source / "internal" / "secret.txt").write_text("secret\n", encoding="utf-8")
+        _run_git("config", key, value, cwd=source)
+    for name in ("internal/plain.txt", "internal/geheim-\u00e4.txt", "sub/open.txt"):
+        path = source / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("committed\n", encoding="utf-8")
     (source / "pyproject.toml").write_text(
-        """[project]
+        f"""[project]
 name = "demo"
 version = "1.0.0"
 
@@ -990,25 +992,86 @@ path = "pyproject.toml"
 kind = "pep621"
 
 [tool.rrt.publish_targets.mirror]
-remote = "../mirror.git"
+remote = "{mirror.as_posix()}"
 exclude = ["internal/*"]
 """,
         encoding="utf-8",
     )
-    run("add", "-A", cwd=source)
-    run("commit", "-q", "-m", "init", cwd=source)
-    monkeypatch.chdir(source)
-    args = argparse.Namespace(
+    _run_git("add", "-A", cwd=source)
+    _run_git("commit", "-q", "-m", "init", cwd=source)
+    return source, mirror
+
+
+def _publish_args(*, dry_run: bool = False) -> argparse.Namespace:
+    return argparse.Namespace(
         target="mirror",
         remote=None,
         branch=None,
         message=None,
         yes_i_know_this_overwrites_remote_history=True,
-        dry_run=False,
+        dry_run=dry_run,
     )
-    assert git_sync.cmd_publish_snapshot(args) == 0
-    published = run("ls-tree", "-r", "--name-only", "main", cwd=mirror).splitlines()
-    assert published == ["pyproject.toml"]
+
+
+@pytest.mark.parametrize("start", [".", "sub"])
+def test_publish_snapshot_keeps_configured_excludes_off_the_mirror(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, start: str
+) -> None:
+    """Excludes hold for names git would quote, and from a subdirectory."""
+    source, mirror = _publish_repo(tmp_path)
+    monkeypatch.chdir(source / start)
+    assert git_sync.cmd_publish_snapshot(_publish_args()) == 0
+    published = _run_git("ls-tree", "-r", "--name-only", "main", cwd=mirror).splitlines()
+    assert published == ["pyproject.toml", "sub/open.txt"]
+
+
+def test_publish_snapshot_refuses_uncommitted_changes(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Uncommitted text must neither reach the mirror nor vanish from the work tree."""
+    source, mirror = _publish_repo(tmp_path)
+    draft = source / "sub" / "open.txt"
+    draft.write_text("uncommitted\n", encoding="utf-8")
+    monkeypatch.chdir(source)
+    assert git_sync.cmd_publish_snapshot(_publish_args()) == 1
+    assert "uncommitted changes" in capsys.readouterr().err
+    assert draft.read_text(encoding="utf-8") == "uncommitted\n"
+    assert _run_git("for-each-ref", cwd=mirror) == ""
+
+
+def test_publish_snapshot_preview_warns_about_uncommitted_changes(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source, mirror = _publish_repo(tmp_path)
+    (source / "sub" / "open.txt").write_text("uncommitted\n", encoding="utf-8")
+    monkeypatch.chdir(source)
+    assert git_sync.cmd_publish_snapshot(_publish_args(dry_run=True)) == 0
+    captured = capsys.readouterr()
+    assert "uncommitted changes" in captured.out + captured.err
+    assert _run_git("for-each-ref", cwd=mirror) == ""
+
+
+def test_publish_snapshot_ignores_untracked_files(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, mirror = _publish_repo(tmp_path)
+    (source / "notes.txt").write_text("untracked\n", encoding="utf-8")
+    monkeypatch.chdir(source)
+    assert git_sync.cmd_publish_snapshot(_publish_args()) == 0
+    assert "notes.txt" not in _run_git("ls-tree", "-r", "--name-only", "main", cwd=mirror)
+    assert (source / "notes.txt").exists()
+
+
+def test_publish_snapshot_stops_when_tracked_files_cannot_be_listed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without the file list the excludes cannot be applied, so nothing may be pushed."""
+    source, mirror = _publish_repo(tmp_path)
+    monkeypatch.chdir(source)
+    monkeypatch.setattr(git_sync.git, "tracked_paths", lambda root: None)
+    assert git_sync.cmd_publish_snapshot(_publish_args()) == 1
+    assert "Cannot list the tracked files" in capsys.readouterr().err
+    assert _run_git("for-each-ref", cwd=mirror) == ""
 
 
 def test_publish_snapshot_push_command_has_option_terminator(
@@ -1025,6 +1088,7 @@ def test_publish_snapshot_push_command_has_option_terminator(
         lambda root, name: {"origin": "https://x/a.git"}.get(name),
     )
     monkeypatch.setattr(git_sync.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(git_sync.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(git_sync.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         git_sync.git, "unique_snapshot_branch_name", lambda root: "rrt-snapshot-tmp-20260705120000"
@@ -1058,6 +1122,7 @@ def test_publish_snapshot_cleans_up_on_push_failure(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(git_sync.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(git_sync.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(git_sync.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         git_sync.git, "unique_snapshot_branch_name", lambda root: "rrt-snapshot-tmp-20260705120000"
@@ -1099,6 +1164,7 @@ def test_publish_snapshot_cleanup_failure_does_not_mask_original_error(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(git_sync.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(git_sync.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(git_sync.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         git_sync.git, "unique_snapshot_branch_name", lambda root: "rrt-snapshot-tmp-20260705120000"
@@ -1141,6 +1207,7 @@ def test_publish_snapshot_cleanup_failure_after_success_returns_ok(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(git_sync.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(git_sync.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(git_sync.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         git_sync.git, "unique_snapshot_branch_name", lambda root: "rrt-snapshot-tmp-20260705120000"
@@ -1206,6 +1273,7 @@ def test_publish_snapshot_resolves_named_config_target(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(git_sync.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(git_sync.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(git_sync.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         git_sync.git, "unique_snapshot_branch_name", lambda root: "rrt-snapshot-tmp-20260705120000"
@@ -1279,6 +1347,7 @@ def test_publish_snapshot_allows_when_origin_not_configured(
         lambda root, name: None if name == "origin" else "git@github.com:org/repo.git",
     )
     monkeypatch.setattr(git_sync.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(git_sync.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(git_sync.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         git_sync.git, "unique_snapshot_branch_name", lambda root: "rrt-snapshot-tmp-20260705120000"
