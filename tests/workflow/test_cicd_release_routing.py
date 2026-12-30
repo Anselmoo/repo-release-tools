@@ -206,7 +206,9 @@ def test_a_failed_plan_publishes_nothing(monkeypatch: pytest.MonkeyPatch, event:
     assert results["build"] == results["test"] == "success"
 
 
-@pytest.mark.parametrize("failing", ["lint", "test", "build", "sbom", "attest"])
+@pytest.mark.parametrize(
+    "failing", ["lint", "test", "build", "build-mcpb", "docker-image-check", "sbom", "attest"]
+)
 @pytest.mark.parametrize("ref", ["refs/heads/main", "refs/tags/v2.1.0"])
 def test_a_failed_check_or_build_publishes_nothing_to_an_index(
     monkeypatch: pytest.MonkeyPatch, failing: str, ref: str
@@ -282,7 +284,7 @@ def test_the_steps_that_call_rrt_take_the_tag_through_the_environment() -> None:
 
 def test_the_image_check_comes_before_the_push() -> None:
     names = [step.get("name") for step in _steps("docker-image-check")]
-    assert names.index("Build Docker image") < names.index("Compare the image label with the tag")
+    assert names.index("Build Docker image") < names.index("Compare the image with the tag")
     [build] = [s for s in _steps("docker-publish") if s.get("with", {}).get("push") is True]
     assert build["with"]["tags"] == "${{ needs.plan.outputs.oci-tags }}"
 
@@ -345,3 +347,27 @@ def test_the_release_notes_come_from_the_changelog_or_from_github(
     )
     assert output.read_text(encoding="utf-8").splitlines() == expected
     assert (tmp_path / "release-notes.md").exists() is (version == "1.20.0")
+
+
+@pytest.mark.parametrize(("installed", "code"), [("2.1.0rc1", 0), ("2.0.0", 1)])
+def test_the_image_check_compares_the_installed_package(
+    tmp_path: Path, installed: str, code: int
+) -> None:
+    """The label comes from the tag, so only the package inside the image is evidence."""
+    [step] = [
+        s for s in _steps("docker-image-check") if s.get("name") == "Compare the image with the tag"
+    ]
+    shim = tmp_path / "docker"
+    shim.write_text(f"#!/bin/sh\necho {installed}\n", encoding="utf-8")
+    shim.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path}:{Path(sys.executable).parent}:/usr/bin:/bin",
+        "PYTHONPATH": str(ROOT / "src"),
+        "VERSION": "2.1.0-rc.1",
+    }
+    script = step["run"].split("docker inspect")[0]
+    assert script != step["run"]
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", script], env=env, check=False, capture_output=True
+    )
+    assert result.returncode == code

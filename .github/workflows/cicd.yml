@@ -200,12 +200,22 @@ jobs:
       - name: Smoke test CLI command
         run: docker run --rm repo-release-tools:ci --help
 
-      - name: Compare the image label with the tag
+      # The label is set from the tag, so the package inside the image is the evidence.
+      - name: Compare the image with the tag
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.plan.outputs.version }}
           PYTHONPATH: src
         run: |
+          INSTALLED="$(docker run --rm --entrypoint python repo-release-tools:ci -c \
+            'from importlib.metadata import version; print(version("repo-release-tools"))')"
+          echo "The image holds $INSTALLED, the release is $VERSION."
+          python3 -c '
+          import sys
+          from repo_release_tools.sync.matching import same_in_any_spelling
+          sys.exit(not same_in_any_spelling(sys.argv[1], sys.argv[2]))
+          ' "$INSTALLED" "$VERSION"
           docker inspect repo-release-tools:ci > "$RUNNER_TEMP/image.json"
           python3 -m repo_release_tools release verify-dist --tag="$TAG" --image-config "$RUNNER_TEMP/image.json"
 
@@ -385,12 +395,14 @@ jobs:
 
   publish-testpypi:
     name: 🧪 Publish to TestPyPI
-    needs: [plan, build, sbom, attest]
+    needs: [plan, docker-image-check, build, build-mcpb, sbom, attest]
     # The plan is skipped on main. A status function keeps that skip from skipping this
     # job too, so every other needed job has to be checked here.
     if: >-
       !cancelled()
-      && needs.build.result == 'success' && needs.sbom.result == 'success' && needs.attest.result == 'success'
+      && needs.docker-image-check.result == 'success'
+      && needs.build.result == 'success' && needs.build-mcpb.result == 'success'
+      && needs.sbom.result == 'success' && needs.attest.result == 'success'
       && github.event_name == 'push'
       && (github.ref == 'refs/heads/main'
       || (startsWith(github.ref, 'refs/tags/v') && needs.plan.result == 'success' && needs.plan.outputs.publish == 'true'))
@@ -452,7 +464,7 @@ jobs:
 
   publish-pypi:
     name: 🚀 Publish to PyPI
-    needs: [plan, build, sbom, attest, publish-testpypi, verify-testpypi]
+    needs: [plan, docker-image-check, build, build-mcpb, sbom, attest, publish-testpypi, verify-testpypi]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:

@@ -332,6 +332,7 @@ def test_rendered_server_json_has_no_problems(version: str) -> None:
         f"FROM x\nLABEL {LABEL}=old\nFROM y\nLABEL {LABEL}={NAME}\n",
         f'FROM x\r\nLABEL {LABEL}="{NAME}"\r\n',
         f"LABEL broken='\nLABEL {LABEL}={NAME}\n",
+        f"FROM x AS base\nLABEL {LABEL}={NAME}\nFROM y\nFROM --platform=linux/amd64 Base\nRUN x\n",
     ],
 )
 def test_dockerfile_label_matches(tmp_path: Path, dockerfile: str) -> None:
@@ -393,3 +394,21 @@ def test_dockerfile_of_another_directory_does_not_count(tmp_path: Path) -> None:
     assert check_distribution(group, tmp_path) == [
         ("packages/demo/server.json fields match 1.2.0", True, "ok")
     ]
+
+
+def test_dockerfile_label_of_a_stage_that_is_not_shipped_does_not_count(tmp_path: Path) -> None:
+    """The final image has only the labels of its own stage and of those it builds on."""
+    (tmp_path / "Dockerfile").write_text(
+        f"FROM x AS builder\nLABEL {LABEL}={NAME}\nFROM y\nCOPY --from=builder a b\n",
+        encoding="utf-8",
+    )
+    entries = check_distribution(_group(tmp_path, _server(tmp_path)), tmp_path)
+    assert "has no label" in entries[1][0]
+
+
+def test_a_leading_v_is_no_disagreement(tmp_path: Path) -> None:
+    """Go constants often hold ``v1.2.0``."""
+    group = _group(
+        tmp_path, _target(tmp_path, "a.txt", "1.2.0"), _target(tmp_path, "b.txt", "v1.2.0")
+    )
+    assert check_distribution(group, tmp_path) == [("2 version targets agree on 1.2.0", True, "ok")]

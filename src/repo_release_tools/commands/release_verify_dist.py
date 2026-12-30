@@ -58,12 +58,12 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from email.parser import HeaderParser
 from pathlib import Path
-from typing import IO, Literal, Protocol, cast
+from typing import IO, Any, Literal, Protocol, cast
 
 from repo_release_tools.commands.release_plan import build_release_plan
 from repo_release_tools.commands.release_verify import load_release_config
 from repo_release_tools.config import RrtConfig
-from repo_release_tools.sync.matching import same_version
+from repo_release_tools.sync.matching import same_in_any_spelling
 from repo_release_tools.ui import VerbosePrinter
 from repo_release_tools.version.render import render_oci_tag, render_pep440, render_semver
 
@@ -213,6 +213,8 @@ def _sdist_version(path: Path) -> str:
         # The stream mode of tarfile only calls read().
         with tarfile.open(fileobj=cast("IO[bytes]", bounded), mode="r|") as archive:
             for member in archive:
+                # tarfile would keep every header in memory. The stubs lack `members`.
+                cast("Any", archive).members.clear()
                 parts = member.name.removeprefix("./").split("/")
                 if len(parts) != 2 or parts[1] != "PKG-INFO" or not member.isreg():
                     continue
@@ -253,11 +255,11 @@ _READERS: dict[str, tuple[ArtifactKind, Callable[[Path], str]]] = {
     ".mcpb": ("mcpb", _mcpb_version),
 }
 
-_RENDERERS: dict[ArtifactKind, tuple[Callable[[str], str], str]] = {
-    "wheel": (render_pep440, "pypi"),
-    "sdist": (render_pep440, "pypi"),
-    "mcpb": (render_semver, ""),
-    "image": (render_semver, ""),
+_RENDERERS: dict[ArtifactKind, Callable[[str], str]] = {
+    "wheel": render_pep440,
+    "sdist": render_pep440,
+    "mcpb": render_semver,
+    "image": render_semver,
 }
 
 _READ_ERRORS = (
@@ -276,14 +278,14 @@ _READ_ERRORS = (
 
 def _check(name: str, kind: ArtifactKind, read: Callable[[], str], version: str) -> DistArtifact:
     """Read one version and compare it with the planned *version*."""
-    render, provider = _RENDERERS[kind]
+    render = _RENDERERS[kind]
     try:
         expected = render(version)
         found = read()
     except _READ_ERRORS as exc:
         reason = str(exc) or type(exc).__name__
         return DistArtifact(name, kind, "unreadable", f"cannot read a version: {reason}")
-    agrees = same_version(found, expected, provider) or (
+    agrees = same_in_any_spelling(found, expected) or (
         kind == "image" and found == render_oci_tag(version)
     )
     if not agrees:

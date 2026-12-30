@@ -485,3 +485,34 @@ def test_the_plan_of_this_repository() -> None:
     assert plan.oci_tags == tuple(f"{image}:{tag}" for tag in ("99.1.0", "99.1", "latest"))
     assert plan.notes_path == "CHANGELOG.md"
     assert plan.mcpb_version == "99.1.0"
+
+
+def test_a_pin_file_that_cannot_be_read_does_not_stop_a_release(tmp_path: Path) -> None:
+    (tmp_path / "bad.md").write_bytes(b"\xffdemo@v0.9.0")
+    (tmp_path / "good.md").write_text("demo@v0.9.0\n", encoding="utf-8")
+    tables = "".join(
+        f"[[tool.rrt.pin_targets]]\npath = '{path}'\npattern = '(@v)(\\d+\\.\\d+\\.\\d+)()'\n"
+        for path in ("bad.md", "good.md")
+    )
+    plan = build_release_plan(_repo(tmp_path, tables=tables))
+    assert plan.error is None
+    assert plan.publish
+    assert plan.pins == (PlanPin("good.md", "0.9.0", "1.0.0"),)
+
+
+def test_an_image_name_with_whitespace_is_refused(tmp_path: Path) -> None:
+    """A line break would add a second reference to the image tags."""
+    plan = build_release_plan(_repo(tmp_path, image="ghcr.io/a/b\nghcr.io/evil/c:1.0.0"))
+    assert _nothing_is_published(plan)
+    assert plan.error is not None
+    assert "whitespace" in plan.error
+
+
+def test_json_survives_text_that_utf8_cannot_encode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    assert _run(["--json", "--github-output", "--tag=v1.0.0\udcff"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False

@@ -59,7 +59,13 @@ def _outputs(text: str) -> dict[str, str]:
 
 
 def _run(
-    tmp_path: Path, repo: Path, *, ref_type: str, ref_name: str, release_tag: str = ""
+    tmp_path: Path,
+    repo: Path,
+    *,
+    ref_type: str,
+    ref_name: str,
+    release_tag: str = "",
+    group: str = "",
 ) -> tuple[int, dict[str, str], str]:
     shim = tmp_path / "bin" / "rrt"
     shim.parent.mkdir(exist_ok=True)
@@ -72,6 +78,7 @@ def _run(
         GITHUB_REF_TYPE=ref_type,
         GITHUB_REF_NAME=ref_name,
         INPUT_RELEASE_TAG=release_tag,
+        INPUT_RELEASE_GROUP=group,
     )
     env["PATH"] = f"{shim.parent}:{env['PATH']}"
     result = subprocess.run(
@@ -134,3 +141,9 @@ def test_the_action_declares_the_inputs_and_outputs() -> None:
     for name in OUTPUTS:
         value = ACTION["outputs"][name]["value"]
         assert value == f"${{{{ steps.release-plan.outputs.{name} }}}}"
+
+
+def test_a_group_of_a_monorepo_is_passed_on(tmp_path: Path, repo: Path) -> None:
+    code, _, log = _run(tmp_path, repo, ref_type="tag", ref_name="v0.1.0", group="sdk")
+    assert code == 1
+    assert "sdk" in log

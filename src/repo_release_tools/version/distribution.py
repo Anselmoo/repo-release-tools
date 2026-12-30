@@ -36,6 +36,7 @@ CheckEntry = tuple[str, bool, str]
 
 _CONTINUATION_RE = re.compile(r"\\[ \t]*\n")
 _COMMENT_LINE_RE = re.compile(r"(?m)^[ \t]*#.*\n?")
+_FROM_RE = re.compile(r"(?im)^[ \t]*FROM[ \t]+(?:--\S+[ \t]+)*(\S+)(?:[ \t]+AS[ \t]+(\S+))?.*$")
 _LABEL_RE = re.compile(r"(?im)^[ \t]*LABEL[ \t]+(.+)$")
 
 
@@ -121,7 +122,7 @@ def check_distribution(group: VersionGroup, root: Path) -> list[CheckEntry]:
     for reading in readings:
         name = str(reading.target.path.relative_to(root))
         expected = canonical.version
-        if not same_in_any_spelling(reading.version, expected):
+        if not same_in_any_spelling(reading.version.removeprefix("v"), expected.removeprefix("v")):
             if _is_ci_build(reading, canonical):
                 expected = reading.version
             else:
@@ -142,15 +143,33 @@ def check_distribution(group: VersionGroup, root: Path) -> list[CheckEntry]:
     return entries + labels
 
 
+def _shipped_instructions(text: str) -> str:
+    """Return the part of a Dockerfile that ends up in the final image.
+
+    That is the last stage, after the earlier stages that it builds on.
+    """
+    starts = list(_FROM_RE.finditer(text))
+    if not starts:
+        return text
+    stages: dict[str, str] = {}
+    content = ""
+    for start, following in zip(starts, [*starts[1:], None], strict=True):
+        end = following.start() if following else len(text)
+        content = stages.get(start[1].lower(), "") + text[start.end() : end]
+        if start[2]:
+            stages[start[2].lower()] = content
+    return content
+
+
 def read_dockerfile_label(text: str, label: str) -> str | None:
-    """Return the last value that the Dockerfile *text* gives *label*, or None.
+    """Return the last value that the final image of a Dockerfile gives *label*, or None.
 
     Reads ``LABEL key=value ...`` with or without quotes and line continuations, and
     the older ``LABEL key value``. An instruction with broken quotes is skipped.
     """
     joined = _CONTINUATION_RE.sub(" ", _COMMENT_LINE_RE.sub("", text.replace("\r\n", "\n")))
     value: str | None = None
-    for match in _LABEL_RE.finditer(joined):
+    for match in _LABEL_RE.finditer(_shipped_instructions(joined)):
         try:
             words = shlex.split(match[1])
         except ValueError:

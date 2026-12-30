@@ -154,6 +154,7 @@ A failed plan job skips every job that needs it, so a wrong tag publishes nothin
 | `check-docs-map` | `"false"` | Fail if an `rrt docs map` block differs from its target file |
 | `release-plan` | `"false"` | Run `rrt release plan` and set the release outputs |
 | `release-tag` | — | Tag for `release-plan`; the pushed tag, else the tag of the current version |
+| `release-group` | — | Version group for `release-plan`; the default group when unset |
 | `branch-name` | — | Override the branch name to validate |
 | `branch-ref-type` | — | Override branch ref type detection |
 | `commit-subject` | — | Override the commit subject to validate |

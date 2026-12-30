@@ -30,7 +30,8 @@ def classify(version: str) -> Channel | None:
     * ``prerelease``: any pre-release label, also an unknown one (``1.2.0-nightly``)
     * ``dev``: any dev marker, even next to another one (``1.2.0rc1.dev2``)
 
-    A tag prefix or surrounding whitespace makes the version unknown.
+    A tag prefix or surrounding whitespace makes the version unknown. So does a form
+    that SemVer reads as a pre-release and PEP 440 as a post release (``1.2.0-1``).
     """
     if _ALLOWED_RE.fullmatch(version) is None:
         return None
@@ -42,7 +43,10 @@ def classify(version: str) -> Channel | None:
     if parsed.is_dev_release() or any(map(_DEV_IDENTIFIER_RE.fullmatch, identifiers)):
         return "dev"
     if parsed.is_pre_release():
-        return "prerelease"
+        pep440 = _PEP440_RE.match(version)
+        # PyPI would hand 1.2.0-1 out as the post release 1.2.0.post1.
+        ambiguous = pep440 is not None and pep440["post"] and not pep440["pre"]
+        return None if ambiguous else "prerelease"
     return "post" if parsed.is_post_release() else "final"
 
 

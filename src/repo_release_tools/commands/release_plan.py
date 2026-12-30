@@ -71,7 +71,8 @@ A failed plan sets `publish`, `move-latest` and `mcp-registry-publish` to `false
   is why pre-releases stay out by default.
 - Some registries cannot hold every version. npm has no post releases and PyPI has no
   `nightly` label. Such a version is an error.
-- `pins` lists the pins that `rrt bump` would still move. It is empty after a bump.
+- `pins` lists the pins that `rrt bump` would still move. It is empty after a bump. A
+  pin whose file cannot be read is left out; `rrt release check` finds it.
 
 ## Related docs
 
@@ -89,6 +90,7 @@ import re
 import secrets
 import sys
 from collections.abc import Iterable, Mapping
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal, cast
@@ -327,13 +329,15 @@ def _image_tags(reference: str, version: str, channel: Channel) -> list[str]:
 def _pins_to_move(config: RrtConfig, group: VersionGroup, version: str) -> tuple[PlanPin, ...]:
     """Return the pins that the pin policy moves to *version* and that are not there yet."""
     to_update, _ = partition_pins(group.pin_targets + config.global_pin_targets, version, config)
-    found = (
-        PlanPin(pin.path.relative_to(config.root).as_posix(), match.version, version)
-        for pin in to_update
-        if pin.path.exists()
-        for match in find_pins(pin.path.read_text(encoding="utf-8"), pin.pattern)
-        if not same_version(match.version, version, "")
-    )
+    found: list[PlanPin] = []
+    for pin in to_update:
+        # The list only informs, so an unreadable file must not stop a release.
+        with suppress(OSError, UnicodeDecodeError):
+            found += [
+                PlanPin(pin.path.relative_to(config.root).as_posix(), match.version, version)
+                for match in find_pins(pin.path.read_text(encoding="utf-8"), pin.pattern)
+                if not same_version(match.version, version, "")
+            ]
     return tuple(dict.fromkeys(found))
 
 
@@ -371,6 +375,8 @@ def _fill_plan(
             if entry.registry_type != "oci":
                 continue
             reference = cast("str", entry.identifier)
+            if any(character.isspace() for character in reference):
+                raise ValueError(f"image {reference!r} contains whitespace")
             image, _, image_tag = reference.rpartition(":")
             items.append(PlanItem("image", image, image_tag, publish, reason))
             oci_tags += _image_tags(reference, version, channel)
@@ -498,7 +504,7 @@ def write_github_outputs(plan: ReleasePlan, environ: Mapping[str, str]) -> Relea
     try:
         with Path(target).open("a", encoding="utf-8") as stream:
             stream.write(format_github_outputs(github_outputs(plan)))
-    except OSError as exc:
+    except (OSError, UnicodeEncodeError) as exc:
         return refuse_plan(plan, plan.error or f"cannot write GITHUB_OUTPUT: {exc}")
     return plan
 

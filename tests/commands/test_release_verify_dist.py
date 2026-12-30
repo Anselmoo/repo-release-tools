@@ -384,3 +384,11 @@ def test_the_bundle_of_this_repository_is_checked(tmp_path: Path) -> None:
         result = verify_dist(config, base=tmp_path, directory=".", tag="v99.1.0-rc.1")
         assert result.ok is ok
         assert result.artifacts[0].expected == "99.1.0-rc.1"
+
+
+def test_zero_padded_calendar_versions_agree(tmp_path: Path, repo: RrtConfig) -> None:
+    """Python build tools drop the zeros, also in a bundle made from a wheel."""
+    _bundle(tmp_path / "dist", "2026.5.15")
+    image = _image(tmp_path / "image.json", "2026.5.15")
+    result = verify_dist(repo, base=tmp_path, tag="v2026.05.15", image_config=str(image))
+    assert {item.status for item in result.artifacts} == {"ok"}
