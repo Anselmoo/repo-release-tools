@@ -91,6 +91,16 @@ inputs:
       Whether to verify that generated artifact hashes match the committed
       .rrt/artifacts.lock.toml fingerprints.
     default: "false"
+  release-plan:
+    description: >-
+      Whether to work out what a release tag publishes and set the release outputs.
+      On a tag push, a tag that differs from the version files fails the step.
+    default: "false"
+  release-tag:
+    description: >-
+      Tag for release-plan. Defaults to the pushed tag, and on any other ref to the tag
+      of the current version.
+    required: false
   verbose:
     description: "Verbosity level for rrt-hooks output (0=quiet, 1=-v summary, 2=-vv details, 3=-vvv debug). Default: 0."
     required: false
@@ -106,6 +116,24 @@ outputs:
   health-summary:
     description: JSON object summarising the policy check results
     value: ${{ steps.detect-version.outputs.health_summary }}
+  release-plan:
+    description: One-line JSON object of `rrt release plan`; empty unless release-plan is 'true'
+    value: ${{ steps.release-plan.outputs.release-plan }}
+  oci-tags:
+    description: Full image references to push, one per line; empty for a dev build
+    value: ${{ steps.release-plan.outputs.oci-tags }}
+  move-latest:
+    description: Whether the image tag 'latest' moves ('true' or 'false')
+    value: ${{ steps.release-plan.outputs.move-latest }}
+  mcp-registry-publish:
+    description: Whether the version goes to the MCP Registry ('true' or 'false')
+    value: ${{ steps.release-plan.outputs.mcp-registry-publish }}
+  mcpb-version:
+    description: Version of the .mcpb bundle; empty when the repository builds none
+    value: ${{ steps.release-plan.outputs.mcpb-version }}
+  is-prerelease:
+    description: Whether the version is a pre-release or a dev build ('true' or 'false')
+    value: ${{ steps.release-plan.outputs.is-prerelease }}
 
 runs:
   using: composite
@@ -168,6 +196,29 @@ runs:
         echo "detected_version=${detected_version}" >> "$GITHUB_OUTPUT"
         echo "changelog_status=${changelog_status}" >> "$GITHUB_OUTPUT"
         echo "health_summary=${health_summary}" >> "$GITHUB_OUTPUT"
+
+    - name: Plan the release
+      id: release-plan
+      if: inputs.release-plan == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_RELEASE_TAG: ${{ inputs.release-tag }}
+        GITHUB_REF_TYPE: ${{ github.ref_type }}
+        GITHUB_REF_NAME: ${{ github.ref_name }}
+      run: |
+        set -euo pipefail
+        args=(--github-output)
+        tag="$INPUT_RELEASE_TAG"
+        if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+          args+=(--strict)
+          tag="${tag:-$GITHUB_REF_NAME}"
+        fi
+        if [[ -n "$tag" ]]; then
+          args+=("--tag=$tag")
+        fi
+        rrt release plan "${args[@]}" || \
+          (echo "::error::rrt release plan refused the tag. See the output above." && exit 1)
 
     - name: Validate branch name
       if: inputs.check-branch-name == 'true'
