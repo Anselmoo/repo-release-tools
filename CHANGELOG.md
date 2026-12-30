@@ -3,6 +3,9 @@
 ### Added
 - **version**: add a package_lock_json version target
 
+### Fixed
+- **mcp**: start the MCP server of the same version from the .mcpb bundle
+
 ## [2.1.0-rc.1] - 2026-12-30
 ### Added
 - **config**: add the mcp-server preset and detect an MCP server.json

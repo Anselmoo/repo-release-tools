@@ -149,6 +149,7 @@ paths = [
     "src/repo_release_tools/commands/release_verify_dist.py",
     "tests/version/test_pins.py",
     "src/repo_release_tools/version/pep440.py",
+    "tests/workflow/test_cicd_bundle.py",
     "tests/publish/test_publish_render.py",
     "tests/commands/test_common.py",
     "analysis/the/MODERNIZATION_BRIEF.md",
