@@ -132,6 +132,7 @@ paths = [
     "docs/assets/readme-badges/pypi-reto-dark.svg",
     "docs/src/components/Badge.astro",
     "tests/publish/test_publish_text.py",
+    "REVIEW.md",
     "analysis/the/ARCHITECTURE.mmd",
     "src/repo_release_tools/commands/release_cmd.py",
     "tests/commands/test_folder_cmd.py",
