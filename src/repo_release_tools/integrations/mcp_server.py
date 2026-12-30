@@ -176,6 +176,8 @@ for a person to look at.
 | `rrt_release_check` | release, inspection | Version/pin/changelog target validation per group |
 | `rrt_release_verify` | release, inspection | Whether a version is on its package registry; `unreachable` is never `not-found` (not idempotent — network) |
 | `rrt_release_preflight` | release, inspection | Blockers before publishing: draft release, release branch, watched workflows, registry (not idempotent — network) |
+| `rrt_release_plan` | release, inspection | What a release tag publishes: package, image tags, MCP Registry, `.mcpb` bundle, GitHub release, each with its version |
+| `rrt_verify_dist` | release, inspection | Version inside built wheels, sdists, `.mcpb` bundles and an image config against the release plan |
 | `rrt_publish_review` | git, publishing | What a publish target would make public and whether it is approved; it cannot approve (not idempotent — network) |
 | `rrt_sync_check` | sync, inspection | Newer upstream package versions (not idempotent — network) |
 | `rrt_folder_check` | folders, inspection | Folder structure policy violations |
@@ -307,6 +309,9 @@ rather than to hand-editing or shelling out — name `rrt` explicitly, and name 
 
 "Run rrt release check before you open the PR."
 → calls rrt_release_check
+
+"Show me with rrt what the tag v1.2.0-rc.1 would publish."
+→ calls rrt_release_plan with tag="v1.2.0-rc.1"
 ```
 
 See [Get your AI agent to actually use rrt](https://github.com/Anselmoo/repo-release-tools#get-your-ai-agent-to-actually-use-rrt)

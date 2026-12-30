@@ -100,7 +100,7 @@ def create_server(*, auth_token: str | None = None) -> FastMCP[Any]:
             "read the changelog (rrt_changelog); check a branch name or a Conventional Commit "
             "subject BEFORE you use it (rrt_validate_branch, rrt_validate_commit); inspect "
             "resolved config (rrt_config); run a policy check (rrt_doctor, "
-            "rrt_release_check, rrt_release_preflight, rrt_release_verify, rrt_folder_check, rrt_docs_check, rrt_arch_check, rrt_eol, "
+            "rrt_release_check, rrt_release_preflight, rrt_release_plan, rrt_verify_dist, rrt_release_verify, rrt_folder_check, rrt_docs_check, rrt_arch_check, rrt_eol, "
             "rrt_sync_check); see the files a branch adds, removes or renames, each with the "
             "fix for an undeclared one (rrt_tree_board); "
             "see which dirty paths are generated (rrt_git_dirty_tree) or count commits since "
