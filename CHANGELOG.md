@@ -1,5 +1,6 @@
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-30
 ### Added
 - **version**: add a package_lock_json version target
 - **config**: add the mcp-server preset and detect an MCP server.json
