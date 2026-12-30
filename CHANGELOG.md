@@ -2,12 +2,6 @@
 
 ### Added
 - **version**: add a package_lock_json version target
-
-### Fixed
-- **mcp**: start the MCP server of the same version from the .mcpb bundle
-
-## [2.1.0-rc.1] - 2026-12-30
-### Added
 - **config**: add the mcp-server preset and detect an MCP server.json
 - **release**: list the workflow jobs that a release starts in rrt release preflight
 - **release**: report disagreeing versions, server.json fields and image labels in rrt release check and rrt doctor
@@ -23,6 +17,7 @@
 - **pins**: add the pin_policy config key
 
 ### Fixed
+- **mcp**: start the MCP server of the same version from the .mcpb bundle
 - **publish**: apply excludes to non-ASCII file names and from subdirectories
 - **publish**: refuse to publish uncommitted changes
 - **publish**: honor the exclude list of a publish target
