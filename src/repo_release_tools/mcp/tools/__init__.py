@@ -91,9 +91,11 @@ registration in dependency order.
   to a secondary remote. Refuses to run when `remote` resolves to the same URL as
   `origin`, or when a git operation (rebase, merge, etc.) is already in progress.
   Always defaults to `dry_run=True`. Returns a `PublishSnapshotResult`. A `target` with
+  `history = "keep"` gets one commit on top of its own history. A `target` with
   `require_approval` is only published with the approval of a person.
 - **`rrt_publish_review`** — Compares the snapshot of a publish target with its mirror.
   Lists new files, findings without their text, and whether an approval exists.
+  `tree` or `commit` reviews a finished tree or a single commit instead.
   Read-only, needs network access, and cannot approve. Returns a `PublishReviewResult`.
 
 ### `eol_tools` → `rrt_eol`
@@ -108,17 +110,19 @@ registration in dependency order.
   for every configured version group. Read-only — never modifies files. Returns a
   `ReleaseCheckResponse` with one `ReleaseGroupCheck` per version group.
 - **`rrt_release_verify`** — Asks the package registry once whether a version is
-  published. Read-only, needs network access, not idempotent. Returns a
+  published. `dist` compares the SHA-256 of built files with the index as well.
+  Read-only, needs network access, not idempotent. Returns a
   `ReleaseVerifyResponse` that keeps "not found" apart from "unreachable".
 - **`rrt_release_preflight`** — Compares the version with the newest draft release and
   checks the release branch, the watched workflows and the registry. Read-only, needs
   network access, not idempotent. Returns a `ReleasePreflightResponse`; without a GitHub
-  token its GitHub checks are `skipped`.
+  token its GitHub checks are `skipped`. A project on GitLab is asked there.
 - **`rrt_release_plan`** — Lists what a release tag publishes: package, image tags, MCP
   Registry entry, `.mcpb` bundle and GitHub release. Read-only and offline. Returns a
   `ReleasePlanResponse` with one `PlanItemEntry` per destination.
 - **`rrt_verify_dist`** — Compares the version inside built files with the release plan.
-  Read-only and offline; every path stays inside the repository. Returns a
+  Read-only and offline; every path stays inside the repository. `require` names kinds
+  that must be there. Returns a
   `VerifyDistResponse` with one `DistArtifactEntry` per file.
 
 ### `sync_tools` → `rrt_sync_check`

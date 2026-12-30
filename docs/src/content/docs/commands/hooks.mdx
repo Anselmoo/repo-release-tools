@@ -199,7 +199,7 @@ git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"
 
 Without them git falls back to its normal text merge. Nothing breaks, but the lock may conflict.
 A legacy or unparsable side makes the driver exit 1 and leave git's normal conflict.
-A legacy merge base is treated as empty, so the merge keeps both sides.
+So does a missing or legacy merge base, because deleted paths would come back without it.
 Whatever the driver cannot settle is fixed by running `rrt tree --snapshot` on the merged tree.
 
 Projects that install `rrt-hooks` only through pre-commit have no `rrt-hooks` on

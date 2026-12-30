@@ -371,6 +371,7 @@ def test_exit_codes_and_streams(
         "index_url",
         "published_as",
         "listed_without_files",
+        "files",
     }
     assert err == ""
 

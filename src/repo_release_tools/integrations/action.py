@@ -283,16 +283,17 @@ version. The output is empty when no version target can be read.
 
 GITHUB_ACTION_PUBLISH_SNAPSHOT_DOC = """# publish-snapshot Action
 
-A dedicated composite Action for `rrt git publish-snapshot` — force-pushing a
-single-commit, no-history snapshot of tracked content to a secondary remote
-(e.g. a public downstream mirror of a privately developed repository).
+A dedicated composite Action for `rrt git publish-snapshot`. It publishes a
+snapshot of tracked content to a secondary remote, such as a public downstream
+mirror of a privately developed repository.
 
 ## Overview
 
 Use this Action to refresh a public mirror from a private repository. It
 force-pushes one commit with no history to the remote named by `target`.
-Resolve the remote, branch, message, and excludes from a
-`[tool.rrt.publish_targets.<name>]` config entry.
+The remote, branch, message and path lists come from a
+`[tool.rrt.publish_targets.<name>]` config entry. With `history = "keep"` it adds
+one commit to the mirror instead and keeps what is there.
 
 It is deliberately **not** part of the main `repo-release-tools` Action.
 That action is a set of read-only, idempotent policy checks meant to run on
@@ -302,6 +303,29 @@ its own composite action isolates that risk profile.
 
 A target with `require_approval = true` also needs the approval of a person.
 See the publish-review Action for the setup with a review job.
+
+## Choose what becomes public
+
+```toml
+[tool.rrt.publish_targets.public-preview]
+remote = "https://github.com/acme/mirror"
+include = ["src/", "docs/**/*.md", "README.md", "LICENSE"]
+exclude = ["src/internal/**"]
+history = "keep"
+```
+
+With `include`, a new file stays private until somebody names it. In `include` a
+`*` stays inside one folder and `**` crosses folders. `docs/` means everything
+below that folder. `exclude` still applies on top. Its `*` also crosses folders.
+
+| `history` | What the mirror gets |
+|---|---|
+| `replace` *(default)* | One commit without history, by force-push |
+| `keep` | One new commit on top of its history; refused when the mirror moved |
+
+A `keep` commit names its source in the trailer `Rrt-Source-Commit`. The default
+message is then `Update snapshot`. `rrt git backport-from-target` leaves out every
+commit that `publish-snapshot` made, so it lists only work done on the mirror.
 
 ## Examples
 
@@ -331,7 +355,7 @@ jobs:
 
 | Input | Default | Description |
 |---|---|---|
-| `target` | — (required) | Named `[tool.rrt.publish_targets.<name>]` entry to resolve remote/branch/message/exclude from |
+| `target` | — (required) | Named `[tool.rrt.publish_targets.<name>]` entry with the remote, branch, message, path lists and history mode |
 | `confirm` | `"false"` | Set `"true"` to actually force-push; otherwise this only previews with `--dry-run` |
 | `expect-digest` | `""` | Digest from the publish-review Action; another result now is refused |
 | `github-token` | `${{ github.token }}` | Reads the approvals of the run; needs `actions: read` |
@@ -339,6 +363,10 @@ jobs:
 | `working-directory` | `"."` | Repository path to install and run repo-release-tools from |
 
 ## Caveats
+
+With `history = "keep"`, a file that was public once stays in the history of the
+mirror. Leaving it out later removes it from the newest commit only. The public
+trailer shows the ID of a private commit, which tells nothing about its content.
 
 Force-pushing does not immediately purge old objects on the remote host.
 They can remain fetchable by direct SHA until the host runs garbage
@@ -392,7 +420,9 @@ pattern = "corp\\.example"
 ```
 
 Rules search text line by line. They also search file paths, the commit message
-and the commit identity. The review prints a ready `exceptions` block for each
+and the commit identity. They look inside zip and tar archives, wheels, office
+files, notebooks and the metadata of images and PDF files too. An
+archive, image or PDF file still counts as not checked, so a person looks at a new one. The review prints a ready `exceptions` block for each
 finding. Paste it into the configuration to accept that finding for good.
 
 `approval_sources` names what counts as an approval:
@@ -424,6 +454,26 @@ example in CI:
 git push origin refs/notes/rrt/publish-approvals
 git fetch origin refs/notes/rrt/publish-approvals:refs/notes/rrt/publish-approvals
 ```
+
+### Approve single files
+
+```bash
+rrt git publish-review mirror --approve HEAD --file docs/new.md --file logo.png
+```
+
+This records the named files instead of the whole result. Such an approval counts
+in later commits as well. It ends when the content of the file or a rule changes.
+`<message>` and `<identity>` stand for findings in the commit message and identity.
+
+### Review what another tool pushes
+
+```bash
+rrt git publish-review mirror --tree build/mirror   # a finished tree or commit
+rrt git publish-review mirror --commit HEAD         # one commit against its parent
+```
+
+`--tree` compares the tree with the mirror as it is, without `include` and
+`exclude`. `--commit` does not read the mirror. Push only after exit code 0.
 
 ### Approve on GitHub
 
@@ -567,7 +617,7 @@ The JSON has no matched text, but the page has. Keep the page out of job logs.
 
 What an approval covers:
 
-- It counts for one commit, one target and one result. A new commit, a moved
+- Without `--file` it counts for one commit, one target and one result. A new commit, a moved
   mirror or a changed rule needs a new review.
 - An approval on GitHub or GitLab belongs to the run, not to the digest. Only
   `expect-digest` ties the two together, so without it no CI approval counts.

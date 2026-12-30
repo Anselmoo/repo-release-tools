@@ -3348,6 +3348,9 @@ def test_describe_version_target_mcpb_manifest(tmp_path: Path) -> None:
     target = VersionTarget(path=tmp_path / "manifest.json", kind="mcpb_manifest")
     assert _describe_version_target(target, root=tmp_path) == "manifest.json (version)"
 
+    target = VersionTarget(path=tmp_path / "CITATION.cff", kind="citation_cff")
+    assert _describe_version_target(target, root=tmp_path) == "CITATION.cff (version and date)"
+
 
 def test_schema_lists_every_target_kind() -> None:
     """The JSON schema accepts exactly the kinds that the config loader accepts."""

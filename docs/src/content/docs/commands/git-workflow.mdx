@@ -919,7 +919,7 @@ Examples
 ```text
 Usage:  rrt git publish-snapshot [OPTIONS] <target>
 
-Commit the tracked content of HEAD once, without history, and force-push it to a secondary remote. The work tree, the index and the branches stay as they are. A target with require_approval = true needs an approval first, see publish-review. Refuses to run if --remote resolves to the same URL as the configured primary remote (tool.rrt.primary_remote, default: origin), and requires --yes-i-know-this-overwrites-remote-history to do anything beyond a preview. Safety notes: force-pushing does not immediately purge old objects on the remote host — they can remain fetchable by direct SHA until the host runs garbage collection. If secrets were ever committed, run git filter-repo or the BFG Repo-Cleaner first; this command only controls what is visible going forward. Clones or forks made before the force-push retain the old history locally, which is outside this tool's control.
+Commit the tracked content of HEAD once, without history, and force-push it to a secondary remote. The work tree, the index and the branches stay as they are. A target with require_approval = true needs an approval first, see publish-review. With history = "keep" the target gets one commit on top of its own history instead, which names the source commit. Refuses to run if --remote resolves to the same URL as the configured primary remote (tool.rrt.primary_remote, default: origin), and requires --yes-i-know-this-overwrites-remote-history to do anything beyond a preview. Safety notes: force-pushing does not immediately purge old objects on the remote host — they can remain fetchable by direct SHA until the host runs garbage collection. If secrets were ever committed, run git filter-repo or the BFG Repo-Cleaner first; this command only controls what is visible going forward. Clones or forks made before the force-push retain the old history locally, which is outside this tool's control.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Arguments
@@ -936,6 +936,7 @@ Options
   --exclude PATTERN                            Glob (fnmatch, repo-relative) to exclude from the snapshot. Repeatable; extends the resolved target's [tool.rrt.publish_targets.<name>].exclude list.
   --expect-digest DIGEST                       Digest that publish-review --json printed in an earlier CI job. The publish is refused when the result is another one now. Needed for approvals on GitHub and GitLab.
   --yes-i-know-this-overwrites-remote-history  Required confirmation to actually force-push. Without it, behaves as --dry-run.
+  --yes                                        Enough to publish to a target with history = "keep", which overwrites nothing. Has no effect for any other target.
   --dry-run                                    Preview without changing git.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1013,29 +1014,36 @@ Examples
 ```text
 Usage:  rrt git publish-review [OPTIONS] <target>
 
-Compare the snapshot of a [tool.rrt.publish_targets.<name>] entry with its mirror and write a review page: new files, matches of the content rules and files no rule could read. Nothing is pushed. Exits 0 when nothing is left to decide, 1 when an approval is missing or the review failed, and 3 when the mirror cannot be read.
+Compare the snapshot of a [tool.rrt.publish_targets.<name>] entry with its mirror and write a review page: new files, matches of the content rules and files no rule could read. Nothing is pushed. Exits 0 when nothing is left to decide, 1 when an approval is missing or the review failed, and 3 when the mirror cannot be read. --tree and --commit review what other tools push.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Arguments
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  <target>           Named [tool.rrt.publish_targets.<name>] entry to review.
+  <target>                Named [tool.rrt.publish_targets.<name>] entry to review.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Options
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  -h, --help         Show this message and exit.
-  --branch           Branch on the mirror, as for publishing.
-  --message          Commit message, as for publishing.
-  --exclude PATTERN  Glob to leave out, as for publishing. Repeatable; adds to the target's list.
-  --output FILE      Where to write the review page. Defaults to a file in the Git directory. A path in the work tree must be ignored by git.
-  --json             Emit one JSON object with the result and the fix command (for agents and CI).
-  --approve COMMIT   Approve the result for COMMIT, which must be HEAD. Asks in the terminal.
+  -h, --help              Show this message and exit.
+  --branch                Branch on the mirror, as for publishing.
+  --message               Commit message, as for publishing.
+  --exclude PATTERN       Glob to leave out, as for publishing. Repeatable; adds to the target's list.
+  --output FILE           Where to write the review page. Defaults to a file in the Git directory. A path in the work tree must be ignored by git.
+  --tree TREE             Review this finished tree or commit as it is, instead of a snapshot of HEAD. The includes and excludes of the target do not apply.
+  --commit COMMIT         Review only what COMMIT adds to its first parent. The mirror is not read.
+  --expect-digest DIGEST  Digest of the review a person approved in CI. Any other result is refused.
+  --file PATH             With --approve: approve only this file, until its content changes. Repeatable. Also takes <message> and <identity>.
+  --json                  Emit one JSON object with the result and the fix command (for agents and CI).
+  --approve COMMIT        Approve the result for COMMIT, which must be HEAD or the one of --commit. Asks in the terminal.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Examples
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   $ rrt git publish-review mirror
   $ rrt git publish-review mirror --approve HEAD
+  $ rrt git publish-review mirror --approve HEAD --file docs/new.md
+  $ rrt git publish-review mirror --tree build/mirror
+  $ rrt git publish-review mirror --commit HEAD
   $ rrt git publish-review mirror --json --output /tmp/review.html
 ```
 
@@ -1044,7 +1052,7 @@ Examples
 ```text
 Usage:  rrt git backport-from-target [OPTIONS] <target>
 
-Fetch a [tool.rrt.publish_targets.<name>] entry's remote/branch and list the commits present there but not on the primary's tracked branch, along with the exact git checkout -b / git cherry-pick commands to run next. Never cherry-picks, merges, or pushes on its own -- reviewing and landing a change that skipped the primary's own CI needs a human decision.
+Fetch a [tool.rrt.publish_targets.<name>] entry's remote/branch and list the commits present there but not on the primary's tracked branch, along with the exact git checkout -b / git cherry-pick commands to run next. Commits that publish-snapshot made are left out. Never cherry-picks, merges, or pushes on its own -- reviewing and landing a change that skipped the primary's own CI needs a human decision.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Arguments

@@ -324,6 +324,38 @@ kind = "package_lock_json"
 Give the target the same `ci_format` as its `package.json`, if that one has any.
 Otherwise `rrt ci-version apply` changes only one of the two files.
 
+#### `lock_command`
+
+With a `pyproject.toml`, a bump runs `uv lock`. That records the new version and leaves
+every dependency at its locked version. Up to 2.1 the default was `uv lock -U`, which also
+upgraded them. To keep that, ask for it:
+
+```toml
+[tool.rrt]
+lock_command = ["uv", "lock", "-U"]
+```
+
+`rrt init` wrote the old command into new configs. Remove the `-U` there by hand.
+
+#### Citation files
+
+`citation_cff`, `codemeta_json` and `zenodo_json` change the version and the release date
+together. The date is the day of the bump in UTC. A file without a date field gets none.
+
+| Kind | File | Date field |
+|---|---|---|
+| `citation_cff` | `CITATION.cff` | `date-released` |
+| `codemeta_json` | `codemeta.json` | `dateModified` |
+| `zenodo_json` | `.zenodo.json` | `publication_date` |
+
+```toml
+[[tool.rrt.version_targets]]
+path = "CITATION.cff"
+kind = "citation_cff"
+```
+
+The version must already be there. Dates below `preferred-citation` stay as they are.
+
 #### `pin_target_missing`
 
 Controls what happens when a `[[tool.rrt.pin_targets]]` entry pattern
@@ -462,6 +494,11 @@ name = "web"
 version_scheme = "semver"   # this group's own value wins over the global one
 ```
 
+With `"pep440"` set here or by `--scheme`, a bump writes `1.2.3rc1` everywhere:
+in the version files, the branch, the changelog heading, the commit message and
+the release tag. `package.json` and `Cargo.toml` still get `1.2.3-rc.1`, because
+npm and Cargo accept nothing else. An inferred scheme does not change a spelling.
+
 Any other value, including a different case such as `"SemVer"`, is a config
 error. Override it for one run on either surface, with the same values:
 
@@ -502,7 +539,7 @@ changelog_paths = ["sdk/"]
 ```
 
 Each group supports: `release_branch`, `changelog_file`,
-`changelog_workflow`, `tag_prefix`, `prerelease_base`, `version_scheme`,
+`changelog_workflow`, `tag_prefix`, `tag_spelling`, `prerelease_base`, `version_scheme`,
 `changelog_paths`, `lock_command`, `generated_files`, `version_targets`, and
 `pin_targets`.
 
@@ -522,6 +559,11 @@ every group's range at whichever tag sorts first overall. A `{group}` token
 in the prefix renders to the group name, so `"{group}-v"` means `sdk-v` here.
 The latest tag is chosen by version precedence: `v1.0.0` outranks
 `v1.0.0-rc.2`, and non-version tags such as `vnext` are ignored.
+
+`tag_spelling` names how a tag spells a pre-release: `"semver"` gives
+`v1.2.0-rc.1` and `"pep440"` gives `v1.2.0rc1`. `rrt tag`, `rrt release plan`
+and `rrt release preflight` follow it. Unset, it is `pep440` for a group with
+`version_scheme = "pep440"`.
 
 `changelog_paths` optionally restricts generated entries to commits touching
 the group's own files, so one group's section cannot pick up another's work.
@@ -792,6 +834,7 @@ rrt ci-version compute
 rrt ci-version compute --base 1.2.3 --ref refs/heads/main --run-id 42 --run-attempt 3
 rrt ci-version apply 1.2.3.dev42 --group backend --dry-run
 rrt ci-version sync --dry-run
+rrt ci-version compute --dev-number commit-time
 ```
 
 #### Caveats
@@ -801,6 +844,12 @@ Version rules are fixed and not user-configurable. Tag builds
 on ``refs/heads/main`` produce a PEP 440 dev release using
 ``{base}.dev{GITHUB_RUN_ID}{GITHUB_RUN_ATTEMPT:02d}``. Any other ref returns
 the configured base version unchanged.
+
+``--dev-number commit-time`` counts by the commit time instead, as in
+``1.2.0.dev20261230165940`` (UTC). A new run for the same commit then gives the
+same version, on every CI system. Commits of the same second share a number, and
+a rebased or cherry-picked commit gets a new one. Choose one way and keep it,
+because the two kinds of number do not sort by age among each other.
 
 Only ``pep440`` and ``semver_pre`` target formats are supported. Converting to
 ``semver_pre`` only works for versions ending in ``.dev<digits>``; other
@@ -860,6 +909,7 @@ Options
   --ref-name NAME  Git ref-name override (default: $GITHUB_REF_NAME).
   --run-id ID      GitHub Actions run ID override (default: $GITHUB_RUN_ID).
   --run-attempt N  GitHub Actions run-attempt override (default: $GITHUB_RUN_ATTEMPT).
+  --dev-number     What numbers a dev version: the CI run (default) or the time of the commit.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Examples
@@ -915,6 +965,7 @@ Options
   --ref-name NAME  Git ref-name override (default: $GITHUB_REF_NAME).
   --run-id ID      GitHub Actions run ID override (default: $GITHUB_RUN_ID).
   --run-attempt N  GitHub Actions run-attempt override (default: $GITHUB_RUN_ATTEMPT).
+  --dev-number     What numbers a dev version: the CI run (default) or the time of the commit.
   --dry-run        Preview without writing changes.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1197,7 +1248,7 @@ Examples
 ```text
 Usage:  rrt release verify [OPTIONS]
 
-Ask the package registry whether a version is published. Read-only. Exits 0 when the version is there, 1 when it is not or the input is wrong, and 3 when the registry gives no usable answer.
+Ask the package registry whether a version is published. Read-only. Exits 0 when the version is there, 1 when it is not or the input is wrong, and 3 when the registry gives no usable answer. With --dist it also compares the SHA-256 of the built files with PyPI.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Arguments
@@ -1212,6 +1263,7 @@ Options
   --registry         Registry to ask (default: [tool.rrt.release] or the primary version target).
   --package PACKAGE  Package name (default: [tool.rrt.release] or the primary version target).
   --index-url        PyPI index to ask (default: pypi).
+  --dist DIR         Also compare the wheels and sdists in DIR with the index by SHA-256 (PyPI only).
   --wait SECONDS     Keep asking for up to SECONDS until the version appears (default: ask once).
   --json             Print the result as one JSON object.
 
@@ -1220,6 +1272,7 @@ Examples
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   $ rrt release verify
   $ rrt release verify --version 1.4.0 --wait 300
+  $ rrt release verify --dist dist
   $ rrt release verify --index-url testpypi --json
 ```
 
@@ -1298,6 +1351,7 @@ Options
   -h, --help           Show this message and exit.
   --tag TAG            Release tag with its prefix (default: the tag of the current version).
   --group NAME         Version group name (default: the default group).
+  --require            Fail unless DIR holds a file of this kind. Repeatable.
   --image-config FILE  JSON file with the output of `docker inspect` to check too.
   --json               Print the result as one JSON object.
 
@@ -1306,6 +1360,7 @@ Examples
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   $ rrt release verify-dist
   $ rrt release verify-dist dist --tag "$GITHUB_REF_NAME"
+  $ rrt release verify-dist --require wheel --require sdist
   $ rrt release verify-dist --image-config image.json --json
 ```
 
@@ -1497,6 +1552,8 @@ for many version control and release automation tools.
   lets `rrt bump` anchor that group's changelog range to its own tags.
 - The prefix can be overridden for one invocation using `--prefix <string>`.
 - The prefix can be removed entirely using `--prefix ""`.
+- `tag_spelling = "pep440"` names a pre-release `v1.2.0rc1` instead of
+  `v1.2.0-rc.1`. It is the default for `version_scheme = "pep440"`.
 - Tag names are derived directly from the current version read from the
   active `[tool.rrt]` configuration group.
 

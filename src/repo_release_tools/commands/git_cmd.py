@@ -60,12 +60,18 @@ summary first, followed by the details needed to act on the result.
 - `publish-snapshot` force-pushes a single-commit, no-history snapshot of tracked
   content to a secondary remote (e.g. a public mirror). It checks nothing out, so
   the work tree, the index and the branches stay as they are.
+  With `history = "keep"` the target gets one commit on top of its own history. The
+  trailer `Rrt-Source-Commit` names the source commit.
+  With `include` only the named paths are published, so a new file stays private.
 - `publish-review` shows what that push would make public and writes a review page.
   `--approve COMMIT` records the approval of a person as a Git note. Targets with
   `require_approval = true` are only published with an approval.
+  `--file PATH` approves single files. `--tree` and `--commit` review what another tool
+  pushes.
 - `backport-from-target` is the read-only counterpart: it fetches a publish
   target and lists commits present there but not on the primary, along with the
-  exact commands to cherry-pick them back manually.
+  exact commands to cherry-pick them back manually. It leaves out the commits that
+  `publish-snapshot` made.
 
 ## Behavior details
 
@@ -91,6 +97,8 @@ $ rrt git rebootstrap --yes-i-know-this-destroys-history --dry-run
 $ rrt git purge-cache --dry-run
 $ rrt git publish-review mirror
 $ rrt git publish-review mirror --approve HEAD
+$ rrt git publish-review mirror --approve HEAD --file docs/new.md
+$ rrt git publish-review mirror --tree build/mirror --json
 $ rrt git publish-snapshot mirror --dry-run
 $ rrt git backport-from-target demo
 $ rrt git land feat/parser --restore-generated --dry-run
