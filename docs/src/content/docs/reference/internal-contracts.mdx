@@ -291,7 +291,8 @@ exits 0 when the version is on the registry and 1 when it is not, or when the
 configuration or a flag is wrong. It exits 3 when the registry gave no usable
 answer. A release workflow can then tell a failed upload from an outage. 2 stays
 reserved for argparse. `rrt release preflight` keeps the 0 or 1 convention: a
-failed check exits 1, a warning or a skipped check does not.
+failed check exits 1, a warning or a skipped check does not. Its `jobs` list, the
+workflow jobs that a release starts, never changes the exit code or `ok`.
 
 **Publish review exit codes.** `rrt git publish-review` is the other command with a
 third code. It exits 0 when nothing is left to decide. It exits 1 when an approval

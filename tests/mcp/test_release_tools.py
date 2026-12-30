@@ -56,6 +56,11 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(
         release_preflight.git, "remote_branch_exists", lambda root, remote, branch: False
     )
+    folder = tmp_path / ".github" / "workflows"
+    folder.mkdir(parents=True)
+    (folder / "publish.yml").write_text(
+        "on: push\njobs:\n  up:\n    steps:\n      - run: uv publish\n  b: *x\n", encoding="utf-8"
+    )
     monkeypatch.chdir(tmp_path)
     return tmp_path
 
@@ -80,6 +85,10 @@ def test_parameters_reach_the_shared_functions(repo: Path) -> None:
     assert isinstance(checked, ReleasePreflightResponse)
     assert checked.version == "2.0.0"
     assert checked.checks[0].status == "fail"
+    assert [(job.job, job.status, job.irreversible) for job in checked.jobs] == [
+        ("up", "starts", True),
+        ("b", "unknown", None),
+    ]
 
 
 @pytest.mark.parametrize(

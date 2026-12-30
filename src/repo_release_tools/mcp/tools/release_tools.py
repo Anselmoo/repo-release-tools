@@ -160,7 +160,11 @@ def register(mcp: FastMCP) -> None:
         Use before a step that cannot be undone. The version defaults to the group's
         current one. The GitHub checks need GITHUB_TOKEN or GH_TOKEN in the server's
         environment. A "skipped" check got no answer; never report it as passed.
-        Read-only. Requires network access.
+
+        "jobs" lists the workflow jobs that the release tag and the published release
+        start. It is a best effort. Show every "conditional" and "unknown" job too:
+        conditions are not evaluated, and an "unknown" one could not be read.
+        "irreversible" marks a package upload. Read-only. Requires network access.
         """
         from repo_release_tools.commands.release_preflight import run_preflight
 

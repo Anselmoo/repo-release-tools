@@ -132,10 +132,12 @@ is `found`, `not-found`, `unreachable` or `error`, so a registry that gave no an
 never mistaken for a missing version. `published_as` is the registry's own spelling.
 `listed_without_files` marks a version that PyPI lists although it holds no file.
 
-### `PreflightCheckEntry` / `ReleasePreflightResponse`
+### `PreflightCheckEntry` / `ReleaseJobEntry` / `ReleasePreflightResponse`
 Result of `rrt_release_preflight`, the same object as `rrt release preflight --json`: one
 `PreflightCheckEntry` per check with a `status` of `ok`, `warn`, `fail` or `skipped`. `ok`
-is false when a check failed or when `error` says why no check ran.
+is false when a check failed or when `error` says why no check ran. `jobs` holds one
+`ReleaseJobEntry` per workflow job that the release starts, with a `status` of `starts`,
+`conditional` or `unknown`. It is a best effort and never changes `ok`.
 
 ### `SyncCheckResponse`
 Result of `rrt_sync_check`: upstream package versions newer than the current project
@@ -409,13 +411,26 @@ class PreflightCheckEntry(BaseModel):
     message: str
 
 
+class ReleaseJobEntry(BaseModel):
+    """One workflow job that a release starts; ``unknown`` means it could not be read."""
+
+    workflow: str
+    job: str | None = None
+    name: str | None = None
+    effect: str
+    irreversible: bool | None = None
+    condition: str | None = None
+    status: Literal["starts", "conditional", "unknown"]
+
+
 class ReleasePreflightResponse(BaseModel):
-    """Blockers before a release; the ``rrt release preflight --json`` object."""
+    """Blockers and started jobs of a release; the ``rrt release preflight --json`` object."""
 
     ok: bool
     group: str | None = None
     version: str | None = None
     checks: list[PreflightCheckEntry] = Field(default_factory=list)
+    jobs: list[ReleaseJobEntry] = Field(default_factory=list)
     error: str | None = None
 
 
