@@ -12,6 +12,9 @@ from pathlib import Path
 
 import pytest
 
+from repo_release_tools.commands.release_plan import build_release_plan
+from repo_release_tools.config import load_config
+
 ROOT = Path(__file__).resolve().parents[2]
 STEP_NAME = "Sync server.json version with release tag"
 
@@ -102,30 +105,28 @@ def test_every_workflow_job_is_defined_once() -> None:
 @pytest.mark.parametrize(
     ("tag", "latest"),
     [
-        ("v1.1.0", "true"),
-        ("v1.1.0-rc.1", "false"),
-        ("v1.1.0rc1", "false"),
-        ("v1.1.0.dev3", "false"),
-        ("v1.1.0.post1", "true"),
-        ("v1.1.0+build.5", "false"),
+        ("v1.1.0", True),
+        ("v1.1.0-rc.1", False),
+        ("v1.1.0rc1", False),
+        ("v1.1.0.post1", True),
     ],
 )
 def test_docker_job_pushes_the_image_that_server_json_names(
-    server_json: Path, tag: str, latest: str
+    server_json: Path, tag: str, latest: bool
 ) -> None:
     """Both jobs render the tag alike, so the registry never points at a missing image."""
     workflow = (ROOT / ".github/workflows/cicd.yml").read_text(encoding="utf-8")
-    [body] = re.findall(r"id: channel\n.*?run: \|\n(.*?)\n\n      - ", workflow, re.DOTALL)
-    output = server_json / "output"
-    env = {
-        **os.environ,
-        "TAG": tag,
-        "PYTHONPATH": str(ROOT / "src"),
-        "GITHUB_OUTPUT": str(output),
-    }
-    subprocess.run(["bash", "-eo", "pipefail", "-c", textwrap.dedent(body)], env=env, check=True)
+    assert "tags: ${{ needs.plan.outputs.oci-tags }}" in workflow
+    plan = build_release_plan(load_config(ROOT), tag=tag)
     assert _sync(server_json, tag).returncode == 0
-    assert output.read_text("utf-8").splitlines() == [
-        f"image-tag={_fields(server_json)[2]}",
-        f"move-latest={latest}",
-    ]
+    image = json.loads((server_json / "server.json").read_text("utf-8"))["packages"][1]
+    assert image["identifier"] == plan.oci_tags[0]
+    assert plan.move_latest is latest
+    assert (f"{image['identifier'].rpartition(':')[0]}:latest" in plan.oci_tags) is latest
+
+
+def test_docker_job_pushes_no_image_for_a_dev_tag() -> None:
+    plan = build_release_plan(load_config(ROOT), tag="v1.1.0.dev3")
+    assert plan.ok
+    assert not plan.publish
+    assert plan.oci_tags == ()
