@@ -591,7 +591,7 @@ def server_json_problems(text: str, name: str, version: str) -> list[str]:
     for field in _server_json_fields(document):
         if behind and field.holder is document:
             continue
-        found = field.holder[field.key]
+        found = field.holder.get(field.key)
         try:
             expected = field.render(own_version, version)
         except RuntimeError as exc:

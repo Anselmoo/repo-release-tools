@@ -271,6 +271,17 @@ def test_server_json_with_an_immovable_image_tag(tmp_path: Path, identifier: str
     )
 
 
+def test_server_json_with_an_image_package_without_identifier(tmp_path: Path) -> None:
+    """A missing field is reported like a wrong one."""
+    target = _server(tmp_path, identifier=None)
+    document = json.loads(target.path.read_text(encoding="utf-8"))
+    document["packages"] = [{"registryType": "oci"}]
+    target.path.write_text(json.dumps(document), encoding="utf-8")
+    [(message, ok, severity)] = check_distribution(_group(tmp_path, target), tmp_path)
+    assert (ok, severity) == (False, "error")
+    assert message.startswith("server.json packages[0].identifier: cannot move")
+
+
 def test_server_json_version_that_pypi_cannot_hold(tmp_path: Path) -> None:
     """A version without a PEP 440 spelling is an error, not a crash."""
     server = _server(tmp_path, "1.2.0-nightly", pypi="1.2.0-nightly", identifier=None)
