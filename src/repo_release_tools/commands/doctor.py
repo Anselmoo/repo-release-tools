@@ -19,10 +19,22 @@ basics are wired correctly:
 - CI config for cross-pipeline artifact fetches, cross-checked against
   `[tool.rrt.artifact_protection]` — see [Artifact protection](#artifact-protection)
   below
+- the files that ship a release, when a version group has more than one version
+  target or an MCP Registry `server.json` (see [Distribution](#distribution))
 
 The checks are intentionally light-touch: they verify presence, readability,
 and whether the file appears to reference repo-release-tools policy checks.
 They do **not** replace the deeper feature validators.
+
+## Distribution
+
+One release names its version in several files. This check fails when they disagree.
+It compares the version targets of each group, the fields of `server.json`, and the
+server name label in the Dockerfile. `rrt release check` runs the same comparison and
+describes the rules.
+
+The check is absent when there is nothing to compare. A health lock from an older rrt
+does not know it. `rrt doctor --check` then reports it only if it finds a problem.
 
 ## Artifact protection
 
@@ -207,6 +219,7 @@ overall status at the end.
 - missing optional integration surfaces are warnings when no equivalent surface is active
 - surfaces that exist but do not appear to reference repo-release-tools are warnings
 - readable, recognized surfaces are reported as OK
+- shipped files that disagree about the version are errors
 - undeclared cross-pipeline artifact fetches are errors; stale `consumed`
   entries are warnings (see [Artifact protection](#artifact-protection))
 
@@ -292,6 +305,11 @@ from repo_release_tools.state import (
 )
 from repo_release_tools.tools.ci_artifact_refs import ArtifactFetch, scan_ci_config
 from repo_release_tools.ui import VerbosePrinter
+from repo_release_tools.version.distribution import (
+    check_distribution,
+    has_counterpart,
+    read_targets,
+)
 
 DOCTOR_EPILOG = "  $ rrt doctor\n  $ rrt release check\n  $ rrt docs check"
 
@@ -591,6 +609,35 @@ def _check_artifact_protection(root: Path, config: RrtConfig | None) -> tuple[st
     )
 
 
+def check_distribution_health(root: Path, config: RrtConfig | None) -> tuple[str, bool, str] | None:
+    """Return one result for the files that ship a release, or None without a counterpart.
+
+    Runs :func:`~repo_release_tools.version.distribution.check_distribution` for every
+    group that names its version more than once. All findings share one message, one per
+    line, with the group's name in front when the repository has several groups.
+    """
+    groups = [group for group in config.version_groups if has_counterpart(group)] if config else []
+    if config is None or not groups:
+        return None
+    findings: list[tuple[str, bool, str]] = []
+    for group in groups:
+        prefix = f"[{group.name}] " if len(config.version_groups) > 1 else ""
+        entries = check_distribution(group, root)
+        total = len(group.version_targets)
+        if unread := total - len(read_targets(group)):
+            verb = "were" if unread > 1 else "was"
+            message = (
+                f"{unread} of {total} version targets could not be read and {verb} not "
+                "compared; run 'rrt release check'"
+            )
+            entries.append((message, True, "warning"))
+        findings += [(f"{prefix}{message}", ok, severity) for message, ok, severity in entries]
+    ranks = ("ok", "warning", "error")
+    worst = max((severity for _, _, severity in findings), key=ranks.index)
+    shown = [message for message, _, severity in findings if worst == "ok" or severity != "ok"]
+    return "\n".join(shown), worst != "error", worst
+
+
 def _fix_missing_unreleased(root: Path, config: object, *, dry_run: bool) -> list[str]:
     """Add a missing [Unreleased] section to each group's changelog.
 
@@ -823,6 +870,8 @@ def _cmd_doctor(args: argparse.Namespace, json_out: IO[str]) -> int:
         ("workflows", _check_github_workflows(root)),
         ("artifact_protection", _check_artifact_protection(root, config)),
     ]
+    if (distribution := check_distribution_health(root, config)) is not None:
+        named_checks.append(("distribution", distribution))
 
     # Structured results for snapshot/check
     check_results: list[dict[str, str]] = [
