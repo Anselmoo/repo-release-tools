@@ -28,7 +28,7 @@ from repo_release_tools.publish.models import (
 )
 from repo_release_tools.workflow.git import normalize_remote_url
 
-DIGEST_VERSION = 1
+DIGEST_VERSION = 2
 """Format of the digest. Raise it whenever the digest of an unchanged review changes."""
 
 SUBMODULE_MODE = "160000"
@@ -56,8 +56,8 @@ def fingerprint(rule: str, text: str) -> str:
 def policy_hash(target: PublishTarget, *, extra_exclude: Iterable[str] = ()) -> str:
     """Return the hash of the settings an approval depends on.
 
-    Covers rules, exceptions, approval sources, environment and excludes. Their order has
-    no meaning and does not change the hash.
+    Covers rules, exceptions, approval sources, environment, history, includes and
+    excludes. Their order has no meaning and does not change the hash.
 
     Args:
         target: The publish target.
@@ -70,6 +70,8 @@ def policy_hash(target: PublishTarget, *, extra_exclude: Iterable[str] = ()) -> 
             "sources": sorted(target.approval_sources),
             "environment": target.approval_environment,
             "exclude": sorted({*target.exclude, *extra_exclude}),
+            "include": None if target.include is None else sorted(set(target.include)),
+            "history": target.history,
         }
     )
 

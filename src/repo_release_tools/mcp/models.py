@@ -361,6 +361,8 @@ class PublishSnapshotResult(BaseModel):
     error: str | None = None
     excluded_paths: tuple[str, ...] = ()
     review: PublishReviewResult | None = None
+    mirror_only_commits: list[str] = Field(default_factory=list)
+    up_to_date: bool = False
 
 
 class EolCheckEntry(BaseModel):

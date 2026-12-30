@@ -12,7 +12,8 @@
   secondary remote. It refuses to run when `--remote` resolves to the same URL as
   `origin`, and requires `--yes-i-know-this-overwrites-remote-history` to do
   anything beyond a preview. A target with `require_approval` is published only after
-  the approval that `publish-review` asks for. Force-pushing does not immediately purge the old
+  the approval that `publish-review` asks for. A target with `history = "keep"` gets
+  one commit on top of its own history instead. Force-pushing does not immediately purge the old
   objects on the remote host — they can remain fetchable by direct SHA until the
   host runs garbage collection. If secrets were ever committed, run
   `git filter-repo` or the BFG Repo-Cleaner first; this command only controls
@@ -613,6 +614,7 @@ class PublishSnapshotOptions:
     exclude: tuple[str, ...]
     expect_digest: str | None
     yes_i_know_this_overwrites_remote_history: bool
+    yes: bool
     dry_run: bool
 
     @classmethod
@@ -627,6 +629,7 @@ class PublishSnapshotOptions:
             exclude=tuple(args.exclude or ()),
             expect_digest=args.expect_digest,
             yes_i_know_this_overwrites_remote_history=args.yes_i_know_this_overwrites_remote_history,
+            yes=args.yes,
             dry_run=args.dry_run,
         )
 
@@ -638,6 +641,8 @@ def _push_preview(request: service.PublishRequest, decision: service.Decision | 
     if decision is not None:
         force = f"--force-with-lease={ref}:{decision.review.published.commit or ''}"
         remote = decision.review.spec.remote_url
+    if request.keeps_history:
+        return visible(f"git push -- {remote} <one commit on top of the mirror>:{ref}")
     return visible(f"git push {force} -- {remote} <snapshot>:{ref}")
 
 
@@ -653,11 +658,13 @@ def _publish_snapshot(opts: PublishSnapshotOptions) -> int:
         exclude=opts.exclude,
     )
     dirty = service.check_repository(root, request)
-    confirmed = opts.yes_i_know_this_overwrites_remote_history
+    confirmed = opts.yes_i_know_this_overwrites_remote_history or (
+        opts.yes and request.keeps_history
+    )
     dry_run = opts.dry_run or not confirmed
     if dirty is not None and not dry_run:
         raise PublishReviewError(f"Refusing to publish: {dirty}")
-    excluded = service.excluded_paths(root, request.exclude)
+    excluded = service.excluded_paths(root, request)
     decision = service.decide(root, request, environ=os.environ, expected_digest=opts.expect_digest)
 
     where = f"{request.shown_remote}:{request.branch}"
@@ -670,15 +677,23 @@ def _publish_snapshot(opts: PublishSnapshotOptions) -> int:
         Message=visible(request.message),
     )
     if not confirmed:
-        p.warn(
-            "Refusing to push without --yes-i-know-this-overwrites-remote-history. Showing a preview instead.",
-        )
+        flag = "--yes" if request.keeps_history else "--yes-i-know-this-overwrites-remote-history"
+        p.warn(f"Refusing to push without {flag}. Showing a preview instead.")
     if dirty is not None:
         p.warn(f"A real run would refuse: {dirty}")
     if decision is not None:
         p.section("Review")
         print_review(p, decision.review)
         print_decision(p, request, decision)
+    foreign = service.mirror_only_commits(root, request, decision)
+    if foreign:
+        p.warn(
+            f"{len(foreign)} commit(s) were made on the mirror since the last snapshot. The next "
+            "one undoes what they changed, unless it is in this repository too. See: "
+            + visible(shlex.join(["rrt", "git", "backport-from-target", request.target]))
+        )
+        for entry in foreign:
+            p.list_item(visible(entry))
     if dry_run:
         p.section("Git")
         for path in excluded:
@@ -703,9 +718,13 @@ def _publish_snapshot(opts: PublishSnapshotOptions) -> int:
         return 1
     p.section("Git")
     commit = service.publish(root, request, decision)
+    if commit is None:
+        p.footer(f"Done. {visible(where)} holds this content already; nothing was pushed.")
+        return 0
     p.action(f"Pushed {commit}")
     p.blank_line()
-    p.footer(f"Done. Pushed a single-commit snapshot to {visible(where)}.")
+    kind = "snapshot on top of the history" if request.keeps_history else "single-commit snapshot"
+    p.footer(f"Done. Pushed a {kind} to {visible(where)}.")
     return 0
 
 
@@ -784,6 +803,12 @@ def _add_publish_snapshot_arguments(parser: argparse.ArgumentParser) -> None:
         "--yes-i-know-this-overwrites-remote-history",
         action="store_true",
         help="Required confirmation to actually force-push. Without it, behaves as --dry-run.",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help='Enough to publish to a target with history = "keep", which overwrites nothing. '
+        "Has no effect for any other target.",
     )
     add_dry_run_flag(parser)
 
@@ -901,7 +926,8 @@ def register_sync(git_sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
             "Commit the tracked content of HEAD once, without history, and force-push "
             "it to a secondary remote. The work tree, the index and the branches stay as "
             "they are. A target with require_approval = true needs an approval first, see "
-            "publish-review. Refuses to run if --remote resolves to the same URL "
+            'publish-review. With history = "keep" the target gets one commit on top of its '
+            "own history instead, which names the source commit. Refuses to run if --remote resolves to the same URL "
             "as the configured primary remote (tool.rrt.primary_remote, default: origin), "
             "and requires --yes-i-know-this-overwrites-remote-history to do "
             "anything beyond a preview. Safety notes: force-pushing does not immediately "

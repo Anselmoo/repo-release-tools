@@ -305,6 +305,27 @@
             "default": [],
             "description": "Globs (fnmatch, repo-relative) of tracked paths that are left out of the snapshot."
           },
+          "include": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "description": "Globs of the only tracked paths that may become public, so a new file stays private until it is named. Unlike in exclude, `*` stays inside one folder, `**` crosses folders and `docs/` means everything below. exclude still applies. Unset, every tracked path may become public.",
+            "examples": [
+              ["README.md", "LICENSE", "src/"]
+            ]
+          },
+          "history": {
+            "type": "string",
+            "enum": [
+              "replace",
+              "keep"
+            ],
+            "default": "replace",
+            "description": "'replace' force-pushes one commit without history. 'keep' adds one commit to the history of the mirror and names the source commit in the trailer Rrt-Source-Commit; the default message is then 'Update snapshot'."
+          },
           "require_approval": {
             "type": "boolean",
             "default": false,

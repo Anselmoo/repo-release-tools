@@ -22,11 +22,18 @@ from repo_release_tools.config import (
 )
 from repo_release_tools.publish.approval import find_approval
 from repo_release_tools.publish.evaluate import evaluate, policy_hash
-from repo_release_tools.publish.models import Approval, PublishReviewError, Review
+from repo_release_tools.publish.models import (
+    Approval,
+    PublishedState,
+    PublishReviewError,
+    Review,
+    SnapshotSpec,
+)
 from repo_release_tools.publish.snapshot import (
     BlobReader,
     build_snapshot,
     commit_snapshot,
+    commits_after_snapshot,
     push_snapshot,
     push_urls,
     read_published,
@@ -69,6 +76,16 @@ class PublishRequest:
     def exclude(self) -> tuple[str, ...]:
         """All excludes, those of the target first."""
         return (*(self.settings.exclude if self.settings else ()), *self.extra_exclude)
+
+    @property
+    def include(self) -> tuple[str, ...] | None:
+        """The only paths that may become public; ``None`` allows all."""
+        return self.settings.include if self.settings else None
+
+    @property
+    def keeps_history(self) -> bool:
+        """Whether the snapshot is added to the commits of the mirror."""
+        return self.settings is not None and self.settings.history == "keep"
 
     @property
     def shown_remote(self) -> str:
@@ -253,25 +270,68 @@ def check_repository(root: Path, request: PublishRequest) -> str | None:
     return f"{len(changes)} tracked file(s) have uncommitted changes. Commit or stash them first."
 
 
-def excluded_paths(root: Path, patterns: tuple[str, ...]) -> tuple[str, ...]:
-    """Return the tracked paths that *patterns* keep out of a snapshot, sorted.
+def excluded_paths(root: Path, request: PublishRequest) -> tuple[str, ...]:
+    """Return the tracked paths that *request* keeps out of a snapshot, sorted.
 
     Args:
         root: Top of the work tree; the patterns are relative to it.
-        patterns: Exclude globs of the publish target and the caller.
+        request: The resolved request.
 
     Raises:
         PublishReviewError: When git cannot list the tracked files. Without that list an
             exclude would silently match nothing.
     """
-    if not patterns:
+    if not request.exclude and request.include is None:
         return ()
     tracked = git.tracked_paths(root)
     if tracked is None:
         raise PublishReviewError(
             "Refusing to publish: Cannot list the tracked files, so the excludes cannot be applied."
         )
-    return tuple(resolve_excluded_paths(sorted(tracked), patterns))
+    return tuple(resolve_excluded_paths(sorted(tracked), request.exclude, request.include))
+
+
+def _build(root: Path, request: PublishRequest, push_url: str) -> SnapshotSpec:
+    """Return the snapshot of ``HEAD`` that *request* asks for."""
+    return build_snapshot(
+        root,
+        target=request.target,
+        push_url=push_url,
+        branch=request.branch,
+        message=request.message,
+        exclude=request.exclude,
+        include=request.include,
+        name_source=request.keeps_history,
+    )
+
+
+def mirror_only_commits(
+    root: Path, request: PublishRequest, decision: Decision | None
+) -> tuple[str, ...]:
+    """Return the commits on the mirror that the next snapshot would undo, newest first.
+
+    Only a target that keeps its history is looked at. A snapshot holds the content of
+    this repository, so a commit made on the mirror has no effect any more after it.
+
+    Args:
+        root: Top of the work tree.
+        request: The resolved request.
+        decision: Result of :func:`decide`; its mirror state is used when there is one.
+
+    Raises:
+        MirrorUnreadableError: When the mirror gives no answer.
+        PublishReviewError: When git fails.
+    """
+    if not request.keeps_history:
+        return ()
+    if decision is not None:
+        published = decision.review.published
+    else:
+        push_url = resolve_push_url(root, request.remote)
+        published = read_published(root, push_url, request.branch, request.target)
+    if published.commit is None:
+        return ()
+    return tuple(commits_after_snapshot(root, published.commit))
 
 
 def review_request(root: Path, request: PublishRequest) -> Review:
@@ -289,14 +349,7 @@ def review_request(root: Path, request: PublishRequest) -> Review:
     if settings is None:
         raise PublishReviewError("A review needs a publish target.")
     push_url = resolve_push_url(root, request.remote)
-    spec = build_snapshot(
-        root,
-        target=request.target,
-        push_url=push_url,
-        branch=request.branch,
-        message=request.message,
-        exclude=request.exclude,
-    )
+    spec = _build(root, request, push_url)
     published = read_published(root, push_url, request.branch, request.target)
     with BlobReader(root) as read_blob:
         return evaluate(
@@ -378,12 +431,25 @@ def decide(
     return authorize(root, request, review, environ=environ, expected_digest=expected_digest)
 
 
-def publish(root: Path, request: PublishRequest, decision: Decision | None = None) -> str:
+def _push_reviewed(
+    root: Path, request: PublishRequest, push_url: str, spec: SnapshotSpec, lease: PublishedState
+) -> str | None:
+    """Push *spec* while the mirror still holds *lease*; see :func:`publish`."""
+    if request.keeps_history and spec.files == lease.files:
+        return None
+    parent = lease.commit if request.keeps_history else None
+    commit = commit_snapshot(root, spec, parent=parent)
+    push_snapshot(root, push_url, commit, spec.branch, lease=lease, pinned=True)
+    return commit
+
+
+def publish(root: Path, request: PublishRequest, decision: Decision | None = None) -> str | None:
     """Push the snapshot and return the id of its commit.
 
     A gated publish pushes exactly the reviewed tree to the reviewed URL, and only while
-    the mirror still holds the reviewed state. The work tree, the index and the branches
-    stay as they are.
+    the mirror still holds the reviewed state. A target that keeps its history gets one
+    commit on top of the mirror, or none when the mirror holds the content already; the
+    result is ``None`` then. The work tree, the index and the branches stay as they are.
 
     Args:
         root: Top of the work tree.
@@ -397,15 +463,13 @@ def publish(root: Path, request: PublishRequest, decision: Decision | None = Non
     dirty = check_repository(root, request)
     if dirty is not None:
         raise PublishReviewError(f"Refusing to publish: {dirty}")
+    if not request.gated and request.keeps_history:
+        push_url = resolve_push_url(root, request.remote)
+        spec = _build(root, request, push_url)
+        published = read_published(root, push_url, request.branch, request.target)
+        return _push_reviewed(root, request, push_url, spec, published)
     if not request.gated:
-        spec = build_snapshot(
-            root,
-            target=request.target,
-            push_url=request.remote,
-            branch=request.branch,
-            message=request.message,
-            exclude=request.exclude,
-        )
+        spec = _build(root, request, request.remote)
         commit = commit_snapshot(root, spec)
         push_snapshot(root, request.remote, commit, spec.branch, lease=None, pinned=False)
         return commit
@@ -418,6 +482,4 @@ def publish(root: Path, request: PublishRequest, decision: Decision | None = Non
         or request.target != review.spec.target
     ):
         raise PublishReviewError("Refusing to publish: the review is for another mirror.")
-    commit = commit_snapshot(root, review.spec)
-    push_snapshot(root, push_url, commit, review.spec.branch, lease=review.published, pinned=True)
-    return commit
+    return _push_reviewed(root, request, push_url, review.spec, review.published)

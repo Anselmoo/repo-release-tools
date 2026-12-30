@@ -7,6 +7,9 @@ from dataclasses import dataclass, field
 MESSAGE_PATH = "<message>"
 IDENTITY_PATH = "<identity>"
 
+SOURCE_TRAILER = "Rrt-Source-Commit"
+"""Trailer of a snapshot commit that names the commit it was taken from."""
+
 
 class PublishReviewError(Exception):
     """The review cannot be completed. Callers must refuse to publish."""

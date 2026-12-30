@@ -37,6 +37,7 @@ from .model import (
     DEFAULT_PIN_POLICY,
     DEFAULT_PRERELEASE_BASE,
     DEFAULT_RELEASE_BRANCH,
+    DEFAULT_SNAPSHOT_MESSAGES,
     DEFAULT_TAG_PREFIX,
     GENERIC_TOOL_RRT_EXAMPLE,
     GO_TOOL_RRT_EXAMPLE,
@@ -1596,8 +1597,11 @@ def _load_string_tables(raw: object, keys: tuple[str, ...], where: str) -> list[
     return entries
 
 
-def _publish_target_fields(where: str) -> list[FieldSpec]:
-    """Return the scalar and string-list fields of the publish target *where*."""
+def _publish_target_fields(where: str, history: object) -> list[FieldSpec]:
+    """Return the scalar and string-list fields of the publish target *where*.
+
+    The default message depends on *history*, the raw value of that key.
+    """
 
     def text(key: str, default: str) -> FieldSpec:
         return _str_field(key, f"{where} must have a non-empty {key!r}", default=default)
@@ -1606,7 +1610,14 @@ def _publish_target_fields(where: str) -> list[FieldSpec]:
     return [
         text("remote", ""),
         text("branch", "main"),
-        text("message", "Initial commit"),
+        text("message", DEFAULT_SNAPSHOT_MESSAGES.get(str(history), "Initial commit")),
+        text("history", "replace"),
+        replace(
+            _str_list_field(
+                "include", f"{where}.include must be a list of non-empty strings", default=None
+            ),
+            allow_none_default=True,
+        ),
         _str_list_field(
             "exclude", f"{where}.exclude must be a list of non-empty strings", default=[]
         ),
@@ -1658,18 +1669,34 @@ def _is_about_approval(key: str) -> bool:
     )
 
 
+def _is_about_scope(key: str) -> bool:
+    """Return whether *key* belongs to, or misspells, the settings that limit a publish.
+
+    A misspelled ``include`` would make every file public.
+    """
+    name = key.casefold()
+    return "includ" in name or bool(
+        difflib.get_close_matches(name, ["include", "history"], cutoff=0.8)
+    )
+
+
 def _load_publish_target(name: str, raw_entry: object) -> PublishTarget:
     """Parse one publish target.
 
     Older configurations may carry an unknown key, so it is an error only when
-    :func:`_is_about_approval` says that the gate is involved.
+    :func:`_is_about_approval` or :func:`_is_about_scope` says that the gate or the scope
+    of the publish is involved.
     """
     where = f"publish_targets.{name}"
     if not isinstance(raw_entry, dict):
         raise ValueError(f"{where} must be a table")
     entry = cast("dict[str, object]", raw_entry)
-    fields = _walk_fields(entry, _publish_target_fields(where))
-    if fields["require_approval"] or any(map(_is_about_approval, entry)):
+    fields = _walk_fields(
+        entry, _publish_target_fields(where, entry.get("history", "replace"))
+    )
+    if fields["require_approval"] or any(
+        _is_about_approval(key) or _is_about_scope(key) for key in entry
+    ):
         _refuse_unknown_keys(entry, PublishTarget.__dataclass_fields__, where)
     rules = _load_string_tables(
         entry.get("content_rules", []), ("name", "pattern"), f"{where}.content_rules"
@@ -1677,6 +1704,7 @@ def _load_publish_target(name: str, raw_entry: object) -> PublishTarget:
     exceptions = _load_string_tables(
         entry.get("exceptions", []), ("rule", "path", "finding", "reason"), f"{where}.exceptions"
     )
+    include = cast("list[str] | None", fields["include"])
     target = PublishTarget(
         remote=cast("str", fields["remote"]),
         branch=cast("str", fields["branch"]),
@@ -1688,6 +1716,8 @@ def _load_publish_target(name: str, raw_entry: object) -> PublishTarget:
         review_template=cast("str | None", fields["review_template"]),
         content_rules=tuple(ContentRule(**rule) for rule in rules),
         exceptions=tuple(ContentException(**exception) for exception in exceptions),
+        include=None if include is None else tuple(include),
+        history=cast("str", fields["history"]),
     )
     try:
         target.validate()

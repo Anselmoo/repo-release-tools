@@ -113,6 +113,11 @@ def register(mcp: FastMCP) -> None:
         target requires an approval, only that target name is accepted, never a remote,
         and the push is refused until a person has approved the review. This tool cannot
         approve; see rrt_publish_review.
+
+        A target with ``history = "keep"`` gets one commit on top of its own history
+        instead of a force-push. ``mirror_only_commits`` then lists commits made on the
+        mirror that this publish undoes, and ``up_to_date`` says that nothing was pushed
+        because the mirror holds the content already.
         """
         cwd: Path = ctx.lifespan_context.get("root", Path.cwd())
         dry_run = dry_run or not confirm
@@ -134,24 +139,28 @@ def register(mcp: FastMCP) -> None:
             )
             result.remote, result.branch = request.shown_remote, request.branch
             dirty = service.check_repository(root, request)
-            result.excluded_paths = service.excluded_paths(root, request.exclude)
+            result.excluded_paths = service.excluded_paths(root, request)
             decision = service.decide(
                 root, request, environ=os.environ, expected_digest=expect_digest
             )
             if decision is not None:
                 result.review = _review_result(request, decision)
+            result.mirror_only_commits = [
+                visible(entry)
+                for entry in service.mirror_only_commits(root, request, decision)
+            ]
             await ctx.info(f"Publish target: {result.remote}:{result.branch}")
             if dry_run:
                 if dirty is not None:
                     await ctx.warning(f"A real run would refuse: {dirty}")
                 return result
-            await ctx.warning(
-                f"Force-pushing a snapshot to {result.remote}:{result.branch} — "
-                "this overwrites remote history"
-            )
-            service.publish(root, request, decision)
+            if not request.keeps_history:
+                await ctx.warning(
+                    f"Force-pushing a snapshot to {result.remote}:{result.branch} — "
+                    "this overwrites remote history"
+                )
+            result.published = service.publish(root, request, decision) is not None
+            result.up_to_date = not result.published
         except FAILURES as exc:
             result.error = failure_text(exc, cwd)
-            return result
-        result.published = True
         return result

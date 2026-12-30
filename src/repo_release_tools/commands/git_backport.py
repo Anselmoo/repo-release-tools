@@ -6,11 +6,16 @@ branch, and prints the exact `git checkout -b`/`git cherry-pick` commands to run
 next. It never cherry-picks, merges, or pushes on its own -- a fix made directly
 on a disposable mirror skipped the primary's own CI, so folding it back in needs
 a human decision, not automation.
+
+A commit that `publish-snapshot` made is never listed: it has no parent, or a trailer that
+names its source commit. A commit that is on the primary already is left out too, which
+git recognises by its content or by the note that `git cherry-pick -x` writes.
 """
 
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +23,7 @@ from pathlib import Path
 from repo_release_tools.commands._common import describe_config_load_error
 from repo_release_tools.commands._git_shared import add_dry_run_flag
 from repo_release_tools.config import load_or_autodetect_config
+from repo_release_tools.publish.models import SOURCE_TRAILER
 from repo_release_tools.ui import DryRunPrinter, VerbosePrinter
 from repo_release_tools.workflow import git
 
@@ -51,11 +57,30 @@ class BackportOptions:
         )
 
 
-def _pending_commits(root: Path, base_ref: str) -> list[str]:
-    """Return ``sha subject`` lines for commits on FETCH_HEAD not in *base_ref*.
+_PICKED_RE = re.compile(r"^\(cherry picked from commit ([0-9a-f]{40,64})\)$", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class _MirrorCommits:
+    """Commits on the mirror, newest first, each as ``sha subject``.
+
+    Attributes:
+        pending: Commits that the primary does not have.
+        snapshots: Commits that ``publish-snapshot`` made.
+    """
+
+    pending: list[str]
+    snapshots: list[str]
+
+
+def _mirror_commits(root: Path, base_ref: str) -> _MirrorCommits:
+    """Sort the commits on FETCH_HEAD that are not in *base_ref*.
+
+    Merges are left out, because ``git cherry-pick`` refuses them; the commits they
+    brought in are listed themselves.
 
     Rejects a *base_ref* starting with ``-``: the range expression
-    ``<base_ref>..FETCH_HEAD`` is a single positional argument to ``git log``
+    ``<base_ref>...FETCH_HEAD`` is a single positional argument to ``git log``
     that cannot be guarded with a ``--`` separator (git would then treat the
     range as a pathspec instead of a revision range), so a leading dash is
     rejected outright to prevent option-injection (CWE-88) -- mirrors
@@ -64,8 +89,31 @@ def _pending_commits(root: Path, base_ref: str) -> list[str]:
     """
     if base_ref.startswith("-"):
         raise ValueError(f"base_ref must not start with '-': {base_ref!r}")
-    out = git.capture(["git", "log", f"{base_ref}..FETCH_HEAD", "--pretty=format:%h %s"], root)
-    return [line for line in out.splitlines() if line]
+    trailer = f"%(trailers:key={SOURCE_TRAILER},valueonly,separator=%x2C)"
+    out = git.capture_checked(
+        [
+            "git",
+            "log",
+            f"{base_ref}...FETCH_HEAD",
+            "--right-only",
+            "--cherry-pick",
+            "--no-merges",
+            "--no-show-signature",
+            f"--pretty=format:%H%x09%P%x09{trailer}%x09%h %s",
+        ],
+        root,
+    )
+    records = [line.split("\t", 3) for line in out.splitlines() if line]
+    grep = ("--fixed-strings", "--grep=(cherry picked from commit ", "--no-show-signature")
+    noted = git.capture_checked(["git", "log", *grep, "--pretty=format:%b", base_ref, "--"], root)
+    picked = set(_PICKED_RE.findall(noted))
+    result = _MirrorCommits([], [])
+    for commit, parents, source, entry in records:
+        if source or not parents:
+            result.snapshots.append(entry)
+        elif commit not in picked:
+            result.pending.append(entry)
+    return result
 
 
 def cmd_backport_from_target(args: argparse.Namespace) -> int:
@@ -118,16 +166,22 @@ def cmd_backport_from_target(args: argparse.Namespace) -> int:
         return 0
 
     try:
-        commits = _pending_commits(root, base_ref)
-    except ValueError as exc:
+        found = _mirror_commits(root, base_ref)
+    except (RuntimeError, ValueError) as exc:
         p2 = VerbosePrinter(verbose=verbose)
         p2.line(str(exc), ok=False, stream=sys.stderr)
         return 1
 
+    commits = found.pending
+    if found.snapshots:
+        p.section(f"Snapshots, not listed for backport ({len(found.snapshots)})")
+        for entry in found.snapshots:
+            p.action(entry)
+
     if not commits:
         p.blank_line()
         p.footer(
-            f"Done. {branch} on {remote} has no commits ahead of {base_ref} — nothing to backport.",
+            f"Done. {branch} on {remote} has no commits that {base_ref} lacks — nothing to backport.",
         )
         return 0
 
@@ -139,7 +193,7 @@ def cmd_backport_from_target(args: argparse.Namespace) -> int:
     backport_branch = f"backport/{opts.target}"
     p.section("Next steps (run manually)")
     p.action(f"git checkout -b {backport_branch} {base_ref}")
-    p.action(f"git cherry-pick {' '.join(shas)}")
+    p.action(f"git cherry-pick -x {' '.join(shas)}")
 
     p.blank_line()
     p.footer(f"Done. {len(commits)} commit(s) pending backport from {remote}:{branch}.")
@@ -162,6 +216,7 @@ def register_backport(git_sub: argparse._SubParsersAction[argparse.ArgumentParse
             "Fetch a [tool.rrt.publish_targets.<name>] entry's remote/branch and list "
             "the commits present there but not on the primary's tracked branch, along "
             "with the exact git checkout -b / git cherry-pick commands to run next. "
+            "Commits that publish-snapshot made are left out. "
             "Never cherry-picks, merges, or pushes on its own -- reviewing and landing "
             "a change that skipped the primary's own CI needs a human decision."
         ),

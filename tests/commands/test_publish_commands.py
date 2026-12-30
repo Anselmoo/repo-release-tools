@@ -891,3 +891,84 @@ def test_a_missing_git_program_stops_the_push(
 )
 def test_redact(text: str, secrets: tuple[str, ...], expected: str) -> None:
     assert snapshot.redact(text, *secrets) == expected
+
+
+# --- include list and kept history --------------------------------------------
+
+
+def test_an_include_list_keeps_everything_else_private(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate='include = ["sub/", "*.toml", "internal/plain.txt"]')
+    repo.commit({"notes.md": "new and nobody thought of it\n", "sub/deep/a.txt": "a\n"})
+    preview = run(repo.root, "publish-snapshot", "mirror")
+    assert "Would leave out notes.md" in preview.out
+    assert _publish(run, repo).code == 0
+    assert repo.published() == ["pyproject.toml", "sub/deep/a.txt", "sub/open.txt"]
+
+
+def test_the_include_list_is_part_of_what_a_person_approves(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=f'{GATE}\ninclude = ["sub/"]')
+    assert _review(run, repo)["new"] == ["sub/open.txt"]
+
+
+KEEP = 'history = "keep"'
+
+
+def test_kept_history_grows_by_one_commit_that_names_its_source(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=KEEP)
+    first = repo.git("rev-parse", "HEAD")
+    assert "without --yes. Showing" in run(repo.root, "publish-snapshot", "mirror").out
+    assert repo.published() == []
+    assert run(repo.root, "publish-snapshot", "mirror", "--yes").code == 0
+    old = run_git(repo.mirror, "rev-parse", "main")
+    second = repo.commit({"sub/open.txt": "changed\n"})
+    preview = run(repo.root, "publish-snapshot", "mirror", "--dry-run", "--yes")
+    assert "on top of the mirror" in preview.out
+    assert "force" not in preview.out
+    result = run(repo.root, "publish-snapshot", "mirror", "--yes")
+    assert "on top of the history" in result.out
+    assert run_git(repo.mirror, "rev-parse", "main^") == old
+    trailers = run_git(
+        repo.mirror, "log", "--format=%s %(trailers:key=Rrt-Source-Commit,valueonly)", "main"
+    )
+    assert trailers.split("\n\n") == [f"Update snapshot {second}", f"Update snapshot {first}"]
+
+    repo.commit({"internal/plain.txt": "still private\n"})
+    again = run(repo.root, "publish-snapshot", "mirror", "--yes")
+    assert again.code == 0
+    assert "holds this content already" in again.out
+    assert run_git(repo.mirror, "rev-list", "--count", "main") == "2"
+
+
+def test_yes_is_not_enough_to_overwrite_a_history(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path)
+    result = run(repo.root, "publish-snapshot", "mirror", "--yes")
+    assert "Refusing to push without --yes-i-know" in result.out
+    assert repo.published() == []
+
+
+@pytest.mark.parametrize("gate", [KEEP, f"{KEEP}\n{GATE}"])
+def test_commits_made_on_the_mirror_are_named_before_they_are_undone(
+    tmp_path: Path, run: Run, gate: str
+) -> None:
+    repo = PublishRepo(tmp_path, gate=gate)
+    if "approval" in gate:
+        _published_once(run, repo)
+    else:
+        assert _publish(run, repo).code == 0
+    clone = tmp_path / "clone"
+    run_git(tmp_path, "clone", "-q", str(repo.mirror), str(clone))
+    (clone / "sub/open.txt").write_text("fixed on the mirror\n")
+    identity = ("-c", "user.name=Mia", "-c", "user.email=mia@example.com")
+    run_git(clone, *identity, "commit", "-qam", "fix a typo")
+    run_git(clone, "push", "-q", "origin", "HEAD:main")
+    result = run(repo.root, "publish-snapshot", "mirror")
+    assert "1 commit(s) were made on the mirror" in result.out
+    assert "fix a typo" in result.out
+    assert "rrt git backport-from-target mirror" in result.out
+
+
+def test_a_mirror_that_rrt_never_published_has_no_boundary(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=KEEP)
+    repo.git("push", "-q", str(repo.mirror), "HEAD:refs/heads/main")
+    result = run(repo.root, "publish-snapshot", "mirror")
+    assert "made on the mirror" not in result.out

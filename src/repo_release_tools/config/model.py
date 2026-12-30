@@ -10,6 +10,7 @@ from textwrap import dedent
 from repo_release_tools.conventions import BUILTIN_BRANCH_TYPES, TypeRegistry
 from repo_release_tools.state import DOCS_LOCK_DEFAULT, DOCS_MAP_LOCK_DEFAULT
 from repo_release_tools.sync.providers import PROVIDERS as VALID_UPSTREAM_PROVIDERS  # noqa: F401
+from repo_release_tools.tools.path_globs import compile_path_glob
 from repo_release_tools.version.scheme import VERSION_SCHEMES
 from repo_release_tools.version.semver import DEFAULT_PRERELEASE_BASE, PRERELEASE_BASES
 
@@ -36,6 +37,10 @@ VALID_PIN_POLICIES = frozenset({PIN_POLICY_FINAL_ONLY, PIN_POLICY_ALL})
 VALID_APPROVAL_SOURCES = ("note", "github", "gitlab")
 DEFAULT_APPROVAL_SOURCES = ("note",)
 DEFAULT_APPROVAL_ENVIRONMENT = "publish"
+
+# How publish-snapshot treats the commits that the mirror already has.
+VALID_PUBLISH_HISTORIES = ("replace", "keep")
+DEFAULT_SNAPSHOT_MESSAGES = {"replace": "Initial commit", "keep": "Update snapshot"}
 _FINDING_RE = re.compile(r"[0-9a-f]{16}")
 
 # Well-known changelog filenames probed in order when autodetecting.
@@ -518,6 +523,10 @@ class PublishTarget:
         branch: Branch on the mirror.
         message: Message of the snapshot commit.
         exclude: Globs of tracked paths that stay private.
+        include: Globs of the only paths that may become public; ``None`` allows all. Here
+            ``*`` stays inside one folder. An excluded path stays private in any case.
+        history: ``replace`` force-pushes a single commit, ``keep`` adds one commit to
+            the mirror and names the source commit in it.
         require_approval: Whether a person has to approve what becomes public.
         approval_sources: Accepted sources, see :data:`VALID_APPROVAL_SOURCES`.
         approval_environment: GitHub environment whose approval counts.
@@ -536,6 +545,8 @@ class PublishTarget:
     review_template: str | None = None
     content_rules: tuple[ContentRule, ...] = ()
     exceptions: tuple[ContentException, ...] = ()
+    include: tuple[str, ...] | None = None
+    history: str = "replace"
 
     def validate(self) -> None:
         """Validate publish target configuration."""
@@ -543,12 +554,27 @@ class PublishTarget:
             raise ValueError("publish_targets entries must have a non-empty 'remote'")
         if not self.branch:
             raise ValueError("publish_targets entries must have a non-empty 'branch'")
+        if self.history not in VALID_PUBLISH_HISTORIES:
+            allowed = ", ".join(VALID_PUBLISH_HISTORIES)
+            raise ValueError(f"unknown history {self.history!r} (allowed: {allowed})")
+        self._validate_include()
         self._validate_sources()
         self._validate_rules()
         if self.review_template is not None:
             template = PurePosixPath(self.review_template)
             if template.is_absolute() or ".." in template.parts:
                 raise ValueError("review_template must be a path inside the repository")
+
+    def _validate_include(self) -> None:
+        """Refuse an include list that is empty or holds a pattern that can never match."""
+        if self.include is None:
+            return
+        if not self.include:
+            raise ValueError("include must name at least one pattern; leave it out to allow all")
+        for pattern in self.include:
+            if pattern.startswith(("/", "./", "!")) or ".." in pattern.split("/"):
+                raise ValueError(f"include pattern {pattern!r} must be relative to the repository")
+            compile_path_glob(pattern)
 
     def _validate_sources(self) -> None:
         """Refuse a source list that is empty, repeats itself or names something unknown."""

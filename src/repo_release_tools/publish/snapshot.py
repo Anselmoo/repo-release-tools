@@ -19,12 +19,14 @@ from pathlib import Path
 from types import TracebackType
 
 from repo_release_tools.publish.models import (
+    SOURCE_TRAILER,
     MirrorUnreadableError,
     PublishedState,
     PublishReviewError,
     SnapshotSpec,
     TreeEntry,
 )
+from repo_release_tools.tools.path_globs import matches_any
 
 REMOTE_TIMEOUT = 600.0
 """Seconds after which a mirror that does not answer counts as unreadable."""
@@ -36,11 +38,23 @@ _URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
 _USER_KEEPING_SCHEMES = ("ssh", "git+ssh", "ssh+git")
 
 
-def resolve_excluded_paths(tracked_files: list[str], patterns: tuple[str, ...]) -> list[str]:
-    """Return tracked_files entries matching any exclude glob (fnmatch, repo-relative POSIX)."""
-    if not patterns:
-        return []
-    return [f for f in tracked_files if any(fnmatch(f, pat) for pat in patterns)]
+def resolve_excluded_paths(
+    tracked_files: list[str], patterns: tuple[str, ...], include: tuple[str, ...] | None = None
+) -> list[str]:
+    """Return the entries of *tracked_files* that stay private.
+
+    Args:
+        tracked_files: Repo-relative POSIX paths.
+        patterns: Exclude globs, matched with ``fnmatch``: ``*`` also crosses ``/``.
+        include: Globs of the only paths that may become public, matched with
+            :func:`matches_any`: ``*`` stays inside one folder. ``None`` allows all.
+    """
+    return [
+        path
+        for path in tracked_files
+        if any(fnmatch(path, pattern) for pattern in patterns)
+        or (include is not None and not matches_any(path, include))
+    ]
 
 
 def _git_command(*args: str) -> list[str]:
@@ -257,15 +271,52 @@ def _identity(root: Path) -> str:
     return "\n".join(lines)
 
 
-def _write_snapshot_tree(root: Path, commit: str, exclude: tuple[str, ...]) -> str:
-    """Write the tree of *commit* without the excluded paths and return its id."""
-    excluded = resolve_excluded_paths(list(_read_tree(root, commit)), exclude)
+def _write_snapshot_tree(
+    root: Path, commit: str, exclude: tuple[str, ...], include: tuple[str, ...] | None
+) -> str:
+    """Write the tree of *commit* without the private paths and return its id."""
+    excluded = resolve_excluded_paths(list(_read_tree(root, commit)), exclude, include)
     with tempfile.TemporaryDirectory(prefix="rrt-publish-") as directory:
         env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
         _git(root, "read-tree", commit, env=env)
         names = b"".join(os.fsencode(path) + b"\0" for path in excluded)
         _git(root, "update-index", "--force-remove", "-z", "--stdin", data=names, env=env)
         return os.fsdecode(_git(root, "write-tree", env=env)).strip()
+
+
+def with_source_trailer(root: Path, message: str, commit: str) -> str:
+    """Return *message* with the trailer that names the source *commit*, and only that one.
+
+    Raises:
+        PublishReviewError: When git fails.
+    """
+    trailer = ("--if-exists=replace", "--trailer", f"{SOURCE_TRAILER}: {commit}")
+    text = os.fsencode(message.rstrip("\n") + "\n")
+    return os.fsdecode(_git(root, "interpret-trailers", *trailer, data=text)).rstrip("\n")
+
+
+def commits_after_snapshot(root: Path, head: str) -> list[str]:
+    """Return ``sha subject`` of the commits that somebody else made after the last snapshot.
+
+    Args:
+        root: Directory inside the repository.
+        head: Fetched commit on the mirror branch.
+
+    Returns:
+        The commits, newest first and without merges; empty when no commit names its
+        source, because it is unknown then what rrt has published.
+
+    Raises:
+        PublishReviewError: When git fails.
+    """
+    form = f"--format=%H %(trailers:key={SOURCE_TRAILER},valueonly,separator=%x2C)"
+    for line in os.fsdecode(_git(root, "log", "--no-show-signature", form, head, "--")).splitlines():
+        commit, _, source = line.partition(" ")
+        if source:
+            options = ("--no-merges", "--no-show-signature", "--format=%h %s")
+            log = _git(root, "log", *options, f"{commit}..{head}", "--")
+            return os.fsdecode(log).splitlines()
+    return []
 
 
 def build_snapshot(
@@ -276,6 +327,8 @@ def build_snapshot(
     branch: str,
     message: str,
     exclude: tuple[str, ...],
+    include: tuple[str, ...] | None = None,
+    name_source: bool = False,
 ) -> SnapshotSpec:
     """Return everything a publish of the ``HEAD`` commit would make public.
 
@@ -286,6 +339,8 @@ def build_snapshot(
         branch: Branch on the mirror.
         message: Message of the snapshot commit.
         exclude: Globs of the target and the command line, relative to the top level.
+        include: Globs of the only paths that may become public; ``None`` allows all.
+        name_source: Whether the message gets a trailer with the source commit.
 
     Raises:
         PublishReviewError: When an argument is invalid, nothing is left to publish or
@@ -299,7 +354,7 @@ def build_snapshot(
     except PublishReviewError as exc:
         raise PublishReviewError(f"{branch!r} is not a valid branch name.") from exc
     commit = _git_line(root, "rev-parse", "--verify", "HEAD^{commit}")
-    tree = _write_snapshot_tree(root, commit, exclude)
+    tree = _write_snapshot_tree(root, commit, exclude, include)
     files = _read_tree(root, tree)
     if not files:
         raise PublishReviewError("There is nothing to publish: no file is left in the snapshot.")
@@ -307,7 +362,7 @@ def build_snapshot(
         target=target,
         remote_url=strip_credentials(push_url),
         branch=branch,
-        message=message,
+        message=with_source_trailer(root, message, commit) if name_source else message,
         identity=_identity(root),
         commit=commit,
         tree=tree,
@@ -315,11 +370,16 @@ def build_snapshot(
     )
 
 
-def commit_snapshot(root: Path, spec: SnapshotSpec) -> str:
-    """Create the parentless snapshot commit and return its id.
+def commit_snapshot(root: Path, spec: SnapshotSpec, *, parent: str | None = None) -> str:
+    """Create the snapshot commit and return its id.
 
     No branch points to it; push the id itself. It is signed when ``commit.gpgsign`` is
     set, which ``git commit-tree`` would ignore otherwise.
+
+    Args:
+        root: Directory inside the repository.
+        spec: The snapshot.
+        parent: Commit it is added to; ``None`` for a commit without history.
 
     Raises:
         PublishReviewError: When the current identity is not the one in *spec*, or git
@@ -332,6 +392,8 @@ def commit_snapshot(root: Path, spec: SnapshotSpec) -> str:
         )
     signing = _git_line(root, "config", "--type=bool", "--default=false", "--get", "commit.gpgsign")
     options = ["-S"] if signing == "true" else []
+    if parent is not None:
+        options += ["-p", parent]
     message = os.fsencode(spec.message.rstrip("\n") + "\n")
     return os.fsdecode(_git(root, "commit-tree", *options, spec.tree, data=message)).strip()
 
@@ -345,7 +407,7 @@ def push_snapshot(
     lease: PublishedState | None,
     pinned: bool,
 ) -> None:
-    """Force-push *commit* to *branch* of the mirror.
+    """Push *commit* to *branch* of the mirror, replacing what is there.
 
     The ``pre-push`` hook of the repository runs, because git-lfs uploads its files
     there. It cannot change what is pushed.

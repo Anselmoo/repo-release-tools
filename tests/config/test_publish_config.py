@@ -208,3 +208,33 @@ def test_reference_shows_a_named_target() -> None:
     parsed = tomllib.loads(render_reference_toml(schema))["tool"]["rrt"]
     target = parsed["publish_targets"]["example"]
     assert set(target) == set(PublishTarget.__dataclass_fields__)
+
+
+def test_include_and_history_are_read() -> None:
+    target = _load()
+    assert (target.include, target.history, target.message) == (None, "replace", "Initial commit")
+    target = _load(include=["src/", "*.md"], history="keep")
+    assert target.include == ("src/", "*.md")
+    assert (target.history, target.message) == ("keep", "Update snapshot")
+    assert _load(history="keep", message="Sync").message == "Sync"
+
+
+@pytest.mark.parametrize(
+    ("entry", "message"),
+    [
+        ({"include": []}, "include must name at least one pattern"),
+        ({"include": "src/"}, "include must be a list"),
+        ({"include": [""]}, "include must be a list"),
+        ({"include": ["/src/"]}, "must be relative"),
+        ({"include": ["src/../docs/"]}, "must be relative"),
+        ({"include": ["[z-a]"]}, "invalid path pattern"),
+        ({"history": "append"}, "unknown history 'append'"),
+        # A misspelled include would publish everything.
+        ({"includes": ["src/"]}, "unknown key.*includes"),
+        ({"include_only": ["src/"]}, "unknown key.*include_only"),
+        ({"histroy": "keep"}, "unknown key.*histroy"),
+    ],
+)
+def test_a_wrong_include_or_history_is_refused(entry: dict[str, object], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _load(**entry)
