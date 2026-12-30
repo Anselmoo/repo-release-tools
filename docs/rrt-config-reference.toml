@@ -305,6 +305,14 @@ timeout = 0
 # to a version group's `generated_files`.
 generated = []
 
+# MCP Registry settings, read by `rrt release plan` for every version group.
+[tool.rrt.mcp]
+
+# Publish alpha, beta and rc versions to the MCP Registry. The registry marks
+# the highest SemVer as latest, so a published pre-release becomes what
+# clients get. Dev builds are never published.
+publish_prereleases = false
+
 # Additional files kept in sync with the release version (e.g. CI action
 # pins).
 [[tool.rrt.pin_targets]]

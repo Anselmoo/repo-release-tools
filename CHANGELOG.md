@@ -1,6 +1,10 @@
 ## [Unreleased]
 
 ### Added
+- **config**: add the mcp-server preset and detect an MCP server.json
+- **release**: list the workflow jobs that a release starts in rrt release preflight
+- **release**: report disagreeing versions, server.json fields and image labels in rrt release check and rrt doctor
+- **release**: add rrt release plan and verify-dist to show and check what a tag publishes
 - **publish**: require a person's approval before a snapshot becomes public
 - **pins**: report a pin target that matches nothing at all
 - **version**: add an mcpb_manifest version target

@@ -45,6 +45,9 @@ Three product surfaces share the same codebase:
 | `config/` | Configuration loading and model management — loads `[tool.rrt]` from `pyproject.toml`, `.rrt.toml`, `Cargo.toml`, or `package.json`. Contains `core.py` (parsing/discovery), `model.py` (type-safe config schema), and `docs_config.py` (docs-specific rules). |
 | `version/targets.py` | Read/write versions across pep621, package.json, go_version, python_version, and custom regex targets |
 | `version/distribution.py` | Compares the files that ship one release: version targets of a group, `server.json` fields, Dockerfile label. Shared by `rrt release check`, `rrt doctor` and their MCP tools. |
+| `version/channel.py` | `classify()` sorts a version into final, post, prerelease or dev. An unknown form is `None`, and nothing is published for it. |
+| `commands/release_plan.py` | `rrt release plan`: what a tag publishes (package, image tags, MCP Registry, bundle, GitHub release). Shared by the CLI, MCP `rrt_release_plan`, the Action output `release-plan` and the `plan` job in `cicd.yml`, which gates every publish job. `commands/release_verify_dist.py` checks built artifacts against it. |
+| `tools/workflow_triggers.py` | Lists the workflow jobs that a release starts, for `rrt release preflight`. Reads YAML through `tools/workflow_yaml.py`, a dependency-free reader that raises on unsupported forms, so that a workflow is reported as unknown and never dropped. |
 | `version/semver.py` | Semantic versioning bump logic (MAJOR.MINOR.PATCH with pre-release/build support per semver 2.0). |
 | `version/calver.py` | Calendar versioning bump logic (YYYY.MM, YYYY.MM.DD, YYYY.M.D schemes; bumps to current date or increments micro if today's version exists). |
 | `workflow/git.py` | Low-level git helpers |

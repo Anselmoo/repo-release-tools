@@ -175,7 +175,7 @@ for a person to look at.
 | `rrt_eol` | eol, inspection | Host/project EOL status per language against policy |
 | `rrt_release_check` | release, inspection | Version/pin/changelog target validation per group |
 | `rrt_release_verify` | release, inspection | Whether a version is on its package registry; `unreachable` is never `not-found` (not idempotent — network) |
-| `rrt_release_preflight` | release, inspection | Blockers before publishing: draft release, release branch, watched workflows, registry (not idempotent — network) |
+| `rrt_release_preflight` | release, inspection | Blockers before publishing: draft release, release branch, watched workflows, registry, and the jobs the release starts (not idempotent — network) |
 | `rrt_release_plan` | release, inspection | What a release tag publishes: package, image tags, MCP Registry, `.mcpb` bundle, GitHub release, each with its version |
 | `rrt_verify_dist` | release, inspection | Version inside built wheels, sdists, `.mcpb` bundles and an image config against the release plan |
 | `rrt_publish_review` | git, publishing | What a publish target would make public and whether it is approved; it cannot approve (not idempotent — network) |
