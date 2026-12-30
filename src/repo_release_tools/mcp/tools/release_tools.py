@@ -14,8 +14,10 @@ from repo_release_tools.mcp.models import (
     ReleaseCheckEntry,
     ReleaseCheckResponse,
     ReleaseGroupCheck,
+    ReleasePlanResponse,
     ReleasePreflightResponse,
     ReleaseVerifyResponse,
+    VerifyDistResponse,
 )
 
 if TYPE_CHECKING:
@@ -44,13 +46,13 @@ def register(mcp: FastMCP) -> None:
     def rrt_release_check(ctx: Context) -> ReleaseCheckResponse:
         """Verify every version target, pin target, and changelog file resolves and agrees, per version group.
 
+        Also compares the fields of an MCP Registry server.json and the server name label
+        in the Dockerfile next to it. Returns the entries of `rrt release check`.
+
         Use as the pre-release gate and after any edit that touches a version string in
         docs or config — pin drift is silent otherwise. Read-only — never modifies files.
         """
-        from repo_release_tools.commands.release_cmd import (
-            _check_pins,
-            _check_version_target,
-        )
+        from repo_release_tools.commands.release_cmd import check_release_group
 
         config_error = ctx.lifespan_context.get("config_error")
         if config_error is not None:
@@ -62,46 +64,19 @@ def register(mcp: FastMCP) -> None:
             return ReleaseCheckResponse(all_ok=False, error="No rrt configuration found.")
 
         root: Path = ctx.lifespan_context.get("root", Path.cwd())
-        all_ok = True
         groups: list[ReleaseGroupCheck] = []
-
         for group in config.version_groups:
-            group_ok = True
-            entries: list[ReleaseCheckEntry] = []
-
-            for target in group.version_targets:
-                message, ok, severity = _check_version_target(target, root)
-                entries.append(ReleaseCheckEntry(message=message, ok=ok, severity=severity))
-                if not ok:
-                    group_ok = False
-
-            for message, ok, severity in _check_pins(group, config, root):
-                entries.append(ReleaseCheckEntry(message=message, ok=ok, severity=severity))
-                if not ok:
-                    group_ok = False
-
-            changelog = group.changelog_file
-            if changelog.exists():
-                entries.append(
-                    ReleaseCheckEntry(
-                        message=f"{changelog.relative_to(root)} exists", ok=True, severity="ok"
-                    )
+            entries = [
+                ReleaseCheckEntry(message=message, ok=ok, severity=severity)
+                for message, ok, severity in check_release_group(group, config, root)
+            ]
+            groups.append(
+                ReleaseGroupCheck(
+                    group=group.name, ok=all(entry.ok for entry in entries), entries=entries
                 )
-            else:
-                entries.append(
-                    ReleaseCheckEntry(
-                        message=f"{changelog.relative_to(root)} not found",
-                        ok=False,
-                        severity="error",
-                    )
-                )
-                group_ok = False
+            )
 
-            groups.append(ReleaseGroupCheck(group=group.name, ok=group_ok, entries=entries))
-            if not group_ok:
-                all_ok = False
-
-        return ReleaseCheckResponse(all_ok=all_ok, groups=groups)
+        return ReleaseCheckResponse(all_ok=all(group.ok for group in groups), groups=groups)
 
     @mcp.tool(
         title="Is this version really on its package registry?",
@@ -160,7 +135,11 @@ def register(mcp: FastMCP) -> None:
         Use before a step that cannot be undone. The version defaults to the group's
         current one. The GitHub checks need GITHUB_TOKEN or GH_TOKEN in the server's
         environment. A "skipped" check got no answer; never report it as passed.
-        Read-only. Requires network access.
+
+        "jobs" lists the workflow jobs that the release tag and the published release
+        start. It is a best effort. Show every "conditional" and "unknown" job too:
+        conditions are not evaluated, and an "unknown" one could not be read.
+        "irreversible" marks a package upload. Read-only. Requires network access.
         """
         from repo_release_tools.commands.release_preflight import run_preflight
 
@@ -170,3 +149,72 @@ def register(mcp: FastMCP) -> None:
         return ReleasePreflightResponse(
             **asdict(run_preflight(config, version=version, group=group))
         )
+
+    @mcp.tool(
+        title="What will this release tag publish, and where?",
+        tags={"release", "inspection"},
+        version=_PKG_VERSION,
+        annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True),
+        meta={"domain": "rrt", "surface": "mcp", "audience": "agent"},
+    )
+    def rrt_release_plan(
+        ctx: Context,
+        tag: str | None = None,
+        group: str | None = None,
+        mcp_prereleases: bool | None = None,
+        strict: bool = False,
+    ) -> ReleasePlanResponse:
+        """List every destination of a release tag, each with its version and whether it is published.
+
+        Use before a tag is pushed. The tag defaults to the one of the current version.
+        It covers package, image tags, MCP Registry, .mcpb bundle and GitHub release.
+        mcp_prereleases overrides [tool.rrt.mcp].publish_prereleases for this call.
+        strict refuses a tag that differs from the version files. Offline and read-only.
+        """
+        from repo_release_tools.commands.release_plan import build_release_plan
+
+        config = _config_or_problem(ctx)
+        if isinstance(config, str):
+            return ReleasePlanResponse(ok=False, group=group, tag=tag, error=config)
+        plan = build_release_plan(
+            config, tag=tag, group=group, mcp_prereleases=mcp_prereleases, strict=strict
+        )
+        return ReleasePlanResponse(**asdict(plan))
+
+    @mcp.tool(
+        title="Do the built files hold the version of this release?",
+        tags={"release", "inspection"},
+        version=_PKG_VERSION,
+        # Not idempotent: a build can replace the files between two calls.
+        annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=False),
+        meta={"domain": "rrt", "surface": "mcp", "audience": "agent"},
+    )
+    def rrt_verify_dist(
+        ctx: Context,
+        directory: str | None = None,
+        tag: str | None = None,
+        group: str | None = None,
+        image_config: str | None = None,
+    ) -> VerifyDistResponse:
+        """Read the version inside wheels, sdists and .mcpb bundles and compare it with the release.
+
+        Use after a build and before an upload. directory defaults to dist. image_config
+        is a JSON file with the output of `docker inspect`. Paths are relative to the
+        repository root and must stay inside it. A "not-checked" file was not compared;
+        never report it as correct. Offline and read-only.
+        """
+        from repo_release_tools.commands.release_verify_dist import verify_dist
+
+        config = _config_or_problem(ctx)
+        if isinstance(config, str):
+            return VerifyDistResponse(ok=False, group=group, tag=tag, error=config)
+        result = verify_dist(
+            config,
+            base=config.root,
+            directory=directory,
+            image_config=image_config,
+            tag=tag,
+            group=group,
+            confine=True,
+        )
+        return VerifyDistResponse(**asdict(result))

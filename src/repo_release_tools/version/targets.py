@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from repo_release_tools.config import PinTarget, RrtConfig, VersionGroup, VersionTarget
 from repo_release_tools.config.model import PIN_POLICY_FINAL_ONLY
+from repo_release_tools.sync.matching import same_in_any_spelling
 from repo_release_tools.ui import GLYPHS, DryRunPrinter, VerbosePrinter
 from repo_release_tools.version import pep440
 from repo_release_tools.version.calver import CalVersion
@@ -19,7 +20,7 @@ from repo_release_tools.version.scheme import infer_version_scheme
 from repo_release_tools.version.semver import Version
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
 PEP621_PATTERN = re.compile(r'(?ms)(^\[project\]\s.*?^version\s*=\s*")([^"]+)(")')
 # Allows optional leading whitespace; uses a backreference (\2) to enforce matching
@@ -365,15 +366,15 @@ def read_group_version_strings(group: VersionGroup) -> list[tuple[VersionTarget,
 def check_autodetected_version_consistency(config: RrtConfig) -> str | None:
     """Return an error message when auto-detected targets disagree on the version.
 
-    Returns ``None`` when all targets agree or config is not auto-detected.
+    Two spellings of one version agree, because a pre-release bump writes
+    ``1.2.0rc1`` for PyPI and ``1.2.0-rc.1`` for the MCP Registry. Returns ``None`` when all targets agree or config is not auto-detected.
     """
     if not config.autodetected:
         return None
 
     group = config.resolve_group()
     versions = read_group_version_strings(group)
-    distinct_versions = {version for _, version in versions}
-    if len(distinct_versions) <= 1:
+    if all(same_in_any_spelling(versions[0][1], version) for _, version in versions):
         return None
 
     details = ", ".join(f"{target.path.name}={version}" for target, version in versions)
@@ -507,6 +508,54 @@ def replace_mcpb_manifest_version(text: str, new_version: str) -> str:
     return _dump_json_like(document, text)
 
 
+@dataclass(frozen=True, slots=True)
+class _ServerJsonField:
+    """One place where a server.json names the release.
+
+    Attributes:
+        label: Position in the document, such as ``packages[0].version``.
+        holder: The JSON object with the field.
+        key: Name of the field in *holder*.
+        render: Turns the old and the new version into the value of the field.
+    """
+
+    label: str
+    holder: dict[str, object]
+    key: str
+    render: Callable[[str, str], str]
+
+
+def _server_json_fields(document: dict[str, object]) -> Iterator[_ServerJsonField]:
+    """Yield every version field of the server.json *document*, the top-level one first.
+
+    This is the one definition of what a release changes there. The bump writes these
+    fields, and :func:`server_json_problems` compares them.
+    """
+    yield _ServerJsonField("version", document, "version", lambda _old, new: render_semver(new))
+    packages = document.get("packages")
+    for index, package in enumerate(packages if isinstance(packages, list) else []):
+        if not isinstance(package, dict):
+            continue
+        registry = package.get("registryType")
+        render = _PACKAGE_RENDERERS.get(registry, render_semver)
+        if isinstance(package.get("version"), str):
+            yield _ServerJsonField(
+                f"packages[{index}].version",
+                package,
+                "version",
+                lambda _old, new, render=render: render(new),
+            )
+        if registry == "oci":
+            yield _ServerJsonField(
+                f"packages[{index}].identifier",
+                package,
+                "identifier",
+                lambda old, new, identifier=package.get("identifier"): _move_oci_tag(
+                    identifier, old, new
+                ),
+            )
+
+
 def replace_mcp_server_json_version(text: str, new_version: str) -> str:
     """Set the version everywhere an MCP registry server.json names it.
 
@@ -522,20 +571,36 @@ def replace_mcp_server_json_version(text: str, new_version: str) -> str:
             identifier has no tag that can be moved (:func:`_move_oci_tag`).
     """
     document, old_version = _load_versioned_json(text, "server.json")
-    document["version"] = render_semver(new_version)
-    packages = document.get("packages")
-    for package in packages if isinstance(packages, list) else []:
-        if not isinstance(package, dict):
-            continue
-        registry = package.get("registryType")
-        render = _PACKAGE_RENDERERS.get(registry, render_semver)
-        if isinstance(package.get("version"), str):
-            package["version"] = render(new_version)
-        if registry == "oci":
-            package["identifier"] = _move_oci_tag(
-                package.get("identifier"), old_version, new_version
-            )
+    for field in _server_json_fields(document):
+        field.holder[field.key] = field.render(old_version, new_version)
     return _dump_json_like(document, text)
+
+
+def server_json_problems(text: str, name: str, version: str) -> list[str]:
+    """Return one message per field of a server.json that does not render *version*.
+
+    A top-level version that names another release gives no message, because comparing
+    the version targets already does. *name* is the file name in the messages.
+
+    Raises:
+        RuntimeError: When the document has no version string.
+    """
+    document, own_version = _load_versioned_json(text, name)
+    behind = not same_in_any_spelling(own_version, version)
+    problems: list[str] = []
+    for field in _server_json_fields(document):
+        if behind and field.holder is document:
+            continue
+        found = field.holder.get(field.key)
+        try:
+            expected = field.render(own_version, version)
+        except RuntimeError as exc:
+            reason = str(exc).removeprefix("server.json: ")
+            problems.append(f"{name} {field.label}: {reason}")
+        else:
+            if found != expected:
+                problems.append(f"{name} {field.label} is {found!r}, expected {expected!r}")
+    return problems
 
 
 def _move_oci_tag(identifier: object, old_version: str, new_version: str) -> str:

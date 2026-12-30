@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from glob import has_magic
 from pathlib import Path
 from typing import cast
+from urllib.parse import urlsplit
 
 from repo_release_tools.conventions import TypeRegistry, build_registry
 
@@ -39,6 +40,8 @@ from .model import (
     DEFAULT_TAG_PREFIX,
     GENERIC_TOOL_RRT_EXAMPLE,
     GO_TOOL_RRT_EXAMPLE,
+    MCP_SERVER_TOOL_RRT_EXAMPLE,
+    MCPB_TARGET_COMMENT,
     NODE_TOOL_RRT_EXAMPLE,
     PYTHON_TOOL_RRT_EXAMPLE,
     RUST_TOOL_RRT_EXAMPLE,
@@ -88,7 +91,7 @@ from .model import (
     find_changelog_file,
     is_missing_tool_rrt_error,
 )
-from .release_config import _load_release_config
+from .release_config import _load_mcp_config, _load_release_config
 
 
 def load_config(root: Path) -> RrtConfig:
@@ -313,7 +316,75 @@ def load_or_autodetect_config(root: Path) -> RrtConfig:
 
 
 def autodetect_config(root: Path) -> RrtConfig | None:
-    """Build an implicit config from common root-level version files."""
+    """Build an implicit config from common root-level version files.
+
+    An MCP Registry ``server.json`` joins the detected manifests when a bump could keep
+    it in step with them (:func:`_add_server_json`).
+    """
+    config = _autodetect_manifests(root)
+    return None if config is None else _add_server_json(config)
+
+
+def _add_server_json(config: RrtConfig) -> RrtConfig:
+    """Return *config* with the root's MCP Registry ``server.json`` as its last target.
+
+    The file joins only when it already holds the version of the primary target in all
+    of its fields. Otherwise the config stays as it is, with a note for
+    :func:`format_autodetected_config_notice`. A repository that released without
+    ``server.json`` so far keeps doing so, instead of failing on a file it never listed.
+    """
+    path = config.root / "server.json"
+    if not _is_mcp_server_json(path):
+        return config
+    group = config.resolve_group()
+    primary = group.primary_target()
+    if reason := _server_json_obstacle(path, primary):
+        return replace(config, autodetect_notes=(f"server.json was left out: {reason}",))
+    server = VersionTarget(path=path, kind="mcp_server_json")
+    joined = replace(
+        group, version_targets=[*group.version_targets, server], version_source=primary.path
+    )
+    return replace(config, version_groups=[joined])
+
+
+def _is_mcp_server_json(path: Path) -> bool:
+    """Return whether *path* is a versioned document with the MCP Registry schema."""
+    if not _json_string_field_exists(path, field="version"):
+        return False
+    schema = json.loads(path.read_text(encoding="utf-8")).get("$schema")
+    try:
+        host = urlsplit(schema).hostname if isinstance(schema, str) else None
+    except ValueError:
+        return False
+    return f".{host}".endswith(".modelcontextprotocol.io")
+
+
+def _server_json_obstacle(path: Path, primary: VersionTarget) -> str | None:
+    """Return why the server.json at *path* cannot follow *primary*, or None.
+
+    The version helpers are imported here because their module imports this package.
+    """
+    from repo_release_tools.sync.matching import same_in_any_spelling
+    from repo_release_tools.version.targets import (
+        parse_version_string,
+        read_version_string,
+        server_json_problems,
+    )
+
+    try:
+        version = read_version_string(primary)
+    except (OSError, RuntimeError, ValueError):
+        return f"the version in {primary.path.name} could not be read"
+    text = path.read_text(encoding="utf-8")
+    found = parse_version_string(VersionTarget(path=path, kind="mcp_server_json"), text)
+    if not same_in_any_spelling(found, version):
+        return f"it holds {found!r}, but {primary.path.name} holds {version!r}"
+    problems = server_json_problems(text, path.name, version)
+    return problems[0].removeprefix(f"{path.name} ").rstrip(".") if problems else None
+
+
+def _autodetect_manifests(root: Path) -> RrtConfig | None:
+    """Build an implicit config from the package manifests in *root*."""
     targets = _autodetect_version_targets(root)
     if len(targets) > 1:
         lock_cmd, gen_files = _recommended_lock_settings(root, targets)
@@ -356,9 +427,10 @@ def format_autodetected_config_notice(config: RrtConfig) -> str:
     file_guidance = "; ".join(
         f"{name} \u2192 {CONFIG_SECTION_BY_FILE[name]}" for name in CONFIG_FILE_CANDIDATES
     )
+    notes = "".join(f"{note}. " for note in config.autodetect_notes)
     return (
         "Using auto-detected version targets: "
-        f"{targets}. For optional fine-tuning (groups, release branches, changelog path, "
+        f"{targets}. {notes}For optional fine-tuning (groups, release branches, changelog path, "
         "lock commands, generated files, or custom patterns), add rrt config using the "
         f"appropriate section for your project file: {file_guidance}. "
         f"Run `rrt init` to write the recommended {DEFAULT_INIT_CONFIG}."
@@ -385,6 +457,7 @@ def format_missing_tool_rrt_guidance(root: Path, checked_files: list[Path] | Non
             "  - src/<package>/__init__.py, src/<package>/__version__.py -> __version__",
             "  - package.json -> top-level version",
             "  - Cargo.toml -> [package].version",
+            "  - server.json (MCP Registry) -> every version field, next to one of the above",
             "",
             "If none of those exist, add rrt config using the appropriate section for your project file:",
         ],
@@ -535,7 +608,7 @@ def _json_string_field_exists(path: Path, *, field: str) -> bool:
 
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (OSError, ValueError):
         return False
 
     return isinstance(data, dict) and isinstance(data.get(field), str)
@@ -637,6 +710,28 @@ def recommend_init_config_for_go(root: Path) -> str:
             GO_TOOL_RRT_EXAMPLE,
         ],
     )
+
+
+def recommend_init_config_for_mcp_server(root: Path) -> str:
+    """Return a .rrt.toml config string for a repository that ships an MCP server.
+
+    Keeps the detected manifests and always adds ``server.json``, also when
+    autodetection leaves it out. The target for an ``.mcpb`` bundle is a comment.
+    """
+    config = autodetect_config(root)
+    if config is None:
+        body = f"# Edit the starter targets below before using `rrt bump`.\n{MCP_SERVER_TOOL_RRT_EXAMPLE}"
+    else:
+        group = config.resolve_group()
+        server = VersionTarget(path=root / "server.json", kind="mcp_server_json")
+        if server not in group.version_targets:
+            group = replace(
+                group,
+                version_targets=[*group.version_targets, server],
+                version_source=group.primary_target().path,
+            )
+        body = _render_recommended_rrt_toml(root, group)
+    return f"{body}\n\n{MCPB_TARGET_COMMENT}"
 
 
 def _render_recommended_rrt_dict(root: Path, group: VersionGroup) -> dict[str, object]:
@@ -901,6 +996,7 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
         architecture=_load_architecture_config(raw.get("architecture")),
         artifact_protection=_load_artifact_protection(raw.get("artifact_protection")),
         git=_load_git_config(raw.get("git")),
+        mcp=_load_mcp_config(raw.get("mcp")),
         tree=_load_tree_config(raw.get("tree")),
         gates=_load_gates(raw.get("gates")),
         artifact_targets=_load_artifact_targets(raw.get("artifact_targets", [])),

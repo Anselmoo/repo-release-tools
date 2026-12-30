@@ -12,6 +12,9 @@ For each resolved version group, the command checks:
 
 - version target files exist
 - version target values can be read
+- all version targets of the group hold the same version
+- every version field of an MCP Registry `server.json` has its expected spelling
+- the server name label in the Dockerfile matches the `name` in `server.json`
 - pin target patterns compile as regular expressions
 - pin targets match, both as a whole and in each file
 - every pinned version, suffix included, matches the group's canonical version
@@ -20,12 +23,29 @@ For each resolved version group, the command checks:
 It also checks any global pin targets, deduplicating repeated path/pattern
 pairs so the same target is not reported twice.
 
+## Agreement of the shipped files
+
+The primary version target holds the canonical version. Every other target of the
+group must name the same version. Different spellings of one version agree, such as
+`1.2.0rc1` and `1.2.0-rc.1`. Version groups are never compared with each other.
+
+A target with `ci_format` may also hold a CI build, such as `1.2.0.dev42`. If the
+primary target holds one, the targets without `ci_format` set the canonical version.
+The check therefore still passes after `rrt ci-version apply`.
+
+In `server.json`, each field needs the exact spelling that `rrt bump` writes. An image
+tag that a release cannot move, such as `latest`, is an error. The Dockerfile label
+`io.modelcontextprotocol.server.name` is read from the same directory as `server.json`.
+
 ## Output and severity
 
 The command prints one grouped report per version group and an overall status at
 the end.
 
 - missing targets and missing changelog files are errors
+- version targets that disagree, and wrong `server.json` fields, are errors
+- a Dockerfile label with another server name is an error
+- a missing label is a warning, if `server.json` lists an image package
 - unreadable version content is reported as a warning
 - a pin target that matches nothing in any of its files is one warning, such as
   `docs/*.md: pin target matched 0 pins across 11 files`
@@ -73,11 +93,15 @@ from pathlib import Path
 from repo_release_tools.commands._common import describe_config_load_error
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.commands.release_notes import register_subcommand as _register_notes
+from repo_release_tools.commands.release_plan import register_subcommand as _register_plan
 from repo_release_tools.commands.release_preflight import (
     register_subcommand as _register_preflight,
 )
 from repo_release_tools.commands.release_repair import register_subcommand as _register_repair
 from repo_release_tools.commands.release_verify import register_subcommand as _register_verify
+from repo_release_tools.commands.release_verify_dist import (
+    register_subcommand as _register_verify_dist,
+)
 from repo_release_tools.config import (
     PinTarget,
     RrtConfig,
@@ -91,6 +115,11 @@ from repo_release_tools.config import (
 )
 from repo_release_tools.config.model import DEFAULT_PIN_POLICY
 from repo_release_tools.ui import VerbosePrinter
+from repo_release_tools.version.distribution import (
+    canonical_reading,
+    check_distribution,
+    read_targets,
+)
 from repo_release_tools.version.targets import (
     expected_pin,
     find_pins,
@@ -111,6 +140,7 @@ _RELEASE_CHECK_EXTENDED_DOC = (
 | Hook manager integration | Yes | No |
 | CI workflow surfaces | Yes | No |
 | Version target reachability | No | Yes |
+| Agreement of version targets, `server.json` and Dockerfile label | Yes | Yes |
 | Pin target regex matches | No | Yes |
 | Changelog file existence | No | Yes |
 
@@ -138,6 +168,12 @@ Warning: docs/README.md drift: pin has '0.15.17', expected '0.15.18'
 → The pin pattern matched, but the pinned version is stale — the file
 was not updated on the last release. Run `rrt bump` to refresh pin targets,
 or check for a release step that skipped this file.
+
+```
+Error: docs/package.json holds '1.1.0', expected '1.2.0' as in pyproject.toml
+```
+→ The file missed a release, or it does not belong to this version group. Correct
+the version by hand, or remove the target.
 
 ```
 Error: changelog file 'CHANGELOG.md' not found
@@ -237,8 +273,9 @@ def _check_pin_target(
 def _resolve_expected_version(group: VersionGroup) -> tuple[str | None, str | None]:
     """Return ``(expected_version, warning)`` for a group's pin-drift check.
 
-    *expected_version* is the group's canonical current version, or ``None``
-    when it could not be determined. *warning* is set only when
+    *expected_version* is the group's canonical current version (see
+    :func:`~repo_release_tools.version.distribution.canonical_reading`), or ``None``
+    when the primary target could not be read. *warning* is set only when
     ``group.primary_target()`` itself raised ``ValueError`` (a
     ``version_source`` misconfiguration) -- a real config bug that would
     otherwise be silently swallowed, unlike an unreadable/missing version
@@ -250,13 +287,10 @@ def _resolve_expected_version(group: VersionGroup) -> tuple[str | None, str | No
     except ValueError as exc:
         return None, f"pin drift check skipped: {exc}"
 
-    if not primary.path.exists():
-        return None, None
-
-    try:
-        return read_version_string(primary), None
-    except (RuntimeError, ValueError):
-        return None, None
+    readings = read_targets(group)
+    readable = any(reading.target == primary for reading in readings)
+    canonical = canonical_reading(group, readings) if readable else None
+    return (canonical.version if canonical else None), None
 
 
 def _check_pins(group: VersionGroup, config: RrtConfig, root: Path) -> list[tuple[str, bool, str]]:
@@ -306,45 +340,40 @@ class ReleaseCheckOptions:
         return cls(verbose=getattr(args, "verbose", 0) or 0)
 
 
+def check_release_group(
+    group: VersionGroup, config: RrtConfig, root: Path
+) -> list[tuple[str, bool, str]]:
+    """Return ``(message, ok, severity)`` for every release check of one version group.
+
+    ``rrt release check`` and MCP ``rrt_release_check`` both report this list: version
+    targets, their agreement, pins and the changelog file, in this order.
+    """
+    results = [_check_version_target(target, root) for target in group.version_targets]
+    results += check_distribution(group, root)
+    results += _check_pins(group, config, root)
+    changelog = group.changelog_file
+    if changelog.exists():
+        results.append((f"{changelog.relative_to(root)} exists", True, "ok"))
+    else:
+        results.append((f"{changelog.relative_to(root)} not found", False, "error"))
+    return results
+
+
 def _check_release_group(
     group: VersionGroup,
     config: RrtConfig,
     root: Path,
     p: VerbosePrinter,
 ) -> bool:
-    """Check one version group's targets, render its report, and return overall status.
-
-    Aggregates version-target, pin-target, and changelog-file checks for
-    *group* into a single `[group.name]` report block, matching the original
-    inline loop body of :func:`cmd_release_check`. Returns ``True`` when every
-    check in the group passed.
-    """
-    group_ok = True
-    statuses: list[tuple[str, str]] = []
-
-    for target in group.version_targets:
-        message, ok, severity = _check_version_target(target, root)
-        statuses.append((message, severity))
-        if not ok:
-            group_ok = False
-
-    for message, ok, severity in _check_pins(group, config, root):
-        statuses.append((message, severity))
-        if not ok:
-            group_ok = False
-
-    changelog = group.changelog_file
-    if changelog.exists():
-        statuses.append((f"{changelog.relative_to(root)} exists", "ok"))
-    else:
-        statuses.append((f"{changelog.relative_to(root)} not found", "error"))
-        group_ok = False
+    """Render the report of one version group and return whether every check passed."""
+    results = check_release_group(group, config, root)
+    group_ok = all(ok for _, ok, _ in results)
 
     if group_ok:
         p.ok(f"[{group.name}]")
     else:
         p.line(f"[{group.name}]", ok=False)
-    for msg, severity in statuses:
+    for msg, _ok, severity in results:
         match severity:
             case "ok":
                 p.line(f"  {msg}", ok=True)
@@ -442,3 +471,5 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     _register_repair(release_subparsers)
     _register_verify(release_subparsers)
     _register_preflight(release_subparsers)
+    _register_plan(release_subparsers)
+    _register_verify_dist(release_subparsers)

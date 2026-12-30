@@ -28,6 +28,7 @@ description: "Generated command reference for the Setup & Tooling command group.
   - [Overview](#overview-2)
   - [Responsibilities](#responsibilities)
   - [Target Surfaces](#target-surfaces-2)
+  - [MCP server preset](#mcp-server-preset)
   - [Behavior](#behavior-2)
   - [Examples](#examples-2)
   - [Caveats](#caveats-2)
@@ -296,6 +297,23 @@ project manifests like `pyproject.toml`, `Cargo.toml`, or `package.json`.
 - **package.json**: Merges an `"rrt"` key into the Node.js project manifest.
 - **go**: Generates a `.rrt.toml` file pre-configured with Go-oriented
   version targets and release patterns.
+- **mcp-server**: Generates a `.rrt.toml` file for a repository that ships an MCP
+  server. See below.
+
+### MCP server preset
+
+`rrt init --target mcp-server` keeps the manifests that rrt detects and adds the MCP
+Registry `server.json` as a version target. Without a manifest it starts with
+`pyproject.toml`. The target for an `.mcpb` bundle is included as a comment.
+
+The registry also needs a label in the container image. The command prints that line,
+and never writes to a Dockerfile:
+
+```dockerfile
+LABEL io.modelcontextprotocol.server.name="io.github.<owner>/<server>"
+```
+
+Afterwards, `rrt release check` compares the version fields and this label.
 
 ### Behavior
 
@@ -317,10 +335,14 @@ project manifests like `pyproject.toml`, `Cargo.toml`, or `package.json`.
 - `rrt init --target pyproject`
 - `rrt init --target node --force`
 - `rrt init --target go`
+- `rrt init --target mcp-server`
 - `rrt init --target cargo --dry-run`
 
 ### Caveats
 
+- Without an rrt configuration, `server.json` is detected only next to a manifest with
+  the same version. An image tag that cannot follow a release also leaves it out.
+  The notice then says why.
 - For `pyproject.toml` and `Cargo.toml`, the command only appends to existing
   files; it will not create the manifest if it is missing.
 - Standalone `.rrt.toml` files take precedence over manifest-embedded
@@ -337,7 +359,7 @@ Usage:  rrt init [OPTIONS]
 
 Generate a starter rrt configuration for the current repository or manifest.
 
-By default this writes .rrt.toml. Use --target to append or merge equivalent configuration into pyproject.toml, Cargo.toml, package.json, or a Go-oriented .rrt.toml template.
+By default this writes .rrt.toml. Use --target to append or merge equivalent configuration into pyproject.toml, Cargo.toml, package.json, or to pick the Go or MCP server template for .rrt.toml.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Arguments
@@ -349,7 +371,7 @@ Options
   -h, --help       Show this message and exit.
   --dry-run        Preview without writing files.
   --force          Overwrite an existing .rrt.toml or package.json "rrt" key when writing those targets.
-  --target FORMAT  Where to write the rrt configuration. rrt-toml (default): write .rrt.toml; pyproject: append [tool.rrt] to pyproject.toml; cargo: append [package.metadata.rrt] to Cargo.toml; node: merge or replace the "rrt" key in package.json; go: write .rrt.toml with the recommended Go template.
+  --target FORMAT  Where to write the rrt configuration. rrt-toml (default): write .rrt.toml; pyproject: append [tool.rrt] to pyproject.toml; cargo: append [package.metadata.rrt] to Cargo.toml; node: merge or replace the "rrt" key in package.json; go: write .rrt.toml with the recommended Go template; mcp-server: write .rrt.toml that also covers the MCP Registry server.json.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Examples
@@ -358,6 +380,7 @@ Examples
   $ rrt init --target pyproject
   $ rrt init --target node --force
   $ rrt init --target go
+  $ rrt init --target mcp-server
 ```
 
 ## `rrt install`

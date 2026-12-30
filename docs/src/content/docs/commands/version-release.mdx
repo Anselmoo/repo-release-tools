@@ -40,6 +40,7 @@ description: "Generated command reference for the Version & Release command grou
 - [`rrt release`](#rrt-release)
   - [Overview](#overview-2)
   - [What it checks](#what-it-checks)
+  - [Agreement of the shipped files](#agreement-of-the-shipped-files)
   - [Output and severity](#output-and-severity)
   - [Config discovery behavior](#config-discovery-behavior)
   - [Examples](#examples-2)
@@ -53,6 +54,8 @@ description: "Generated command reference for the Version & Release command grou
   - [`rrt release repair`](#rrt-release-repair)
   - [`rrt release verify`](#rrt-release-verify)
   - [`rrt release preflight`](#rrt-release-preflight)
+  - [`rrt release plan`](#rrt-release-plan)
+  - [`rrt release verify-dist`](#rrt-release-verify-dist)
 - [`rrt sync`](#rrt-sync)
   - [Overview](#overview-3)
   - [Configuration](#configuration)
@@ -290,6 +293,10 @@ digest (`@sha256:...`) is an error, because rrt could not move it.
 
 That error comes before the first write, also with `--dry-run`. With several groups,
 no group is bumped until the files of all of them can be updated.
+
+Without an rrt configuration, `server.json` is bumped only when it follows the MCP
+Registry schema and already holds the current version in every field. Otherwise the
+notice says why it was left out.
 
 #### `kind='mcpb_manifest'` targets
 
@@ -918,6 +925,9 @@ For each resolved version group, the command checks:
 
 - version target files exist
 - version target values can be read
+- all version targets of the group hold the same version
+- every version field of an MCP Registry `server.json` has its expected spelling
+- the server name label in the Dockerfile matches the `name` in `server.json`
 - pin target patterns compile as regular expressions
 - pin targets match, both as a whole and in each file
 - every pinned version, suffix included, matches the group's canonical version
@@ -926,12 +936,29 @@ For each resolved version group, the command checks:
 It also checks any global pin targets, deduplicating repeated path/pattern
 pairs so the same target is not reported twice.
 
+### Agreement of the shipped files
+
+The primary version target holds the canonical version. Every other target of the
+group must name the same version. Different spellings of one version agree, such as
+`1.2.0rc1` and `1.2.0-rc.1`. Version groups are never compared with each other.
+
+A target with `ci_format` may also hold a CI build, such as `1.2.0.dev42`. If the
+primary target holds one, the targets without `ci_format` set the canonical version.
+The check therefore still passes after `rrt ci-version apply`.
+
+In `server.json`, each field needs the exact spelling that `rrt bump` writes. An image
+tag that a release cannot move, such as `latest`, is an error. The Dockerfile label
+`io.modelcontextprotocol.server.name` is read from the same directory as `server.json`.
+
 ### Output and severity
 
 The command prints one grouped report per version group and an overall status at
 the end.
 
 - missing targets and missing changelog files are errors
+- version targets that disagree, and wrong `server.json` fields, are errors
+- a Dockerfile label with another server name is an error
+- a missing label is a warning, if `server.json` lists an image package
 - unreadable version content is reported as a warning
 - a pin target that matches nothing in any of its files is one warning, such as
   `docs/*.md: pin target matched 0 pins across 11 files`
@@ -974,6 +1001,7 @@ you need to keep multiple language surfaces aligned.
 | Hook manager integration | Yes | No |
 | CI workflow surfaces | Yes | No |
 | Version target reachability | No | Yes |
+| Agreement of version targets, `server.json` and Dockerfile label | Yes | Yes |
 | Pin target regex matches | No | Yes |
 | Changelog file existence | No | Yes |
 
@@ -1001,6 +1029,12 @@ Warning: docs/README.md drift: pin has '0.15.17', expected '0.15.18'
 → The pin pattern matched, but the pinned version is stale — the file
 was not updated on the last release. Run `rrt bump` to refresh pin targets,
 or check for a release step that skipped this file.
+
+```
+Error: docs/package.json holds '1.1.0', expected '1.2.0' as in pyproject.toml
+```
+→ The file missed a release, or it does not belong to this version group. Correct
+the version by hand, or remove the target.
 
 ```
 Error: changelog file 'CHANGELOG.md' not found
@@ -1044,16 +1078,18 @@ Use `rrt release check` to validate version targets, pin targets, and changelog 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Arguments
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  check       Validate version targets, pin targets, and changelog files.
-  notes       Emit a changelog release section as a formatted release body.
-  repair      Fix drift or recreate a release branch cleanly.
-  verify      Check that a released version is on its registry.
-  preflight   Look for blockers before a release is published.
+  check        Validate version targets, pin targets, and changelog files.
+  notes        Emit a changelog release section as a formatted release body.
+  repair       Fix drift or recreate a release branch cleanly.
+  verify       Check that a released version is on its registry.
+  preflight    Look for blockers before a release is published.
+  plan         List what a release tag publishes.
+  verify-dist  Compare built files with the release they belong to.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Options
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  -h, --help  Show this message and exit.
+  -h, --help   Show this message and exit.
 ```
 
 ### `rrt release check`
@@ -1177,7 +1213,7 @@ Examples
 ```text
 Usage:  rrt release preflight [OPTIONS]
 
-Compare the version with the newest draft release, look for a leftover release branch, check the watched workflows and ask the package registry. Read-only. A check without an answer is reported as skipped, never as passed.
+Compare the version with the newest draft release, look for a leftover release branch, check the watched workflows and ask the package registry. Then list the workflow jobs that the release starts, as a best effort. Read-only. A check without an answer is reported as skipped, never as passed.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Arguments
@@ -1197,6 +1233,65 @@ Examples
   $ rrt release preflight
   $ rrt release preflight --version 1.4.0
   $ rrt release preflight --json
+```
+
+### `rrt release plan`
+
+```text
+Usage:  rrt release plan [OPTIONS]
+
+Work out from a tag which package, image tags, MCP Registry entry, bundle and GitHub release it publishes. Offline and read-only. Exits 1 when the tag, the group or a version file is wrong.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help                               Show this message and exit.
+  --tag TAG                                Release tag with its prefix (default: the tag of the current version).
+  --group NAME                             Version group name (default: the default group).
+  --mcp-prereleases, --no-mcp-prereleases  Send pre-releases to the MCP Registry (default: [tool.rrt.mcp], else no).
+  --strict                                 Fail when the tag names another version than the version files.
+  --json                                   Print the plan as one JSON object.
+  --github-output                          Append the plan to the file in GITHUB_OUTPUT as step outputs.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Examples
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  $ rrt release plan
+  $ rrt release plan --tag v1.2.0-rc.1 --json
+  $ rrt release plan --tag "$GITHUB_REF_NAME" --strict --github-output
+```
+
+### `rrt release verify-dist`
+
+```text
+Usage:  rrt release verify-dist [OPTIONS] DIR
+
+Read the version inside wheels, sdists, .mcpb bundles and an image config, and compare it with the release plan. Offline and read-only. Exits 1 for another version, an unreadable file, or when there is nothing to check.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  DIR                  Directory with the built files (default: dist).
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help           Show this message and exit.
+  --tag TAG            Release tag with its prefix (default: the tag of the current version).
+  --group NAME         Version group name (default: the default group).
+  --image-config FILE  JSON file with the output of `docker inspect` to check too.
+  --json               Print the result as one JSON object.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Examples
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  $ rrt release verify-dist
+  $ rrt release verify-dist dist --tag "$GITHUB_REF_NAME"
+  $ rrt release verify-dist --image-config image.json --json
 ```
 
 ## `rrt sync`

@@ -45,6 +45,8 @@ best and misleading at worst — tiny chaos gremlin, large confusion.
 - optional tree lock and docs map checks (`check-tree`, `check-docs-map`)
 - optional arrivals board for the branch (`check-tree-board`)
 
+It can also plan a release (`release-plan`), so that later jobs know what to publish.
+
 ## Changelog strategy: use `auto` unless you have a reason not to
 
 `changelog-strategy` controls how CI decides whether a changelog is valid.
@@ -97,6 +99,42 @@ hooks with CI `changelog-strategy: "unreleased"`.
     changelog-strategy: "release-only"
 ```
 
+### Release workflow that follows the plan
+
+```yaml
+on:
+  push:
+    tags: ["v*.*.*"]
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      release-plan: ${{ steps.rrt.outputs.release-plan }}
+      oci-tags: ${{ steps.rrt.outputs.oci-tags }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: Anselmoo/repo-release-tools@v2.0.0
+        id: rrt
+        with:
+          release-plan: "true"
+
+  docker:
+    needs: plan
+    if: fromJSON(needs.plan.outputs.release-plan).publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/build-push-action@v7
+        with:
+          push: true
+          tags: ${{ needs.plan.outputs.oci-tags }}
+```
+
+A failed plan job skips every job that needs it, so a wrong tag publishes nothing.
+
 ## Inputs
 
 | Input | Default | Description |
@@ -114,6 +152,9 @@ hooks with CI `changelog-strategy: "unreleased"`.
 | `check-tree` | `"false"` | Fail if the tracked paths disagree with `.rrt/tree.lock.toml` |
 | `check-tree-board` | `"false"` | Fail if the branch adds, removes or renames an undeclared or misplaced file |
 | `check-docs-map` | `"false"` | Fail if an `rrt docs map` block differs from its target file |
+| `release-plan` | `"false"` | Run `rrt release plan` and set the release outputs |
+| `release-tag` | — | Tag for `release-plan`; the pushed tag, else the tag of the current version |
+| `release-group` | — | Version group for `release-plan`; the default group when unset |
 | `branch-name` | — | Override the branch name to validate |
 | `branch-ref-type` | — | Override branch ref type detection |
 | `commit-subject` | — | Override the commit subject to validate |
@@ -149,6 +190,10 @@ job summary. See "Tree board in CI" below for the checkout it needs.
 `check-docs-map` runs `rrt-hooks docs-map-check`, which compares each generated
 docs map block with the block stored in its target file. No lock file is read.
 Fix a failure with `rrt docs map`.
+
+`release-plan` runs `rrt release plan --github-output`. On a tag it adds `--strict`,
+so a tag that differs from the version files fails the step. On any other ref the plan
+is a preview.
 
 ## Tree board in CI
 
@@ -191,6 +236,15 @@ tree-board:
 | `detected-version` | Published version for this run, printed by `rrt ci-version compute` |
 | `changelog-status` | `clean`, `dirty`, or `missing` for the `[Unreleased]` section |
 | `health-summary` | JSON object summarising the policy check results |
+| `release-plan` | One-line JSON object of `rrt release plan` |
+| `oci-tags` | Full image references to push, one per line |
+| `move-latest` | `true` when the image tag `latest` moves |
+| `mcp-registry-publish` | `true` when the version goes to the MCP Registry |
+| `mcpb-version` | Version of the `.mcpb` bundle, or empty |
+| `is-prerelease` | `true` for a pre-release or a dev build |
+
+The last six outputs are empty unless `release-plan` is `"true"`. The JSON object also
+holds the channel and the reason for each destination that is left out.
 
 `detected-version` follows the `rrt ci-version compute` rules. A `v*` tag build
 yields the tag without its leading `v`. A `main` build yields

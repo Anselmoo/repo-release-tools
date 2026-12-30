@@ -17,8 +17,9 @@ registration in dependency order.
 - **`rrt_config`** — Returns the current `[tool.rrt]` configuration as a JSON object.
   When no config is found the tool returns `{"error": "..."}` rather than raising.
 - **`rrt_doctor`** — Checks whether the project's automation tooling is wired correctly:
-  pre-commit hooks, lefthook, husky, and GitHub Actions workflow files.  Returns a
-  `DoctorResponse` with a `CheckResult` per component.
+  pre-commit hooks, lefthook, husky, and GitHub Actions workflow files.  Also compares
+  the files that ship a release.  Returns a `DoctorResponse` with a `CheckResult` per
+  component.
 
 ### `lock_tools` → `rrt_health`, `rrt_drift`, `rrt_tree`, `rrt_artifacts`
 
@@ -101,7 +102,7 @@ registration in dependency order.
   for one or more languages. Read-only — never writes `.rrt/health.lock.toml`. Returns
   an `EolResponse` with one `EolCheckEntry` per host/project check.
 
-### `release_tools` → `rrt_release_check`, `rrt_release_verify`, `rrt_release_preflight`
+### `release_tools` → `rrt_release_check`, `rrt_release_verify`, `rrt_release_preflight`, `rrt_release_plan`, `rrt_verify_dist`
 
 - **`rrt_release_check`** — Validates version targets, pin targets, and changelog files
   for every configured version group. Read-only — never modifies files. Returns a
@@ -113,6 +114,12 @@ registration in dependency order.
   checks the release branch, the watched workflows and the registry. Read-only, needs
   network access, not idempotent. Returns a `ReleasePreflightResponse`; without a GitHub
   token its GitHub checks are `skipped`.
+- **`rrt_release_plan`** — Lists what a release tag publishes: package, image tags, MCP
+  Registry entry, `.mcpb` bundle and GitHub release. Read-only and offline. Returns a
+  `ReleasePlanResponse` with one `PlanItemEntry` per destination.
+- **`rrt_verify_dist`** — Compares the version inside built files with the release plan.
+  Read-only and offline; every path stays inside the repository. Returns a
+  `VerifyDistResponse` with one `DistArtifactEntry` per file.
 
 ### `sync_tools` → `rrt_sync_check`
 

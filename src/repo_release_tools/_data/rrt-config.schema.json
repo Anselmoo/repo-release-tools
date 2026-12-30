@@ -260,6 +260,14 @@
       },
       "additionalProperties": false
     },
+    "mcp": {
+      "type": "object",
+      "description": "MCP Registry settings, read by `rrt release plan` for every version group.",
+      "properties": {
+        "publish_prereleases": { "type": "boolean", "default": false, "description": "Publish alpha, beta and rc versions to the MCP Registry. The registry marks the highest SemVer as latest, so a published pre-release becomes what clients get. Dev builds are never published." }
+      },
+      "additionalProperties": false
+    },
     "publish_targets": {
       "type": "object",
       "description": "Named destinations of `rrt git publish-snapshot`, one table per target.",

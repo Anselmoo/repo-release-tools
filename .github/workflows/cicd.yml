@@ -32,6 +32,30 @@ env:
   PYTHON_VERSION: "3.12"
 
 jobs:
+  # Decides once what a tag publishes. Every publish job reads these outputs, so a plan
+  # that failed or was skipped publishes nothing. No build or test job may need it.
+  plan:
+    name: 🗺️ Plan the release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+      is-prerelease: ${{ steps.plan.outputs.is-prerelease }}
+      oci-tags: ${{ steps.plan.outputs.oci-tags }}
+      mcp-registry-publish: ${{ steps.plan.outputs.mcp-registry-publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      # rrt has no runtime dependencies, so it runs straight from the checkout.
+      - name: Plan the release
+        id: plan
+        env:
+          TAG: ${{ github.ref_name }}
+          PYTHONPATH: src
+        run: python3 -m repo_release_tools release plan --tag="$TAG" --strict --github-output
+
   lint:
     name: 🔍 Lint
     runs-on: ubuntu-latest
@@ -155,6 +179,14 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4
 
+      - name: Plan the release
+        id: plan
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+          PYTHONPATH: src
+        run: python3 -m repo_release_tools release plan --tag="$TAG" --strict --github-output
+
       - name: Build Docker image
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7
         with:
@@ -163,14 +195,34 @@ jobs:
           load: true
           push: false
           tags: repo-release-tools:ci
+          labels: ${{ steps.plan.outputs.version && format('org.opencontainers.image.version={0}', steps.plan.outputs.version) || '' }}
 
       - name: Smoke test CLI command
         run: docker run --rm repo-release-tools:ci --help
 
+      # The label is set from the tag, so the package inside the image is the evidence.
+      - name: Compare the image with the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          PYTHONPATH: src
+        run: |
+          INSTALLED="$(docker run --rm --entrypoint python repo-release-tools:ci -c \
+            'from importlib.metadata import version; print(version("repo-release-tools"))')"
+          echo "The image holds $INSTALLED, the release is $VERSION."
+          python3 -c '
+          import sys
+          from repo_release_tools.sync.matching import same_in_any_spelling
+          sys.exit(not same_in_any_spelling(sys.argv[1], sys.argv[2]))
+          ' "$INSTALLED" "$VERSION"
+          docker inspect repo-release-tools:ci > "$RUNNER_TEMP/image.json"
+          python3 -m repo_release_tools release verify-dist --tag="$TAG" --image-config "$RUNNER_TEMP/image.json"
+
   docker-publish:
     name: 🐳 Publish Docker image
-    needs: docker-image-check
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, docker-image-check, build, build-mcpb]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -189,38 +241,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Only a final (vX.Y.Z) or post (vX.Y.Z.postN) release may move `latest`.
-      # The v*.*.* trigger also matches pre-release and dev tags.
-      # image-tag uses the renderer that writes the image reference in server.json,
-      # so a PEP 440 tag such as v1.2.0rc1 also pushes the image named there.
-      - name: Decide the image tag and whether it moves latest
-        id: channel
-        env:
-          TAG: ${{ github.ref_name }}
-          PYTHONPATH: src
-        run: |
-          IMAGE_TAG="$(python3 -c '
-          import sys
-          from repo_release_tools.version.render import render_oci_tag
-          print(render_oci_tag(sys.argv[1]))
-          ' "${TAG#v}")"
-          echo "image-tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
-          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$ ]]; then
-            echo "move-latest=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "move-latest=false" >> "$GITHUB_OUTPUT"
-          fi
-
+      # Only the labels are used; the tags come from the release plan.
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6
         with:
           images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=${{ steps.channel.outputs.image-tag }}
-            type=raw,value=latest,enable=${{ steps.channel.outputs.move-latest }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.plan.outputs.version }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7
@@ -229,7 +259,7 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ needs.plan.outputs.oci-tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
   build:
@@ -256,6 +286,13 @@ jobs:
 
       - name: Check distributions
         run: uvx twine check dist/*
+
+      - name: Compare the distributions with the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+          PYTHONPATH: src
+        run: python3 -m repo_release_tools release verify-dist dist --tag="$TAG"
 
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
@@ -284,6 +321,12 @@ jobs:
           mode: reference
           from-dist: dist/
           attach-to-release: 'false'
+      - name: Compare the bundle with the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+          PYTHONPATH: src
+        run: python3 -m repo_release_tools release verify-dist dist --tag="$TAG"
       - name: Upload .mcpb artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
@@ -352,8 +395,17 @@ jobs:
 
   publish-testpypi:
     name: 🧪 Publish to TestPyPI
-    needs: [build, sbom, attest]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [plan, docker-image-check, build, build-mcpb, sbom, attest]
+    # The plan is skipped on main. A status function keeps that skip from skipping this
+    # job too, so every other needed job has to be checked here.
+    if: >-
+      !cancelled()
+      && needs.docker-image-check.result == 'success'
+      && needs.build.result == 'success' && needs.build-mcpb.result == 'success'
+      && needs.sbom.result == 'success' && needs.attest.result == 'success'
+      && github.event_name == 'push'
+      && (github.ref == 'refs/heads/main'
+      || (startsWith(github.ref, 'refs/tags/v') && needs.plan.result == 'success' && needs.plan.outputs.publish == 'true'))
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -412,8 +464,8 @@ jobs:
 
   publish-pypi:
     name: 🚀 Publish to PyPI
-    needs: [build, sbom, attest, publish-testpypi, verify-testpypi]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, docker-image-check, build, build-mcpb, sbom, attest, publish-testpypi, verify-testpypi]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -450,8 +502,8 @@ jobs:
 
   publish-mcp-registry:
     name: 📋 Publish to MCP Registry
-    needs: [publish-pypi, docker-publish]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, publish-pypi, docker-publish]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.mcp-registry-publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -514,25 +566,46 @@ jobs:
 
   github-release:
     name: 🎁 Create GitHub release
-    needs: [publish-pypi, sbom, docker-publish, build-mcpb]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, publish-pypi, sbom, docker-publish, build-mcpb]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       # A published release is immutable, so a rerun cannot replace its assets.
-      # When the release already exists, the job has nothing left to do.
+      # When it is already published, the job has nothing left to do. A draft is the rest
+      # of a failed run, and the job goes on with it.
       - name: Check for an existing release
         id: existing
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>&1; then
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = "false" ]; then
             echo "::notice::Release $TAG already exists; skipping."
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.existing.outputs.exists != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      # GitHub writes the notes when the changelog has no section for the version.
+      - name: Take the release notes from the changelog
+        id: notes
+        if: steps.existing.outputs.exists != 'true'
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          PYTHONPATH: src
+        run: |
+          if python3 -m repo_release_tools release notes --version="$VERSION" --output release-notes.md; then
+            echo "path=release-notes.md" >> "$GITHUB_OUTPUT"
+            echo "generate=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No changelog section for $VERSION; GitHub generates the notes."
+            echo "generate=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Download distribution artifacts
@@ -560,7 +633,19 @@ jobs:
         if: steps.existing.outputs.exists != 'true'
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5  # v3
         with:
-          generate_release_notes: true
+          prerelease: ${{ needs.plan.outputs.is-prerelease }}
+          draft: ${{ needs.plan.outputs.is-prerelease }}
+          body_path: ${{ steps.notes.outputs.path }}
+          generate_release_notes: ${{ steps.notes.outputs.generate }}
           files: |
             dist/*
             sbom.spdx.json
+
+      # The action publishes a pre-release before it uploads the files, which an immutable
+      # release refuses. So a pre-release starts as a draft and is published here.
+      - name: Publish the pre-release
+        if: steps.existing.outputs.exists != 'true' && needs.plan.outputs.is-prerelease == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

@@ -30,6 +30,23 @@ project manifests like `pyproject.toml`, `Cargo.toml`, or `package.json`.
 - **package.json**: Merges an `"rrt"` key into the Node.js project manifest.
 - **go**: Generates a `.rrt.toml` file pre-configured with Go-oriented
   version targets and release patterns.
+- **mcp-server**: Generates a `.rrt.toml` file for a repository that ships an MCP
+  server. See below.
+
+## MCP server preset
+
+`rrt init --target mcp-server` keeps the manifests that rrt detects and adds the MCP
+Registry `server.json` as a version target. Without a manifest it starts with
+`pyproject.toml`. The target for an `.mcpb` bundle is included as a comment.
+
+The registry also needs a label in the container image. The command prints that line,
+and never writes to a Dockerfile:
+
+```dockerfile
+LABEL io.modelcontextprotocol.server.name="io.github.<owner>/<server>"
+```
+
+Afterwards, `rrt release check` compares the version fields and this label.
 
 ## Behavior
 
@@ -51,10 +68,14 @@ project manifests like `pyproject.toml`, `Cargo.toml`, or `package.json`.
 - `rrt init --target pyproject`
 - `rrt init --target node --force`
 - `rrt init --target go`
+- `rrt init --target mcp-server`
 - `rrt init --target cargo --dry-run`
 
 ## Caveats
 
+- Without an rrt configuration, `server.json` is detected only next to a manifest with
+  the same version. An image tag that cannot follow a release also leaves it out.
+  The notice then says why.
 - For `pyproject.toml` and `Cargo.toml`, the command only appends to existing
   files; it will not create the manifest if it is missing.
 - Standalone `.rrt.toml` files take precedence over manifest-embedded
@@ -83,18 +104,21 @@ from repo_release_tools.config import (
     find_explicit_config_file,
     recommend_init_config,
     recommend_init_config_for_go,
+    recommend_init_config_for_mcp_server,
     recommend_init_section_for_cargo,
     recommend_init_section_for_node,
     recommend_init_section_for_pyproject,
 )
 from repo_release_tools.ui import DryRunPrinter, VerbosePrinter, highlight_terminal
 from repo_release_tools.ui import cli_error as render_error
+from repo_release_tools.version.distribution import SERVER_NAME_LABEL
 
 INIT_EPILOG = (
     "  $ rrt init --dry-run\n"
     "  $ rrt init --target pyproject\n"
     "  $ rrt init --target node --force\n"
-    "  $ rrt init --target go"
+    "  $ rrt init --target go\n"
+    "  $ rrt init --target mcp-server"
 )
 
 
@@ -150,12 +174,31 @@ def cmd_init(args: argparse.Namespace) -> int:
         case "node":
             return _init_package_json(args, root)
         case "go":
-            return _init_rrt_toml(args, root, go=True)
+            return _init_rrt_toml(args, root, preset="go")
+        case "mcp-server":
+            code = _init_rrt_toml(args, root, preset="mcp-server")
+            if code == 0:
+                _print_label_hint(root)
+            return code
     return _init_rrt_toml(args, root)
 
 
-def _init_rrt_toml(args: argparse.Namespace, root: Path, *, go: bool = False) -> int:
-    """Write a recommended local .rrt.toml file."""
+def _print_label_hint(root: Path) -> None:
+    """Print the Dockerfile line that the MCP Registry needs for an image package."""
+    name = "io.github.<owner>/<server>"
+    try:
+        document = _json.loads((root / "server.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        document = None
+    if isinstance(document, dict) and isinstance(document.get("name"), str):
+        name = document["name"]
+    p = VerbosePrinter()
+    p.action("If you ship a container image, add this line to its Dockerfile:")
+    p.action(f'LABEL {SERVER_NAME_LABEL}="{name}"')
+
+
+def _init_rrt_toml(args: argparse.Namespace, root: Path, *, preset: str | None = None) -> int:
+    """Write a recommended local .rrt.toml file, for the named *preset* if there is one."""
     target = root / DEFAULT_INIT_CONFIG
 
     try:
@@ -198,7 +241,13 @@ def _init_rrt_toml(args: argparse.Namespace, root: Path, *, go: bool = False) ->
         return 1
 
     try:
-        config_text = recommend_init_config_for_go(root) if go else recommend_init_config(root)
+        match preset:
+            case "go":
+                config_text = recommend_init_config_for_go(root)
+            case "mcp-server":
+                config_text = recommend_init_config_for_mcp_server(root)
+            case _:
+                config_text = recommend_init_config(root)
     except (ValueError, RuntimeError) as exc:
         p = VerbosePrinter()
         p.line(f"Could not generate init config: {exc}", ok=False, stream=sys.stderr)
@@ -374,8 +423,8 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         description=(
             "Generate a starter rrt configuration for the current repository or manifest.\n\n"
             "By default this writes .rrt.toml. Use --target to append or merge equivalent "
-            "configuration into pyproject.toml, Cargo.toml, package.json, or a Go-oriented "
-            ".rrt.toml template."
+            "configuration into pyproject.toml, Cargo.toml, package.json, or to pick the Go or "
+            "MCP server template for .rrt.toml."
         ),
         epilog=INIT_EPILOG,
     )
@@ -387,7 +436,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     parser.add_argument(
         "--target",
-        choices=["rrt-toml", "pyproject", "cargo", "node", "go"],
+        choices=["rrt-toml", "pyproject", "cargo", "node", "go", "mcp-server"],
         default="rrt-toml",
         metavar="FORMAT",
         help=(
@@ -396,7 +445,8 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
             "pyproject: append [tool.rrt] to pyproject.toml; "
             "cargo: append [package.metadata.rrt] to Cargo.toml; "
             'node: merge or replace the "rrt" key in package.json; '
-            "go: write .rrt.toml with the recommended Go template."
+            "go: write .rrt.toml with the recommended Go template; "
+            "mcp-server: write .rrt.toml that also covers the MCP Registry server.json."
         ),
     )
     parser.set_defaults(handler=cmd_init)

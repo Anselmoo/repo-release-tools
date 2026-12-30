@@ -66,8 +66,9 @@ def register(mcp: FastMCP) -> None:
     def rrt_doctor(ctx: Context) -> DoctorResponse | ConfigError:
         """Check whether hooks, workflows, and the artifact-protection lens are wired correctly.
 
-        Covers pre-commit, lefthook, husky, GitHub Actions workflows, and CI
-        artifact-protection. Use before recommending a hook or workflow change, and when
+        Covers pre-commit, lefthook, husky, GitHub Actions workflows, CI
+        artifact-protection, and whether the files that ship a release agree on its
+        version (`distribution`, null when there is nothing to compare). Use before recommending a hook or workflow change, and when
         a hook did not fire as expected. Returns one CheckResult per component with
         ok + severity — no output parsing.
         """
@@ -75,6 +76,7 @@ def register(mcp: FastMCP) -> None:
             _check_artifact_protection,
             _check_github_workflows,
             _check_hook_integrations,
+            check_distribution_health,
         )
 
         config_error = ctx.lifespan_context.get("config_error")
@@ -88,6 +90,8 @@ def register(mcp: FastMCP) -> None:
             "workflows": _check_github_workflows(root),
             "artifact_protection": _check_artifact_protection(root, config),
         }
+        if (distribution := check_distribution_health(root, config)) is not None:
+            raw["distribution"] = distribution
         return DoctorResponse(
             **{
                 name: CheckResult(message=msg, ok=ok, severity=sev)

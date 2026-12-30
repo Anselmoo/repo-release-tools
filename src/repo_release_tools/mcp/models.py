@@ -37,6 +37,8 @@ Fields — one `CheckResult` per toolchain component:
 - `artifact_protection` — mirrors the CLI's `_check_artifact_protection` lens
   (`commands/doctor.py`), joining scanned CI artifact fetches against the declared
   `[tool.rrt.artifact_protection.consumed]` policy
+- `distribution` — whether version targets, `server.json` and the Dockerfile label agree;
+  `None` when the repository has only one version target
 
 ### `VersionGroupResult`
 Reports the current version string for one version group as defined in `[tool.rrt]`.
@@ -132,10 +134,23 @@ is `found`, `not-found`, `unreachable` or `error`, so a registry that gave no an
 never mistaken for a missing version. `published_as` is the registry's own spelling.
 `listed_without_files` marks a version that PyPI lists although it holds no file.
 
-### `PreflightCheckEntry` / `ReleasePreflightResponse`
+### `PreflightCheckEntry` / `ReleaseJobEntry` / `ReleasePreflightResponse`
 Result of `rrt_release_preflight`, the same object as `rrt release preflight --json`: one
 `PreflightCheckEntry` per check with a `status` of `ok`, `warn`, `fail` or `skipped`. `ok`
-is false when a check failed or when `error` says why no check ran.
+is false when a check failed or when `error` says why no check ran. `jobs` holds one
+`ReleaseJobEntry` per workflow job that the release starts, with a `status` of `starts`,
+`conditional` or `unknown`. It is a best effort and never changes `ok`.
+
+### `PlanItemEntry` / `PlanPinEntry` / `ServerJsonPackageEntry` / `ServerJsonEntry` / `ReleasePlanResponse`
+Result of `rrt_release_plan`, the same object as `rrt release plan --json`: one
+`PlanItemEntry` per destination with `publish` and its `reason`, the image references in
+`oci_tags`, the rendered `server_json` fields and the pins a bump would still move. When
+`error` is set, `ok` is false and nothing is published.
+
+### `DistArtifactEntry` / `VerifyDistResponse`
+Result of `rrt_verify_dist`, the same object as `rrt release verify-dist --json`: one
+`DistArtifactEntry` per built file with a `status` of `ok`, `mismatch`, `unreadable` or
+`not-checked`, and the versions `found` and `expected`.
 
 ### `SyncCheckResponse`
 Result of `rrt_sync_check`: upstream package versions newer than the current project
@@ -238,6 +253,7 @@ class DoctorResponse(BaseModel):
     husky: CheckResult
     workflows: CheckResult
     artifact_protection: CheckResult
+    distribution: CheckResult | None = None
 
 
 class VersionGroupResult(BaseModel):
@@ -409,13 +425,104 @@ class PreflightCheckEntry(BaseModel):
     message: str
 
 
+class ReleaseJobEntry(BaseModel):
+    """One workflow job that a release starts; ``unknown`` means it could not be read."""
+
+    workflow: str
+    job: str | None = None
+    name: str | None = None
+    effect: str
+    irreversible: bool | None = None
+    condition: str | None = None
+    status: Literal["starts", "conditional", "unknown"]
+
+
 class ReleasePreflightResponse(BaseModel):
-    """Blockers before a release; the ``rrt release preflight --json`` object."""
+    """Blockers and started jobs of a release; the ``rrt release preflight --json`` object."""
 
     ok: bool
     group: str | None = None
     version: str | None = None
     checks: list[PreflightCheckEntry] = Field(default_factory=list)
+    jobs: list[ReleaseJobEntry] = Field(default_factory=list)
+    error: str | None = None
+
+
+class PlanItemEntry(BaseModel):
+    """One destination of a release; ``publish`` says whether the tag reaches it."""
+
+    kind: Literal["package", "image", "mcp-registry", "mcpb", "github-release"]
+    destination: str
+    version: str
+    publish: bool
+    reason: str
+
+
+class PlanPinEntry(BaseModel):
+    """A pinned version that a bump to the planned version would still move."""
+
+    path: str
+    pinned: str
+    version: str
+
+
+class ServerJsonPackageEntry(BaseModel):
+    """One ``packages`` entry of the rendered ``server.json``."""
+
+    registry_type: str | None = None
+    identifier: str | None = None
+    version: str | None = None
+
+
+class ServerJsonEntry(BaseModel):
+    """The version fields of ``server.json`` as the MCP Registry receives them."""
+
+    version: str
+    packages: list[ServerJsonPackageEntry] = Field(default_factory=list)
+
+
+class ReleasePlanResponse(BaseModel):
+    """What one tag publishes; the ``rrt release plan --json`` object."""
+
+    ok: bool
+    group: str | None = None
+    version: str | None = None
+    tag: str | None = None
+    source_version: str | None = None
+    channel: Literal["final", "post", "prerelease", "dev"] | None = None
+    is_prerelease: bool = False
+    publish: bool = False
+    items: list[PlanItemEntry] = Field(default_factory=list)
+    oci_tags: list[str] = Field(default_factory=list)
+    move_latest: bool = False
+    mcp_registry_publish: bool = False
+    mcpb_version: str | None = None
+    server_json: ServerJsonEntry | None = None
+    notes_path: str | None = None
+    pins: list[PlanPinEntry] = Field(default_factory=list)
+    error: str | None = None
+
+
+class DistArtifactEntry(BaseModel):
+    """The version inside one built file, compared with the release plan."""
+
+    path: str
+    kind: Literal["wheel", "sdist", "mcpb", "image", "other"]
+    status: Literal["ok", "mismatch", "unreadable", "not-checked"]
+    message: str
+    found: str | None = None
+    expected: str | None = None
+
+
+class VerifyDistResponse(BaseModel):
+    """Built files against the release plan; the ``rrt release verify-dist --json`` object."""
+
+    ok: bool
+    directory: str | None = None
+    group: str | None = None
+    version: str | None = None
+    tag: str | None = None
+    artifacts: list[DistArtifactEntry] = Field(default_factory=list)
     error: str | None = None
 
 

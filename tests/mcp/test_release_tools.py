@@ -1,9 +1,10 @@
-"""Tests for the ``rrt_release_verify`` and ``rrt_release_preflight`` MCP tools."""
+"""Tests for the MCP tools that share their result with an ``rrt release`` command."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import zipfile
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -17,7 +18,12 @@ from fastmcp import FastMCP
 from repo_release_tools import cli
 from repo_release_tools.commands import release_preflight
 from repo_release_tools.config import load_or_autodetect_config
-from repo_release_tools.mcp.models import ReleasePreflightResponse, ReleaseVerifyResponse
+from repo_release_tools.mcp.models import (
+    ReleasePlanResponse,
+    ReleasePreflightResponse,
+    ReleaseVerifyResponse,
+    VerifyDistResponse,
+)
 from repo_release_tools.mcp.tools.release_tools import register
 from repo_release_tools.sync.providers import RegistryLookup
 
@@ -56,6 +62,11 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(
         release_preflight.git, "remote_branch_exists", lambda root, remote, branch: False
     )
+    folder = tmp_path / ".github" / "workflows"
+    folder.mkdir(parents=True)
+    (folder / "publish.yml").write_text(
+        "on: push\njobs:\n  up:\n    steps:\n      - run: uv publish\n  b: *x\n", encoding="utf-8"
+    )
     monkeypatch.chdir(tmp_path)
     return tmp_path
 
@@ -80,6 +91,10 @@ def test_parameters_reach_the_shared_functions(repo: Path) -> None:
     assert isinstance(checked, ReleasePreflightResponse)
     assert checked.version == "2.0.0"
     assert checked.checks[0].status == "fail"
+    assert [(job.job, job.status, job.irreversible) for job in checked.jobs] == [
+        ("up", "starts", True),
+        ("b", "unknown", None),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -107,3 +122,98 @@ def test_tools_are_registered_read_only() -> None:
         assert annotations.read_only_hint is True
         assert annotations.idempotent_hint is False
     assert "wait" not in tools["rrt_release_verify"].parameters["properties"]
+
+
+# -- release plan and built files ---------------------------------------------
+
+
+def _cli_json(capsys: pytest.CaptureFixture[str], *argv: str) -> Any:
+    args = cli.build_parser().parse_args(["release", *argv, "--json"])
+    args.handler(args)
+    return json.loads(capsys.readouterr().out)
+
+
+_SERVER = {
+    "name": "io.github.acme/demo",
+    "version": "1.0.0",
+    "packages": [{"registryType": "oci", "identifier": "ghcr.io/acme/demo:1.0.0"}],
+}
+
+
+@pytest.fixture
+def server_repo(repo: Path) -> Path:
+    """Add an MCP server and one built wheel to *repo*."""
+    (repo / "server.json").write_text(json.dumps(_SERVER), encoding="utf-8")
+    (repo / ".rrt.toml").write_text(
+        '[[tool.rrt.version_targets]]\npath = "pyproject.toml"\nkind = "pep621"\n'
+        '[[tool.rrt.version_targets]]\npath = "server.json"\nkind = "mcp_server_json"\n',
+        encoding="utf-8",
+    )
+    (repo / "dist").mkdir()
+    with zipfile.ZipFile(repo / "dist" / "demo.whl", "w") as archive:
+        archive.writestr("demo-1.0.0.dist-info/METADATA", "Version: 1.0.0\n")
+    return repo
+
+
+@pytest.mark.parametrize("tag", [None, "v1.1.0", "v1.1.0-rc.1", "v1.1.0.dev1", "vnext"])
+def test_the_plan_is_the_same_object_as_the_cli(
+    server_repo: Path, capsys: pytest.CaptureFixture[str], tag: str | None
+) -> None:
+    ctx = _ctx(server_repo, config=load_or_autodetect_config(server_repo))
+    plan = _tools()["rrt_release_plan"](ctx, tag=tag)
+    assert isinstance(plan, ReleasePlanResponse)
+    argv = ["plan", *([] if tag is None else [f"--tag={tag}"])]
+    assert plan.model_dump(mode="json") == _cli_json(capsys, *argv)
+
+
+def test_plan_parameters_reach_the_shared_function(server_repo: Path) -> None:
+    ctx = _ctx(server_repo, config=load_or_autodetect_config(server_repo))
+    tool = _tools()["rrt_release_plan"]
+    assert not tool(ctx, tag="v1.1.0-rc.1").mcp_registry_publish
+    assert tool(ctx, tag="v1.1.0-rc.1", mcp_prereleases=True).mcp_registry_publish
+    assert "version files" in tool(ctx, tag="v1.1.0", strict=True).error
+    assert "Unknown version group" in tool(ctx, group="nope").error
+
+
+def test_verify_dist_is_the_same_object_as_the_cli(
+    server_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    image = [{"Config": {"Labels": {"org.opencontainers.image.version": "1.0.0"}}}]
+    (server_repo / "image.json").write_text(json.dumps(image), encoding="utf-8")
+    ctx = _ctx(server_repo, config=load_or_autodetect_config(server_repo))
+    tool = _tools()["rrt_verify_dist"]
+    checked = tool(ctx)
+    assert isinstance(checked, VerifyDistResponse)
+    assert checked.ok
+    assert checked.model_dump(mode="json") == _cli_json(capsys, "verify-dist")
+    both = tool(ctx, directory="dist", tag="v1.1.0", group="default", image_config="image.json")
+    assert [item.status for item in both.artifacts] == ["mismatch", "mismatch"]
+    argv = ("verify-dist", "dist", "--tag=v1.1.0", "--image-config=image.json")
+    assert both.model_dump(mode="json") == _cli_json(capsys, *argv)
+
+
+@pytest.mark.parametrize("name", ["directory", "image_config"])
+@pytest.mark.parametrize("path", ["..", "/etc", "dist/../../x"])
+def test_verify_dist_stays_inside_the_repository(server_repo: Path, name: str, path: str) -> None:
+    ctx = _ctx(server_repo, config=load_or_autodetect_config(server_repo))
+    result = _tools()["rrt_verify_dist"](ctx, **{name: path})
+    assert not result.ok
+    assert "outside the repository" in result.error
+
+
+@pytest.mark.parametrize("name", ["rrt_release_plan", "rrt_verify_dist"])
+def test_plan_tools_report_config_problems(tmp_path: Path, name: str) -> None:
+    result = _tools()[name](_ctx(tmp_path, config_error="bad"), tag="v1.0.0")
+    assert (result.ok, result.tag) == (False, "v1.0.0")
+    assert result.error == "Invalid rrt configuration: bad"
+
+
+def test_plan_tools_are_registered_read_only() -> None:
+    server: FastMCP[Any] = FastMCP("test")
+    register(server)
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+    for name, idempotent in (("rrt_release_plan", True), ("rrt_verify_dist", False)):
+        annotations = tools[name].annotations
+        assert annotations is not None
+        assert annotations.read_only_hint is True
+        assert annotations.idempotent_hint is idempotent

@@ -174,6 +174,31 @@ GO_TOOL_RRT_EXAMPLE = dedent(
     """,
 ).strip()
 
+MCP_SERVER_TOOL_RRT_EXAMPLE = dedent(
+    """\
+    [tool.rrt]
+    release_branch = "release/v{version}"
+    version_source = "pyproject.toml"
+
+    [[tool.rrt.version_targets]]
+    path = "pyproject.toml"
+    kind = "pep621"
+
+    [[tool.rrt.version_targets]]
+    path = "server.json"
+    kind = "mcp_server_json"
+    """,
+).strip()
+
+MCPB_TARGET_COMMENT = dedent(
+    """\
+    # Uncomment when the repository builds an .mcpb bundle:
+    # [[tool.rrt.version_targets]]
+    # path = "manifest.json"
+    # kind = "mcpb_manifest"
+    """,
+).strip()
+
 GENERIC_TOOL_RRT_EXAMPLE = dedent(
     """\
     [tool.rrt]
@@ -567,6 +592,19 @@ class ReleaseConfig:
     registry: str | None = None
     package: str | None = None
     watch_workflows: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class McpConfig:
+    """MCP Registry settings under ``[tool.rrt.mcp]``, shared by all version groups.
+
+    Attributes:
+        publish_prereleases: Whether alpha, beta and rc versions go to the MCP
+            Registry. The registry marks the highest SemVer as its latest version, so
+            a published pre-release becomes the version that clients get.
+    """
+
+    publish_prereleases: bool = False
 
 
 @dataclass(frozen=True)
@@ -1376,6 +1414,8 @@ class RrtConfig:
     version_groups: list[VersionGroup]
     default_group_name: str | None = None
     autodetected: bool = False
+    # Why autodetection left a file out; shown in the autodetection notice.
+    autodetect_notes: tuple[str, ...] = ()
     extra_branch_types: tuple[str, ...] = ()
     global_pin_targets: list[PinTarget] = field(default_factory=list)
     publish_targets: dict[str, PublishTarget] = field(default_factory=dict)
@@ -1386,6 +1426,7 @@ class RrtConfig:
     architecture: ArchitectureConfig | None = None
     artifact_protection: ArtifactProtection | None = None
     git: GitConfig = field(default_factory=GitConfig)
+    mcp: McpConfig = field(default_factory=McpConfig)
     tree: TreeConfig = field(default_factory=TreeConfig)
     gates: tuple[GateSpec, ...] = ()
     artifact_targets: list[ArtifactTarget] = field(default_factory=list)

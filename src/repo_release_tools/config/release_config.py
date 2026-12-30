@@ -1,11 +1,15 @@
-"""Parsing of ``[tool.rrt.release]``: where a release is published and what drafts it."""
+"""Parsing of ``[tool.rrt.release]`` and ``[tool.rrt.mcp]``.
+
+The first says where a release is published and what drafts it, the second what goes to
+the MCP Registry.
+"""
 
 from __future__ import annotations
 
 from typing import cast
 
 from .git_config import _pattern_tuple, _required_string
-from .model import VALID_UPSTREAM_PROVIDERS, ReleaseConfig
+from .model import VALID_UPSTREAM_PROVIDERS, McpConfig, ReleaseConfig
 
 _LABEL = "tool.rrt.release"
 
@@ -43,3 +47,23 @@ def _load_release_config(raw: object, *, defaults: ReleaseConfig | None = None) 
     return ReleaseConfig(
         registry=cast("str | None", registry), package=package, watch_workflows=workflows
     )
+
+
+def _load_mcp_config(raw: object) -> McpConfig:
+    """Parse an optional ``[tool.rrt.mcp]`` table; absent means the defaults.
+
+    Raises:
+        ValueError: For a wrong type or an unknown key.
+    """
+    if raw is None:
+        return McpConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("tool.rrt.mcp must be a table")
+    table = cast("dict[str, object]", raw)
+    unknown = sorted(set(table) - {"publish_prereleases"})
+    if unknown:
+        raise ValueError(f"tool.rrt.mcp has unknown keys: {', '.join(unknown)}")
+    publish = table.get("publish_prereleases", False)
+    if not isinstance(publish, bool):
+        raise ValueError("tool.rrt.mcp.publish_prereleases must be a boolean")
+    return McpConfig(publish_prereleases=publish)

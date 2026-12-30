@@ -26,10 +26,22 @@ basics are wired correctly:
 - CI config for cross-pipeline artifact fetches, cross-checked against
   `[tool.rrt.artifact_protection]` — see [Artifact protection](#artifact-protection)
   below
+- the files that ship a release, when a version group has more than one version
+  target or an MCP Registry `server.json` (see [Distribution](#distribution))
 
 The checks are intentionally light-touch: they verify presence, readability,
 and whether the file appears to reference repo-release-tools policy checks.
 They do **not** replace the deeper feature validators.
+
+## Distribution
+
+One release names its version in several files. This check fails when they disagree.
+It compares the version targets of each group, the fields of `server.json`, and the
+server name label in the Dockerfile. `rrt release check` runs the same comparison and
+describes the rules.
+
+The check is absent when there is nothing to compare. A health lock from an older rrt
+does not know it. `rrt doctor --check` then reports it only if it finds a problem.
 
 ## Artifact protection
 
@@ -214,6 +226,7 @@ overall status at the end.
 - missing optional integration surfaces are warnings when no equivalent surface is active
 - surfaces that exist but do not appear to reference repo-release-tools are warnings
 - readable, recognized surfaces are reported as OK
+- shipped files that disagree about the version are errors
 - undeclared cross-pipeline artifact fetches are errors; stale `consumed`
   entries are warnings (see [Artifact protection](#artifact-protection))
 
