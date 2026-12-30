@@ -16,6 +16,21 @@ deletes anything.
 A check that gets no answer is `skipped` with its reason. It is never shown as
 passed. The command exits 1 when a check fails, and 0 otherwise.
 
+After the checks, the command lists the jobs that the release starts. It reads
+`.github/workflows` in the working tree and assumes two events: a push of the release
+tag, and a published GitHub release for it.
+
+| Status | Meaning |
+|---|---|
+| `starts` | The job runs. |
+| `conditional` | The job runs only if the condition shown holds. Conditions are not evaluated. |
+| `unknown` | The workflow or job could not be read. It may run. |
+
+Each job shows its effect: `package upload`, `image push`, `github release`,
+`docs deploy` or `other`. A package upload is marked as one that cannot be undone.
+The effect is `unknown` when the steps are not visible, as in a workflow of another
+repository. The list never changes the exit code.
+
 The GitHub checks read a token from `GITHUB_TOKEN` or `GH_TOKEN`. Without one they
 are skipped, and the other checks still run.
 
@@ -43,6 +58,14 @@ watch_workflows = ["release-drafter.yml"]
   hosts, GitHub Enterprise included, skip the GitHub checks.
 - The `workflow` check reads the last five completed runs. Skipped and neutral
   runs do not count, and an old failure behind a success is fine.
+- The job list is a best effort. rrt has no YAML parser and reads only the common
+  forms. A workflow with an anchor, or with a list over several lines in its
+  triggers, is listed as `unknown`. It is never left out.
+- `other` means that no known upload or deploy step was found. rrt does not look
+  inside scripts, Makefiles or local actions.
+- GitHub starts no workflow for a tag or release that another workflow made with
+  its `GITHUB_TOKEN`. The list does not know who makes them.
+- A workflow that a job starts through `workflow_dispatch` is not listed.
 
 ## Related docs
 
@@ -60,6 +83,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from itertools import takewhile
+from pathlib import Path
 from typing import Literal
 
 from repo_release_tools.commands.release_verify import (
@@ -72,8 +96,10 @@ from repo_release_tools.config import RrtConfig, VersionGroup
 from repo_release_tools.sync._http import FetchError
 from repo_release_tools.sync.github import GitHubClient, parse_github_repo, read_github_token
 from repo_release_tools.sync.matching import same_version
+from repo_release_tools.tools.workflow_triggers import WORKFLOW_DIR, ReleaseJob, release_jobs
 from repo_release_tools.ui import VerbosePrinter
 from repo_release_tools.version.render import render_pep440, render_semver
+from repo_release_tools.version.semver import Version
 from repo_release_tools.workflow import git
 
 PREFLIGHT_EPILOG = (
@@ -114,6 +140,7 @@ class ReleasePreflightResult:
         group: Version group, once resolved.
         version: Version the checks are about.
         checks: Every check in display order.
+        jobs: Jobs that the release starts or may start; they never change ``ok``.
         error: Why no check ran at all.
     """
 
@@ -121,6 +148,7 @@ class ReleasePreflightResult:
     group: str | None = None
     version: str | None = None
     checks: tuple[PreflightCheck, ...] = ()
+    jobs: tuple[ReleaseJob, ...] = ()
     error: str | None = None
 
 
@@ -266,6 +294,42 @@ def _check_registry(config: RrtConfig, group: VersionGroup, version: str) -> Pre
     return PreflightCheck("registry", statuses.get(found.status, "skipped"), found.message)
 
 
+def _read_workflow_files(root: Path) -> dict[str, str | None]:
+    """Return the text of each workflow file by its path from the repository root.
+
+    ``None`` stands for a file, or the whole folder, that exists but cannot be read.
+    """
+    folder = root / WORKFLOW_DIR
+    try:
+        paths = sorted(path for path in folder.iterdir() if path.suffix in (".yml", ".yaml"))
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except OSError:
+        return {WORKFLOW_DIR: None}
+    files: dict[str, str | None] = {}
+    for path in paths:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            text = None
+        files[f"{WORKFLOW_DIR}/{path.name}"] = text
+    return files
+
+
+def _started_jobs(config: RrtConfig, group: VersionGroup, version: str) -> tuple[ReleaseJob, ...]:
+    """List the jobs that the tag and the published release of *version* start (P5).
+
+    The workflows belong to the git repository, which can be larger than the folder
+    that holds the rrt configuration.
+    """
+    prerelease: bool | None = None
+    with suppress(ValueError):  # a calendar version may have a form that Version rejects
+        prerelease = Version.parse(version).is_pre_release()
+    tag = group.tag_prefix.replace("{group}", group.name) + version
+    root = git.repository_root(config.root) or config.root
+    return release_jobs(_read_workflow_files(root), tag, prerelease=prerelease)
+
+
 def run_preflight(
     config: RrtConfig,
     *,
@@ -283,7 +347,7 @@ def run_preflight(
             when ``None``.
 
     Returns:
-        The checks, or ``error`` without any check for wrong input.
+        The checks and the jobs that will start, or only ``error`` for wrong input.
     """
     try:
         resolved = config.resolve_group(group)
@@ -303,6 +367,7 @@ def run_preflight(
         group=resolved.name,
         version=planned,
         checks=checks,
+        jobs=_started_jobs(config, resolved, planned),
     )
 
 
@@ -321,6 +386,26 @@ class ReleasePreflightOptions:
         return cls(version=args.version, group=args.group, json=args.json, verbose=args.verbose)
 
 
+def _render_jobs(jobs: Sequence[ReleaseJob], p: VerbosePrinter) -> None:
+    """Print the jobs a release starts, one line each, with the condition below it."""
+    p.section("Publishing will start")
+    width = max((len(job.effect) for job in jobs), default=0)
+    for job in jobs:
+        where = job.workflow if job.job is None else f"{job.workflow}, job {job.job}"
+        note = "  cannot be undone" if job.irreversible else ""
+        text = f"{job.effect:<{width}}  {where}{note}"
+        if job.status == "unknown":
+            p.warn(f"{text}  unknown, it may start")
+        else:
+            p.line(text)
+        if job.condition is not None:
+            label = "reason" if job.status == "unknown" else "condition"
+            p.line(f"{label}: {job.condition}", indent=4)
+    if not jobs:
+        p.line(f"No file in {WORKFLOW_DIR} reacts to the tag or the release.")
+    p.line("Best effort for a pushed tag and a published release. Conditions are not evaluated.")
+
+
 def _render(result: ReleasePreflightResult, p: VerbosePrinter) -> None:
     """Print one line per check and a closing summary; failures are summed up on stderr."""
     p.section(f"Release {result.version}")
@@ -335,6 +420,7 @@ def _render(result: ReleasePreflightResult, p: VerbosePrinter) -> None:
                 p.line(text, ok=False)
             case _:
                 p.obsolete(f"{check.name:<10}skipped: {check.message}")
+    _render_jobs(result.jobs, p)
     p.blank_line()
     counts = {
         status: sum(check.status == status for check in result.checks)
@@ -380,7 +466,8 @@ def register_subcommand(
         help="Look for blockers before a release is published.",
         description=(
             "Compare the version with the newest draft release, look for a leftover release "
-            "branch, check the watched workflows and ask the package registry. Read-only. "
+            "branch, check the watched workflows and ask the package registry. Then list "
+            "the workflow jobs that the release starts, as a best effort. Read-only. "
             "A check without an answer is reported as skipped, never as passed."
         ),
         epilog=PREFLIGHT_EPILOG,

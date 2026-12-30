@@ -307,7 +307,8 @@ exits 0 when the version is on the registry and 1 when it is not, or when the
 configuration or a flag is wrong. It exits 3 when the registry gave no usable
 answer. A release workflow can then tell a failed upload from an outage. 2 stays
 reserved for argparse. `rrt release preflight` keeps the 0 or 1 convention: a
-failed check exits 1, a warning or a skipped check does not.
+failed check exits 1, a warning or a skipped check does not. Its `jobs` list, the
+workflow jobs that a release starts, never changes the exit code or `ok`.
 
 `rrt release plan` and `rrt release verify-dist` keep the 0 or 1 convention too. A dev
 version that publishes nothing is a valid plan and exits 0. An unknown version form

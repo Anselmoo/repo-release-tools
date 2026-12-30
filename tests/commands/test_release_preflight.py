@@ -315,6 +315,136 @@ def test_registry_without_a_package_is_skipped(tmp_path: Path, world: World) -> 
     assert "[tool.rrt.release].package" in found[1]
 
 
+# -- jobs that will start (P5) ------------------------------------------------
+
+
+_PUBLISH = """\
+on:
+  push:
+    tags: ["v*.*.*", "!v*rc*"]
+jobs:
+  upload:
+    name: Upload
+    if: github.repository == 'o/r'
+    steps:
+      - uses: pypa/gh-action-pypi-publish@release/v1
+  note:
+    steps: []
+"""
+
+
+def _workflow(root: Path, name: str, text: str = _PUBLISH) -> Path:
+    path = root / ".github" / "workflows" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(("version", "started"), [("1.4.0", ["upload", "note"]), ("1.4.0rc1", [])])
+def test_jobs_of_the_planned_tag(
+    tmp_path: Path, world: World, version: str, started: list[str]
+) -> None:
+    config = _repo(tmp_path)
+    _workflow(tmp_path, "publish.yml")
+    _workflow(tmp_path, "README.md", "not a workflow")
+    result = run_preflight(config, version=version, environ=_ENV)
+    assert [job.job for job in result.jobs] == started
+
+
+@pytest.mark.parametrize(
+    ("version", "status"),
+    [
+        ("1.4.0", "starts"),
+        ("1.4.0.post1", "starts"),
+        ("1.4.0rc1", "conditional"),
+        ("1.4.0.dev1", "conditional"),
+        ("2026.05.15", "conditional"),
+    ],
+)
+def test_released_depends_on_the_version(
+    tmp_path: Path, world: World, version: str, status: str
+) -> None:
+    config = _repo(tmp_path, version=version)
+    text = "on:\n  release:\n    types: [released]\njobs:\n  a: {runs-on: x}\n"
+    _workflow(tmp_path, "release.yaml", text)
+    assert [job.status for job in run_preflight(config, environ=_ENV).jobs] == [status]
+
+
+def test_jobs_use_the_tag_prefix_of_the_group(tmp_path: Path, world: World) -> None:
+    config = _repo(tmp_path, head='tag_prefix = "{group}-v"\n')
+    text = "on: {push: {tags: ['default-v1.4.0']}}\njobs:\n  a: {runs-on: x}\n"
+    _workflow(tmp_path, "a.yml", text)
+    assert [job.status for job in run_preflight(config, environ=_ENV).jobs] == ["starts"]
+
+
+def test_workflows_are_read_from_the_repository_root(
+    tmp_path: Path, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = tmp_path / "package"
+    package.mkdir()
+    config = _repo(package)
+    _workflow(tmp_path, "publish.yml")
+    monkeypatch.setattr(release_preflight.git, "repository_root", lambda cwd: tmp_path)
+    assert len(run_preflight(config, environ=_ENV).jobs) == 2
+
+
+def test_workflow_files_that_cannot_be_read_are_unknown(
+    tmp_path: Path, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _repo(tmp_path)
+    _workflow(tmp_path, "latin.yml").write_bytes(b"name: \xe4\n")
+    (tmp_path / ".github" / "workflows" / "folder.yml").mkdir()
+    jobs = run_preflight(config, environ=_ENV).jobs
+    assert [(job.workflow, job.status) for job in jobs] == [
+        ("folder.yml", "unknown"),
+        ("latin.yml", "unknown"),
+    ]
+
+    def refuse(self: Path) -> None:
+        raise PermissionError(self)
+
+    monkeypatch.setattr(Path, "iterdir", refuse)
+    (job,) = run_preflight(config, environ=_ENV).jobs
+    assert (job.workflow, job.job, job.status) == (".github/workflows", None, "unknown")
+
+
+def test_cli_shows_the_jobs_and_ignores_them_for_the_exit_code(
+    tmp_path: Path,
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert _run(["release", "preflight"]) == 0
+    assert "No file in .github/workflows reacts" in capsys.readouterr().out
+
+    _workflow(tmp_path, "publish.yml")
+    _workflow(tmp_path, "zz.yml", "on: *events\n")
+    assert _run(["release", "preflight"]) == 0
+    out = capsys.readouterr().out
+    assert "Publishing will start" in out
+    assert "package upload  publish.yml, job upload  cannot be undone" in out
+    assert "condition: github.repository == 'o/r'" in out
+    assert "other           publish.yml, job note\n" in out
+    assert "unknown         zz.yml  unknown, it may start" in out
+    assert "reason: cannot read the value '*events'" in out
+    assert "Best effort" in out
+
+    assert _run(["release", "preflight", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["jobs"][0] == {
+        "workflow": "publish.yml",
+        "job": "upload",
+        "name": "Upload",
+        "effect": "package upload",
+        "irreversible": True,
+        "condition": "github.repository == 'o/r'",
+        "status": "conditional",
+    }
+    assert data["jobs"][2]["job"] is None
+
+
 # -- input errors and command line --------------------------------------------
 
 
@@ -331,6 +461,7 @@ def test_input_errors_run_no_check(
     result = run_preflight(_repo(tmp_path), environ=_ENV, **kwargs)
     assert not result.ok
     assert result.checks == ()
+    assert result.jobs == ()
     assert message in (result.error or "")
     assert world.calls == []
 
@@ -373,7 +504,7 @@ def test_cli_exit_codes(
     assert _run([*argv, "--json"]) == 1
     out, err = capsys.readouterr()
     data = json.loads(out)
-    assert set(data) == {"ok", "group", "version", "checks", "error"}
+    assert set(data) == {"ok", "group", "version", "checks", "jobs", "error"}
     assert set(data["checks"][0]) == {"name", "status", "message"}
     assert err == ""
 
