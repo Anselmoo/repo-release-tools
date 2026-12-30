@@ -26,6 +26,9 @@ rrt release verify-dist
 # Release workflow: compare with the tag
 rrt release verify-dist dist --tag "$GITHUB_REF_NAME"
 
+# Fail when the wheel or the sdist was not built at all
+rrt release verify-dist --require wheel --require sdist
+
 # Check the label of a built image
 docker inspect my-image:ci > image.json
 rrt release verify-dist --tag "$GITHUB_REF_NAME" --image-config image.json
@@ -35,6 +38,7 @@ rrt release verify-dist --tag "$GITHUB_REF_NAME" --image-config image.json
 
 - Only the files directly in the directory are read, not those in subdirectories.
 - Two spellings of one version are equal, so `1.2.0rc1` passes for `1.2.0-rc.1`.
+- A missing file is no error unless `--require` names its kind.
 - Every `*.tar.gz` counts as a Python sdist. One without `PKG-INFO` is an error.
 - With `--image-config` and no directory argument, a missing `dist` is fine.
 - The package name is not compared, only the version.
@@ -54,7 +58,7 @@ import sys
 import tarfile
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from email.parser import HeaderParser
 from pathlib import Path
@@ -70,11 +74,15 @@ from repo_release_tools.version.render import render_oci_tag, render_pep440, ren
 VERIFY_DIST_EPILOG = (
     "  $ rrt release verify-dist\n"
     '  $ rrt release verify-dist dist --tag "$GITHUB_REF_NAME"\n'
+    "  $ rrt release verify-dist --require wheel --require sdist\n"
     "  $ rrt release verify-dist --image-config image.json --json"
 )
 
 DEFAULT_DIST = "dist"
 IMAGE_VERSION_LABEL = "org.opencontainers.image.version"
+
+REQUIRABLE_KINDS = ("wheel", "sdist", "mcpb")
+"""Kinds of files that ``--require`` accepts."""
 
 MAX_METADATA_BYTES = 8 * 1024 * 1024
 MAX_SDIST_BYTES = 1024 * 1024 * 1024
@@ -361,6 +369,7 @@ def verify_dist(
     image_config: str | None = None,
     tag: str | None = None,
     group: str | None = None,
+    require: Sequence[str] = (),
     confine: bool = False,
 ) -> VerifyDistResult:
     """Compare built files with the release plan; shared by the CLI and ``rrt_verify_dist``.
@@ -372,6 +381,7 @@ def verify_dist(
         image_config: JSON file with the config of a built image.
         tag: Release tag; the tag of the group's current version when ``None``.
         group: Version group name; the default group when ``None``.
+        require: Kinds from :data:`REQUIRABLE_KINDS` that the directory has to hold.
         confine: Refuse every path outside *base*, also through a link.
 
     Returns:
@@ -415,6 +425,10 @@ def verify_dist(
     checked = [item for item in artifacts if item.status != "not-checked"]
     if not checked:
         return result(artifacts, f"{shown} holds no wheel, sdist or .mcpb bundle")
+    present = {item.kind for item in artifacts}
+    absent = [kind for kind in dict.fromkeys(require) if kind not in present]
+    if absent:
+        return result(artifacts, f"{shown} holds no {' and no '.join(absent)}")
     return result(artifacts, ok=all(item.status == "ok" for item in checked))
 
 
@@ -426,6 +440,7 @@ class VerifyDistOptions:
     tag: str | None
     group: str | None
     image_config: str | None
+    require: tuple[str, ...]
     json: bool
     verbose: int
 
@@ -437,6 +452,7 @@ class VerifyDistOptions:
             tag=args.tag,
             group=args.group,
             image_config=args.image_config,
+            require=tuple(args.require or ()),
             json=args.json,
             verbose=args.verbose,
         )
@@ -481,6 +497,7 @@ def cmd_release_verify_dist(args: argparse.Namespace) -> int:
             image_config=opts.image_config,
             tag=opts.tag,
             group=opts.group,
+            require=opts.require,
         )
     if opts.json:
         sys.stdout.write(json.dumps(asdict(result), indent=2) + "\n")
@@ -523,6 +540,13 @@ def register_subcommand(
         default=None,
         metavar="NAME",
         help="Version group name (default: the default group).",
+    )
+    parser.add_argument(
+        "--require",
+        action="append",
+        default=None,
+        choices=REQUIRABLE_KINDS,
+        help="Fail unless DIR holds a file of this kind. Repeatable.",
     )
     parser.add_argument(
         "--image-config",

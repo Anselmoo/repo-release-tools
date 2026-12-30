@@ -26,6 +26,7 @@ rrt ci-version compute
 rrt ci-version compute --base 1.2.3 --ref refs/heads/main --run-id 42 --run-attempt 3
 rrt ci-version apply 1.2.3.dev42 --group backend --dry-run
 rrt ci-version sync --dry-run
+rrt ci-version compute --dev-number commit-time
 ```
 
 ## Caveats
@@ -35,6 +36,12 @@ Version rules are fixed and not user-configurable. Tag builds
 on ``refs/heads/main`` produce a PEP 440 dev release using
 ``{base}.dev{GITHUB_RUN_ID}{GITHUB_RUN_ATTEMPT:02d}``. Any other ref returns
 the configured base version unchanged.
+
+``--dev-number commit-time`` counts by the commit time instead, as in
+``1.2.0.dev20261230165940`` (UTC). A new run for the same commit then gives the
+same version, on every CI system. Commits of the same second share a number, and
+a rebased or cherry-picked commit gets a new one. Choose one way and keep it,
+because the two kinds of number do not sort by age among each other.
 
 Only ``pep440`` and ``semver_pre`` target formats are supported. Converting to
 ``semver_pre`` only works for versions ending in ``.dev<digits>``; other
@@ -52,6 +59,7 @@ selected group, or it exits with an error and writes nothing.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import os
 import sys
 from dataclasses import dataclass
@@ -84,6 +92,7 @@ from repo_release_tools.version.targets import (
     render_version_updates,
     replace_version_in_file,
 )
+from repo_release_tools.workflow import git
 
 # ---------------------------------------------------------------------------
 # GitHub Actions context
@@ -110,11 +119,26 @@ class GitHubContext:
         )
 
 
-def compute_published_version(base_version: str, context: GitHubContext) -> str:
+def read_commit_time(root: Path) -> str:
+    """Return the committer time of ``HEAD`` as ``YYYYMMDDHHMMSS`` in UTC.
+
+    Raises:
+        ValueError: When git cannot tell.
+    """
+    shown = git.capture(["git", "show", "-s", "--no-show-signature", "--format=%ct", "HEAD"], root)
+    if not shown.isdigit():
+        raise ValueError("Cannot read the time of the current commit.")
+    return dt.datetime.fromtimestamp(int(shown), dt.UTC).strftime("%Y%m%d%H%M%S")
+
+
+def compute_published_version(
+    base_version: str, context: GitHubContext, *, commit_time: str | None = None
+) -> str:
     """Compute the published version for the current GitHub Actions run.
 
     * Tag builds (``refs/tags/v*``): tag name without ``v`` prefix.
     * ``refs/heads/main``: ``{base}.dev{run_id}{attempt:02d}`` (PEP 440).
+      With *commit_time* it is ``{base}.dev{commit_time}``.
     * All other refs: *base_version* unchanged.
     """
     if context.ref.startswith("refs/tags/v"):
@@ -125,6 +149,8 @@ def compute_published_version(base_version: str, context: GitHubContext) -> str:
         tag_version = tag_source.removeprefix("v")
         return tag_version or base_version
 
+    if context.ref == "refs/heads/main" and commit_time is not None:
+        return f"{base_version}.dev{commit_time}"
     if context.ref == "refs/heads/main":
         try:
             attempt = int(context.run_attempt)
@@ -160,6 +186,7 @@ class ComputeOptions:
     ref_name: str | None
     run_id: str | None
     run_attempt: str | None
+    dev_number: str
     dry_run: bool
 
     @classmethod
@@ -185,6 +212,7 @@ class ComputeOptions:
             ref_name=getattr(args, "ref_name", None),
             run_id=getattr(args, "run_id", None),
             run_attempt=getattr(args, "run_attempt", None),
+            dev_number=getattr(args, "dev_number", "run"),
             dry_run=getattr(args, "dry_run", False),
         )
 
@@ -240,6 +268,17 @@ def _context_from_opts(opts: ComputeOptions) -> GitHubContext:
     )
 
 
+def _compute(opts: ComputeOptions, base: str, root: Path) -> str:
+    """Return the version for *base*, numbered as *opts* asks.
+
+    Raises:
+        ValueError: For an unusable run attempt or an unknown commit time.
+    """
+    by_time = opts.dev_number == "commit-time"
+    commit_time = read_commit_time(root) if by_time else None
+    return compute_published_version(base, _context_from_opts(opts), commit_time=commit_time)
+
+
 def _resolve_base(opts: ComputeOptions, root: Path) -> str | None:
     """Return the base version string from ``--base`` or the first version target."""
     if opts.base:
@@ -288,9 +327,8 @@ def cmd_ci_version_compute(args: argparse.Namespace) -> int:
     if base is None:
         return 1
 
-    context = _context_from_opts(opts)
     try:
-        version = compute_published_version(base, context)
+        version = _compute(opts, base, root)
     except ValueError as exc:
         p = VerbosePrinter(verbose=opts.verbose)
         p.line(str(exc), ok=False, stream=sys.stderr)
@@ -410,9 +448,8 @@ def cmd_ci_version_sync(args: argparse.Namespace) -> int:
     if base is None:
         return 1
 
-    context = _context_from_opts(opts)
     try:
-        version = compute_published_version(base, context)
+        version = _compute(opts, base, root)
     except ValueError as exc:
         p = VerbosePrinter(verbose=opts.verbose)
         p.line(str(exc), ok=False, stream=sys.stderr)
@@ -494,6 +531,13 @@ def _add_compute_args(parser: argparse.ArgumentParser) -> None:
         metavar="N",
         dest="run_attempt",
         help="GitHub Actions run-attempt override (default: $GITHUB_RUN_ATTEMPT).",
+    )
+    parser.add_argument(
+        "--dev-number",
+        default="run",
+        choices=("run", "commit-time"),
+        dest="dev_number",
+        help="What numbers a dev version: the CI run (default) or the time of the commit.",
     )
 
 

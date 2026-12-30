@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 from pathlib import Path
 from typing import cast
 
 import pytest
+from repo_fixtures import init_git_repo
 
 from repo_release_tools.commands.ci_version import (
     ComputeOptions,
@@ -1192,3 +1194,26 @@ version = "0.1.0"
 
     assert result == 1
     assert len(clears) == 1  # clear() called exactly once before the early return
+
+
+# ---------------------------------------------------------------------------
+# Unit – --dev-number commit-time
+# ---------------------------------------------------------------------------
+
+
+def test_dev_versions_can_count_by_commit_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    init_git_repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    options = _ns(base="1.2.0", dev_number="commit-time")
+    assert cmd_ci_version_compute(options) == 1
+    assert "Cannot read the time" in capsys.readouterr().err
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-30T18:59:40+02:00")
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "x"], cwd=tmp_path, check=True)
+    assert cmd_ci_version_compute(options) == 0
+    assert capsys.readouterr().out == "1.2.0.dev20261230165940\n"
+    options.ref = "refs/heads/other"
+    assert cmd_ci_version_compute(options) == 0
+    assert capsys.readouterr().out == "1.2.0\n"

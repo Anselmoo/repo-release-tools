@@ -392,3 +392,17 @@ def test_zero_padded_calendar_versions_agree(tmp_path: Path, repo: RrtConfig) ->
     image = _image(tmp_path / "image.json", "2026.5.15")
     result = verify_dist(repo, base=tmp_path, tag="v2026.05.15", image_config=str(image))
     assert {item.status for item in result.artifacts} == {"ok"}
+
+
+def test_a_required_kind_must_be_there(
+    repo: RrtConfig, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _wheel(tmp_path / "dist", "1.1.0rc1")
+    assert verify_dist(repo, base=tmp_path, require=("wheel", "wheel")).ok
+    result = verify_dist(repo, base=tmp_path, require=("wheel", "sdist", "mcpb"))
+    assert (result.ok, result.error) == (False, "dist holds no sdist and no mcpb")
+    args = cli.build_parser().parse_args(["release", "verify-dist", "--require", "sdist"])
+    assert args.handler(args) == 1
+    shown = capsys.readouterr()
+    assert "dist holds no sdist" in shown.err
+    assert "holds 1.1.0rc1" in shown.out

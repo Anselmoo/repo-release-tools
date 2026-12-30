@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Literal
 
 from repo_release_tools.sync._http import FetchError, fetch_json, quote_path_segment
@@ -42,12 +42,14 @@ class RegistryLookup:
         versions: Published versions in the registry's own spelling.
         detail: Why the status is not ``ok``; empty otherwise.
         without_files: Versions that PyPI lists although they hold no file.
+        hashes: For PyPI, version to file name to SHA-256; empty when the index gave none.
     """
 
     status: LookupStatus
     versions: tuple[str, ...] = ()
     detail: str = ""
     without_files: tuple[str, ...] = ()
+    hashes: Mapping[str, Mapping[str, str]] = field(default_factory=dict, compare=False)
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +159,17 @@ _FETCHERS: dict[str, Callable[..., list[str]]] = {
 }
 
 
+def _file_hashes(files: object) -> dict[str, str]:
+    """Return file name to SHA-256 of one PyPI release; empty for a file without one."""
+    found: dict[str, str] = {}
+    for entry in files if isinstance(files, list) else ():
+        name = entry.get("filename") if isinstance(entry, dict) else None
+        if isinstance(name, str):
+            digests = entry.get("digests")
+            found[name] = str(digests.get("sha256") or "") if isinstance(digests, dict) else ""
+    return found
+
+
 def _look_up_pypi(package: str, index: str, *, timeout: int) -> RegistryLookup:
     """Return the versions of *package* on *index*, split by whether they hold a file."""
     releases = fetch_pypi_releases(package, json_url=PYPI_INDEXES[index], timeout=timeout)
@@ -164,6 +177,7 @@ def _look_up_pypi(package: str, index: str, *, timeout: int) -> RegistryLookup:
         "ok",
         tuple(version for version, files in releases.items() if files),
         without_files=tuple(version for version, files in releases.items() if not files),
+        hashes={version: _file_hashes(files) for version, files in releases.items()},
     )
 
 

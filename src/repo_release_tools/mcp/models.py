@@ -409,10 +409,19 @@ class ReleaseCheckResponse(BaseModel):
     error: str | None = None
 
 
+class FileComparisonEntry(BaseModel):
+    """One built file compared with the package index by SHA-256."""
+
+    name: str
+    status: Literal["same", "differs", "missing", "only-on-index"]
+    local: str | None = None
+    published: str | None = None
+
+
 class ReleaseVerifyResponse(BaseModel):
     """Whether one version is on its registry; the ``rrt release verify --json`` object."""
 
-    status: Literal["found", "not-found", "unreachable", "error"]
+    status: Literal["found", "not-found", "mismatch", "unreachable", "error"]
     message: str
     group: str | None = None
     version: str | None = None
@@ -421,6 +430,7 @@ class ReleaseVerifyResponse(BaseModel):
     index_url: str | None = None
     published_as: str | None = None
     listed_without_files: bool = False
+    files: list[FileComparisonEntry] = Field(default_factory=list)
 
 
 class PreflightCheckEntry(BaseModel):

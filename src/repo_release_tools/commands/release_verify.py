@@ -19,6 +19,7 @@ and the package name are resolved in this order:
 |---|---|---|
 | `found` | 0 | The registry lists the version |
 | `not-found` | 1 | The registry answered and does not list it |
+| `mismatch` | 1 | With `--dist`: a file on the index has other content |
 | `error` | 1 | The configuration or a flag is wrong; nothing was asked |
 | `unreachable` | 3 | The registry gave no usable answer |
 
@@ -30,6 +31,9 @@ rrt release verify
 
 # Last job of a release workflow: wait up to five minutes
 rrt release verify --version 1.4.0 --wait 300
+
+# Is every built file on PyPI, with the same SHA-256?
+rrt release verify --dist dist --wait 300
 
 # Look at TestPyPI and print one JSON object
 rrt release verify --index-url testpypi --json
@@ -51,6 +55,10 @@ package = "my-package"
   state decides the exit code. Progress goes to stderr.
 - A package kept off the public registry is never inferred. That means npm
   `private`, Cargo `publish = false` and a `Private ::` classifier.
+- `--dist` compares wheels and `*.tar.gz` files directly in the directory. It works
+  for PyPI and TestPyPI only.
+- A file that is missing on the index gives `not-found`, so `--wait` retries it. A
+  file that is only on the index is listed and does not fail.
 - A yanked release still counts as found, because an exact pin installs it.
 
 ## Related docs
@@ -62,11 +70,12 @@ package = "my-package"
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -86,6 +95,7 @@ from repo_release_tools.version.targets import read_version_string
 VERIFY_EPILOG = (
     "  $ rrt release verify\n"
     "  $ rrt release verify --version 1.4.0 --wait 300\n"
+    "  $ rrt release verify --dist dist\n"
     "  $ rrt release verify --index-url testpypi --json"
 )
 
@@ -101,9 +111,29 @@ REGISTRY_LABELS = {
 FIRST_RETRY_SECONDS = 5
 MAX_RETRY_SECONDS = 30
 
-EXIT_CODES = {"found": 0, "not-found": 1, "error": 1, "unreachable": 3}
+EXIT_CODES = {"found": 0, "not-found": 1, "mismatch": 1, "error": 1, "unreachable": 3}
 
-VerifyStatus = Literal["found", "not-found", "unreachable", "error"]
+VerifyStatus = Literal["found", "not-found", "mismatch", "unreachable", "error"]
+FileStatus = Literal["same", "differs", "missing", "only-on-index"]
+
+_DIST_SUFFIXES = (".whl", ".tar.gz")
+
+
+@dataclass(frozen=True)
+class FileComparison:
+    """One file of a release.
+
+    Attributes:
+        name: File name.
+        status: ``same``, ``differs``, ``missing`` on the index, or ``only-on-index``.
+        local: SHA-256 of the local file.
+        published: SHA-256 that the index states.
+    """
+
+    name: str
+    status: FileStatus
+    local: str | None = None
+    published: str | None = None
 
 
 @dataclass(frozen=True)
@@ -119,7 +149,7 @@ class ReleaseVerifyResult:
     """Outcome of one verification; the ``--json`` object and the MCP result.
 
     Attributes:
-        status: ``found``, ``not-found``, ``unreachable`` or ``error``.
+        status: ``found``, ``not-found``, ``mismatch``, ``unreachable`` or ``error``.
         message: One sentence for people.
         group: Version group, once resolved.
         version: Version that was looked up.
@@ -128,6 +158,7 @@ class ReleaseVerifyResult:
         index_url: ``pypi`` or ``testpypi`` for PyPI, else ``None``.
         published_as: The registry's spelling of the version when it was found.
         listed_without_files: Whether PyPI lists the version but holds no file of it.
+        files: Local files compared with the index, when a directory was given.
     """
 
     status: VerifyStatus
@@ -139,6 +170,7 @@ class ReleaseVerifyResult:
     index_url: str | None = None
     published_as: str | None = None
     listed_without_files: bool = False
+    files: tuple[FileComparison, ...] = ()
 
 
 def load_release_config() -> RrtConfig:
@@ -286,7 +318,64 @@ def _check_index(target: RegistryTarget, index_url: str | None) -> str | None:
     return None
 
 
-def _look_up_once(asked: ReleaseVerifyResult, target: RegistryTarget) -> ReleaseVerifyResult:
+def hash_dist(folder: Path) -> dict[str, str]:
+    """Return the SHA-256 of every wheel and sdist directly in *folder*, by file name.
+
+    Raises:
+        ValueError: When *folder* holds none or cannot be read.
+    """
+    try:
+        hashes: dict[str, str] = {}
+        for path in sorted(folder.iterdir()):
+            if path.name.endswith(_DIST_SUFFIXES) and path.is_file():
+                with path.open("rb") as stream:
+                    hashes[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError as exc:
+        raise ValueError(f"cannot read the built files: {exc}") from exc
+    if not hashes:
+        raise ValueError(f"{folder} holds no wheel or sdist")
+    return hashes
+
+
+def _compare_files(
+    local: Mapping[str, str], published: Mapping[str, str]
+) -> tuple[FileComparison, ...]:
+    """Return one entry per file name, sorted."""
+
+    def compare(name: str) -> FileComparison:
+        here, there = local.get(name), published.get(name)
+        status: FileStatus = "same" if here == there else "differs"
+        if here is None:
+            status = "only-on-index"
+        elif there is None:
+            status = "missing"
+        return FileComparison(name, status, here, there)
+
+    return tuple(compare(name) for name in sorted({*local, *published}))
+
+
+def _judge_files(
+    found: ReleaseVerifyResult, label: str, files: tuple[FileComparison, ...]
+) -> ReleaseVerifyResult:
+    """Return *found* with *files*, no longer as found when one differs or is missing."""
+
+    def named(status: FileStatus) -> str:
+        return ", ".join(file.name for file in files if file.status == status)
+
+    if names := named("differs"):
+        message = f"{found.package} {found.version} on {label} has other content: {names}"
+        return replace(found, status="mismatch", message=message, files=files)
+    if names := named("missing"):
+        message = f"{found.package} {found.version} on {label} lacks: {names}"
+        return replace(found, status="not-found", message=message, files=files)
+    count = sum(file.status == "same" for file in files)
+    message = f"{found.message}, and {count} local file{'s' if count != 1 else ''} match"
+    return replace(found, message=message, files=files)
+
+
+def _look_up_once(
+    asked: ReleaseVerifyResult, target: RegistryTarget, local: Mapping[str, str] | None
+) -> ReleaseVerifyResult:
     """Ask the registry once and return *asked* with its status and message filled in."""
     version = asked.version or ""
     label = REGISTRY_LABELS[asked.index_url or target.registry]
@@ -306,7 +395,10 @@ def _look_up_once(asked: ReleaseVerifyResult, target: RegistryTarget) -> Release
         return replace(asked, status="not-found", message=f"{subject} is not on {label}")
     spelled = "" if match == version else f" as {match}"
     message = f"{subject} is on {label}{spelled}"
-    return replace(asked, status="found", message=message, published_as=match)
+    result = replace(asked, status="found", message=message, published_as=match)
+    if local is None:
+        return result
+    return _judge_files(result, label, _compare_files(local, found.hashes.get(match, {})))
 
 
 def verify_release(
@@ -317,6 +409,7 @@ def verify_release(
     registry: str | None = None,
     package: str | None = None,
     index_url: str | None = None,
+    dist: Path | None = None,
     wait: int = 0,
     clock: Callable[[], float] | None = None,
     sleep: Callable[[float], None] | None = None,
@@ -324,7 +417,7 @@ def verify_release(
 ) -> ReleaseVerifyResult:
     """Look a version up on its registry; shared by the CLI and ``rrt_release_verify``.
 
-    With *wait*, a missing version and an unreachable registry are asked again. The
+    With *wait*, a missing version or file and an unreachable registry are asked again. The
     pause doubles from 5 to at most 30 seconds, and the last try is at the deadline.
 
     Args:
@@ -334,6 +427,7 @@ def verify_release(
         registry: Registry key that overrides the configured one.
         package: Package name that overrides the configured one.
         index_url: ``pypi`` or ``testpypi``; only for PyPI.
+        dist: Directory whose wheels and sdists must be on the index unchanged; only for PyPI.
         wait: Seconds to keep asking; ``0`` asks once.
         clock: Monotonic clock in seconds.
         sleep: Function that pauses for the given seconds.
@@ -353,6 +447,9 @@ def verify_release(
         )
         target = resolve_registry_target(resolved, registry=registry, package=package)
         index = _check_index(target, index_url)
+        if dist is not None and index is None:
+            raise ValueError(f"files can only be compared on pypi, not on {target.registry}")
+        local = hash_dist(dist) if dist is not None else None
     except ValueError as exc:
         return ReleaseVerifyResult(status="error", message=str(exc), group=group, version=version)
 
@@ -368,9 +465,9 @@ def verify_release(
     deadline = clock() + wait
     pause = FIRST_RETRY_SECONDS
     while True:
-        result = _look_up_once(asked, target)
+        result = _look_up_once(asked, target, local)
         remaining = deadline - clock()
-        if result.status == "found" or remaining <= 0:
+        if result.status in ("found", "mismatch") or remaining <= 0:
             return result
         nap = min(pause, remaining)
         on_retry(f"{result.message}; retrying in {nap:.0f}s")
@@ -387,6 +484,7 @@ class ReleaseVerifyOptions:
     registry: str | None
     package: str | None
     index_url: str | None
+    dist: str | None
     wait: int
     json: bool
     verbose: int
@@ -400,6 +498,7 @@ class ReleaseVerifyOptions:
             registry=args.registry,
             package=args.package,
             index_url=args.index_url,
+            dist=args.dist,
             wait=args.wait,
             json=args.json,
             verbose=args.verbose,
@@ -422,6 +521,7 @@ def cmd_release_verify(args: argparse.Namespace) -> int:
             registry=opts.registry,
             package=opts.package,
             index_url=opts.index_url,
+            dist=Path(opts.dist) if opts.dist is not None else None,
             wait=opts.wait,
             on_retry=lambda message: p.action(message, stream=sys.stderr),
         )
@@ -452,7 +552,8 @@ def register_subcommand(
         description=(
             "Ask the package registry whether a version is published. Read-only. "
             "Exits 0 when the version is there, 1 when it is not or the input is wrong, "
-            "and 3 when the registry gives no usable answer."
+            "and 3 when the registry gives no usable answer. With --dist it also compares "
+            "the SHA-256 of the built files with PyPI."
         ),
         epilog=VERIFY_EPILOG,
     )
@@ -485,6 +586,12 @@ def register_subcommand(
         default=None,
         choices=sorted(PYPI_INDEXES),
         help="PyPI index to ask (default: pypi).",
+    )
+    parser.add_argument(
+        "--dist",
+        default=None,
+        metavar="DIR",
+        help="Also compare the wheels and sdists in DIR with the index by SHA-256 (PyPI only).",
     )
     parser.add_argument(
         "--wait",
