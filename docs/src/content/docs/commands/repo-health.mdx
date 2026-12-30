@@ -1928,6 +1928,7 @@ The command is read-only and intentionally deterministic:
 - optional depth limiting for large repositories
 - optional hidden-file inclusion
 - optional directories-only mode
+- optional path filters
 
 ### Ignore behavior
 
@@ -1953,6 +1954,12 @@ local skip list for well-known transient directories (for example `.git`,
 - `--max-depth N` limits recursion depth (unlimited by default)
 - `--dirs-only` suppresses files
 - `--show-hidden` includes dotfiles and dot-directories
+- `--only GLOB` shows the matching paths and the folders that lead to them
+- `--exclude GLOB` leaves the matching paths out
+
+Both filters can be repeated, and `--exclude` wins. A glob is matched against the path
+below the root. `*` stays inside one folder and `**` crosses folders. A matching folder
+stands for everything in it.
 
 ### Failure behavior
 
@@ -2012,6 +2019,7 @@ rrt tree
 rrt tree --format ascii
 rrt tree --format markdown --max-depth 3
 rrt tree --root src/repo_release_tools --dirs-only
+rrt tree --only src --only 'docs/**/*.md' --exclude '**/_*'
 rrt tree --format markdown --inject README.md --anchor project-tree
 rrt tree --format markdown --inject README.md --anchor project-tree --dry-run
 rrt tree --check --strict --json
@@ -2064,6 +2072,10 @@ Valid examples: `project-tree`, `src.layout`, `tree_v2`
     `--dirs-only` leaves symlinks to directories out.
 - A repo with a tracked symlink to a directory and a legacy hash lock shows
     drift once. Run `rrt tree --snapshot` to clear it.
+- `--only` and `--exclude` change what is shown, never what is recorded. They are refused
+    with `--snapshot`, `--check`, `--manifest`, `--compressed` and `--fix-empty-dirs`.
+- A filter sees only what the other options leave. With `--dirs-only`, a glob for files
+    matches nothing.
 - The root itself is not printed as a tree node; output begins with its
     children.
 - Rich formatting is optional and never required for baseline output.
@@ -2163,6 +2175,8 @@ Options
   --max-depth N          Maximum recursion depth (default: unlimited).
   --dirs-only            Show directories only.
   --show-hidden          Include dotfiles and dot-directories.
+  --only GLOB            Show only matching paths, such as 'docs/**/*.md' or 'src'. Repeatable.
+  --exclude GLOB         Leave matching paths out; wins over --only. Repeatable.
   --root PATH            Root directory to render (default: current directory).
   --inject FILE          Markdown file to update in-place. Requires --anchor. The anchored block is replaced; all other content is preserved.
   --anchor ID            Anchor ID to replace inside the --inject file. Place <!-- rrt:auto:start:<ID> --> and <!-- rrt:auto:end:<ID> --> markers in the target file.

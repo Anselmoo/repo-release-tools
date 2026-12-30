@@ -516,3 +516,24 @@ def test_json_survives_text_that_utf8_cannot_encode(
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
     assert _run(["--json", "--github-output", "--tag=v1.0.0\udcff"]) == 1
     assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+@pytest.mark.parametrize(
+    ("head", "tag"),
+    [
+        ('tag_spelling = "pep440"\n', "v0.2.0a2"),
+        ('version_scheme = "pep440"\n', "v0.2.0a2"),
+        ('tag_spelling = "semver"\n', "v0.2.0-alpha.2"),
+    ],
+)
+def test_proposed_tag_follows_the_tag_spelling(tmp_path: Path, head: str, tag: str) -> None:
+    config = _repo(tmp_path, version="0.2.0a2", targets=_PEP621, head=head)
+    assert build_release_plan(config).tag == tag
+    # A tag that was given is reported as it is.
+    assert build_release_plan(config, tag="v0.2.0-alpha.2").tag == "v0.2.0-alpha.2"
+
+
+def test_tag_spelling_is_validated(tmp_path: Path) -> None:
+    for value in ('"dots"', "3"):
+        with pytest.raises(ValueError, match="tag_spelling must be"):
+            _repo(tmp_path, head=f"tag_spelling = {value}\n")

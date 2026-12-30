@@ -1,4 +1,4 @@
-"""One JSON GET shared by the registry and GitHub clients (stdlib only).
+"""One JSON GET shared by the registry, GitHub and GitLab clients (stdlib only).
 
 Every failure becomes a :class:`FetchError`, so callers can tell "the server says
 this does not exist" (HTTP 404) from "no usable answer". Error texts never contain
@@ -9,9 +9,15 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
+
+TOKEN_RE = re.compile(r"[!-~]+")
+"""What an API token may consist of."""
+
+_SCP_URL_RE = re.compile(r"^(?:[^@/:]+@)?(?P<host>[^@/:]+):(?P<path>[^:]+)$")
 
 
 class FetchError(Exception):
@@ -67,3 +73,25 @@ def quote_path_segment(segment: str) -> str:
     if quoted in (".", ".."):
         quoted = quoted.replace(".", "%2E")
     return quoted
+
+
+def split_remote_url(url: str) -> tuple[str, str] | None:
+    """Return host and path of a git remote URL, or ``None`` for a local path or plain HTTP.
+
+    Accepts the https, ssh and scp-like forms, with or without credentials, port and
+    ``.git`` suffix.
+    """
+    text = url.strip()
+    if "://" in text:
+        try:
+            parts = urllib.parse.urlsplit(text)
+        except ValueError:
+            return None
+        if parts.scheme not in ("https", "ssh"):
+            return None
+        host, path = parts.hostname or "", parts.path
+    elif match := _SCP_URL_RE.match(text):
+        host, path = match["host"].lower(), match["path"]
+    else:
+        return None
+    return host, path.strip("/").removesuffix(".git")

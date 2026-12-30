@@ -740,7 +740,7 @@ def test_auto_detect_pep621_project(tmp_path: Path) -> None:
     assert len(config.version_groups) == 1
     group = config.resolve_group()
     assert group.version_targets[0].kind == "pep621"
-    assert group.lock_command == ["uv", "lock", "-U"]
+    assert group.lock_command == ["uv", "lock"]
     assert group.generated_files == [tmp_path / "uv.lock"]
 
 
@@ -3347,6 +3347,9 @@ def test_describe_version_target_package_lock(tmp_path: Path) -> None:
 def test_describe_version_target_mcpb_manifest(tmp_path: Path) -> None:
     target = VersionTarget(path=tmp_path / "manifest.json", kind="mcpb_manifest")
     assert _describe_version_target(target, root=tmp_path) == "manifest.json (version)"
+
+    target = VersionTarget(path=tmp_path / "CITATION.cff", kind="citation_cff")
+    assert _describe_version_target(target, root=tmp_path) == "CITATION.cff (version and date)"
 
 
 def test_schema_lists_every_target_kind() -> None:

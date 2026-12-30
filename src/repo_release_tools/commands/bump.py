@@ -147,6 +147,7 @@ import argparse
 import contextlib
 import dataclasses
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -200,6 +201,7 @@ from repo_release_tools.ui import (
     spinner_lines,
 )
 from repo_release_tools.version.calver import CALVER_SCHEMES, CalVersion
+from repo_release_tools.version.render import render_pep440
 from repo_release_tools.version.scheme import VERSION_SCHEMES
 from repo_release_tools.version.semver import PRE_RELEASE_CHANNELS, PRERELEASE_BASES, Version
 from repo_release_tools.version.targets import (
@@ -246,7 +248,7 @@ class BumpTarget:
     """A resolved version group and the version to bump it to."""
 
     group: VersionGroup
-    current: Version | CalVersion
+    current: Version | CalVersion | str
     new: Version | CalVersion | str
 
 
@@ -315,7 +317,35 @@ def resolve_bump_target(config: RrtConfig, opts: Options) -> BumpTarget:
             f"not newer than {current}. Pass --force to bump anyway."
         )
 
+    if (opts.version_scheme or group.version_scheme) == "pep440":
+        try:
+            return BumpTarget(group, spell_pep440(current), spell_pep440(new))
+        except RuntimeError as exc:
+            raise BumpResolutionError(str(exc)) from exc
     return BumpTarget(group=group, current=current, new=new)
+
+
+def spell_pep440(version: Version | CalVersion | str) -> CalVersion | str:
+    """Return *version* in its PEP 440 spelling; a calendar version stays as it is.
+
+    Only for a scheme that was chosen. An inferred ``pep440`` keeps the SemVer spelling in
+    branches and changelogs, as it always was.
+
+    Raises:
+        RuntimeError: When there is no such spelling.
+    """
+    return render_pep440(str(version)) if isinstance(version, Version) else version
+
+
+def spell_for_group(group: VersionGroup, version: Version) -> str:
+    """Return *version* as a bump of *group* writes it.
+
+    A label without a PEP 440 form, such as ``-nightly``, keeps its SemVer spelling.
+    """
+    if group.version_scheme == "pep440":
+        with suppress(RuntimeError):
+            return str(spell_pep440(version))
+    return str(version)
 
 
 def try_resolve_bump(config: RrtConfig, opts: Options) -> BumpTarget | str:
@@ -1496,6 +1526,38 @@ kind = "package_lock_json"
 Give the target the same `ci_format` as its `package.json`, if that one has any.
 Otherwise `rrt ci-version apply` changes only one of the two files.
 
+### `lock_command`
+
+With a `pyproject.toml`, a bump runs `uv lock`. That records the new version and leaves
+every dependency at its locked version. Up to 2.1 the default was `uv lock -U`, which also
+upgraded them. To keep that, ask for it:
+
+```toml
+[tool.rrt]
+lock_command = ["uv", "lock", "-U"]
+```
+
+`rrt init` wrote the old command into new configs. Remove the `-U` there by hand.
+
+### Citation files
+
+`citation_cff`, `codemeta_json` and `zenodo_json` change the version and the release date
+together. The date is the day of the bump in UTC. A file without a date field gets none.
+
+| Kind | File | Date field |
+|---|---|---|
+| `citation_cff` | `CITATION.cff` | `date-released` |
+| `codemeta_json` | `codemeta.json` | `dateModified` |
+| `zenodo_json` | `.zenodo.json` | `publication_date` |
+
+```toml
+[[tool.rrt.version_targets]]
+path = "CITATION.cff"
+kind = "citation_cff"
+```
+
+The version must already be there. Dates below `preferred-citation` stay as they are.
+
 ### `pin_target_missing`
 
 Controls what happens when a `[[tool.rrt.pin_targets]]` entry pattern
@@ -1634,6 +1696,11 @@ name = "web"
 version_scheme = "semver"   # this group's own value wins over the global one
 ```
 
+With `"pep440"` set here or by `--scheme`, a bump writes `1.2.3rc1` everywhere:
+in the version files, the branch, the changelog heading, the commit message and
+the release tag. `package.json` and `Cargo.toml` still get `1.2.3-rc.1`, because
+npm and Cargo accept nothing else. An inferred scheme does not change a spelling.
+
 Any other value, including a different case such as `"SemVer"`, is a config
 error. Override it for one run on either surface, with the same values:
 
@@ -1674,7 +1741,7 @@ changelog_paths = ["sdk/"]
 ```
 
 Each group supports: `release_branch`, `changelog_file`,
-`changelog_workflow`, `tag_prefix`, `prerelease_base`, `version_scheme`,
+`changelog_workflow`, `tag_prefix`, `tag_spelling`, `prerelease_base`, `version_scheme`,
 `changelog_paths`, `lock_command`, `generated_files`, `version_targets`, and
 `pin_targets`.
 
@@ -1694,6 +1761,11 @@ every group's range at whichever tag sorts first overall. A `{group}` token
 in the prefix renders to the group name, so `"{group}-v"` means `sdk-v` here.
 The latest tag is chosen by version precedence: `v1.0.0` outranks
 `v1.0.0-rc.2`, and non-version tags such as `vnext` are ignored.
+
+`tag_spelling` names how a tag spells a pre-release: `"semver"` gives
+`v1.2.0-rc.1` and `"pep440"` gives `v1.2.0rc1`. `rrt tag`, `rrt release plan`
+and `rrt release preflight` follow it. Unset, it is `pep440` for a group with
+`version_scheme = "pep440"`.
 
 `changelog_paths` optionally restricts generated entries to commits touching
 the group's own files, so one group's section cannot pick up another's work.

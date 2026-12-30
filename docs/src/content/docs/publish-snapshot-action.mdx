@@ -4,16 +4,17 @@ title: "publish-snapshot Action"
 
 # publish-snapshot Action
 
-A dedicated composite Action for `rrt git publish-snapshot` — force-pushing a
-single-commit, no-history snapshot of tracked content to a secondary remote
-(e.g. a public downstream mirror of a privately developed repository).
+A dedicated composite Action for `rrt git publish-snapshot`. It publishes a
+snapshot of tracked content to a secondary remote, such as a public downstream
+mirror of a privately developed repository.
 
 ## Overview
 
 Use this Action to refresh a public mirror from a private repository. It
 force-pushes one commit with no history to the remote named by `target`.
-Resolve the remote, branch, message, and excludes from a
-`[tool.rrt.publish_targets.<name>]` config entry.
+The remote, branch, message and path lists come from a
+`[tool.rrt.publish_targets.<name>]` config entry. With `history = "keep"` it adds
+one commit to the mirror instead and keeps what is there.
 
 It is deliberately **not** part of the main `repo-release-tools` Action.
 That action is a set of read-only, idempotent policy checks meant to run on
@@ -23,6 +24,29 @@ its own composite action isolates that risk profile.
 
 A target with `require_approval = true` also needs the approval of a person.
 See the publish-review Action for the setup with a review job.
+
+## Choose what becomes public
+
+```toml
+[tool.rrt.publish_targets.public-preview]
+remote = "https://github.com/acme/mirror"
+include = ["src/", "docs/**/*.md", "README.md", "LICENSE"]
+exclude = ["src/internal/**"]
+history = "keep"
+```
+
+With `include`, a new file stays private until somebody names it. In `include` a
+`*` stays inside one folder and `**` crosses folders. `docs/` means everything
+below that folder. `exclude` still applies on top. Its `*` also crosses folders.
+
+| `history` | What the mirror gets |
+|---|---|
+| `replace` *(default)* | One commit without history, by force-push |
+| `keep` | One new commit on top of its history; refused when the mirror moved |
+
+A `keep` commit names its source in the trailer `Rrt-Source-Commit`. The default
+message is then `Update snapshot`. `rrt git backport-from-target` leaves out every
+commit that `publish-snapshot` made, so it lists only work done on the mirror.
 
 ## Examples
 
@@ -52,7 +76,7 @@ jobs:
 
 | Input | Default | Description |
 |---|---|---|
-| `target` | — (required) | Named `[tool.rrt.publish_targets.<name>]` entry to resolve remote/branch/message/exclude from |
+| `target` | — (required) | Named `[tool.rrt.publish_targets.<name>]` entry with the remote, branch, message, path lists and history mode |
 | `confirm` | `"false"` | Set `"true"` to actually force-push; otherwise this only previews with `--dry-run` |
 | `expect-digest` | `""` | Digest from the publish-review Action; another result now is refused |
 | `github-token` | `${{ github.token }}` | Reads the approvals of the run; needs `actions: read` |
@@ -60,6 +84,10 @@ jobs:
 | `working-directory` | `"."` | Repository path to install and run repo-release-tools from |
 
 ## Caveats
+
+With `history = "keep"`, a file that was public once stays in the history of the
+mirror. Leaving it out later removes it from the newest commit only. The public
+trailer shows the ID of a private commit, which tells nothing about its content.
 
 Force-pushing does not immediately purge old objects on the remote host.
 They can remain fetchable by direct SHA until the host runs garbage

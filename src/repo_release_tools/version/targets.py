@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import tomllib
@@ -110,9 +111,30 @@ _REGEX_KINDS: dict[str, _RegexVersionKind] = {
 
 
 # Kinds stored as a JSON document with a top-level "version".
-_JSON_KINDS = frozenset({"package_json", "package_lock_json", "mcp_server_json", "mcpb_manifest"})
+_JSON_KINDS = frozenset(
+    {
+        "package_json",
+        "package_lock_json",
+        "mcp_server_json",
+        "mcpb_manifest",
+        "codemeta_json",
+        "zenodo_json",
+    }
+)
+# Citation files in JSON -> the field with the date of the version.
+_JSON_DATE_FIELDS = {"codemeta_json": "dateModified", "zenodo_json": "publication_date"}
+# Top-level fields of a CITATION.cff. Nested ones, as in preferred-citation, are indented.
+_CFF_VERSION_RE = re.compile(
+    r"""^(version:[ \t]*)(["']?)([^"'\s#]+)\2(?=[ \t]*(?:#|\r?$))""", re.MULTILINE
+)
+_CFF_DATE_RE = re.compile(
+    r"""^(date-released:[ \t]*)(["']?)\d{4}-\d{2}-\d{2}\2(?=[ \t]*(?:#|\r?$))""", re.MULTILINE
+)
+_YAML_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?", re.ASCII)
 # Of these, the ones whose "version" is always written in its SemVer spelling.
 _SEMVER_KINDS = frozenset({"mcp_server_json", "mcpb_manifest"})
+# Kinds whose tools accept SemVer only, unless ci_format asks for PEP 440.
+_SEMVER_TOOL_KINDS = frozenset({"package_json", "package_lock_json", "cargo_toml"})
 # server.json packages[].registryType -> spelling of that package's version.
 _PACKAGE_RENDERERS: dict[object, Callable[[str], str]] = {
     "pypi": render_pep440,
@@ -162,6 +184,7 @@ def _validate_pep440_target(target: VersionTarget, new_version: str) -> None:
 
 def _compute_updated_content(target: VersionTarget, text: str, new_version: str) -> str:
     """Compute the updated file content for a version target without writing to disk."""
+    new_version = written_version(target, new_version)
     if target.kind == "package_json":
         return replace_package_json_version(text, new_version)
     if target.kind == "package_lock_json":
@@ -170,6 +193,10 @@ def _compute_updated_content(target: VersionTarget, text: str, new_version: str)
         return replace_mcp_server_json_version(text, new_version)
     if target.kind == "mcpb_manifest":
         return replace_mcpb_manifest_version(text, new_version)
+    if target.kind == "citation_cff":
+        return replace_citation_cff_version(text, new_version)
+    if target.kind in _JSON_DATE_FIELDS:
+        return replace_dated_json_version(text, new_version, _JSON_DATE_FIELDS[target.kind])
     if target.kind == "pattern":
         assert target.pattern is not None
         return replace_kind_pattern_version(text, target.pattern, new_version)
@@ -185,9 +212,17 @@ def _compute_updated_content(target: VersionTarget, text: str, new_version: str)
     )
 
 
-def _written_version(target: VersionTarget, new_version: str) -> str:
-    """Return *new_version* as *target* stores it; JSON manifests hold the SemVer spelling."""
-    return render_semver(new_version) if target.kind in _SEMVER_KINDS else new_version
+def written_version(target: VersionTarget, new_version: str) -> str:
+    """Return *new_version* as *target* stores it.
+
+    MCP manifests always hold the SemVer spelling. So do npm and Cargo manifests, because
+    their tools reject ``1.2.0rc1``, unless ``ci_format`` asks for PEP 440.
+    """
+    semver = target.kind in _SEMVER_KINDS or (
+        target.ci_format != "pep440"
+        and (target.kind in _SEMVER_TOOL_KINDS or target.path.name == "Cargo.toml")
+    )
+    return render_semver(new_version) if semver else new_version
 
 
 def _read_text(path: Path) -> str:
@@ -216,7 +251,7 @@ def render_version_updates(
     for target in targets:
         _validate_pep440_target(target, new_version)
         text = read_text(target.path)
-        if parse_version_string(target, text) == _written_version(target, new_version):
+        if parse_version_string(target, text) == written_version(target, new_version):
             raise RuntimeError(f"{target.path} version replacement had no effect")
         updates.append((target.path, text, _compute_updated_content(target, text, new_version)))
     return updates
@@ -259,7 +294,7 @@ def replace_version_in_file(
     if not dry_run:
         path.write_text(updated, encoding="utf-8")
     return VersionWriteEvent(
-        path=path, new_version=_written_version(target, new_version), dry_run=dry_run
+        path=path, new_version=written_version(target, new_version), dry_run=dry_run
     )
 
 
@@ -282,7 +317,7 @@ def replace_all_versions_atomic(
     pending = render_version_updates(targets, new_version)
     events = [
         VersionWriteEvent(
-            path=target.path, new_version=_written_version(target, new_version), dry_run=dry_run
+            path=target.path, new_version=written_version(target, new_version), dry_run=dry_run
         )
         for target in targets
     ]
@@ -395,6 +430,11 @@ def parse_version_string(target: VersionTarget, text: str) -> str:
     """Return the version that *text*, the content of *target*'s file, holds."""
     if target.kind in _JSON_KINDS:
         return _parse_json_version(target.path, text)
+    if target.kind == "citation_cff":
+        m = _CFF_VERSION_RE.search(text)
+        if m is None:
+            raise RuntimeError(f"Could not find a top-level version in {target.path}")
+        return m.group(3)
     if target.kind == "pattern":
         assert target.pattern is not None
         m = search_pattern(text, target.pattern)
@@ -512,6 +552,35 @@ def replace_package_lock_json_version(text: str, new_version: str) -> str:
     root = packages.get("") if isinstance(packages, dict) else None
     if isinstance(root, dict) and "version" in root:
         root["version"] = new_version
+    return _dump_json_like(document, text)
+
+
+def _release_date() -> str:
+    """Return today's date in UTC, as citation files spell it."""
+    return dt.datetime.now(dt.UTC).date().isoformat()
+
+
+def replace_citation_cff_version(text: str, new_version: str) -> str:
+    """Set the top-level ``version`` of a CITATION.cff, and today as its ``date-released``.
+
+    Only a date that is there is changed. A version that YAML would read as a number gets
+    quotes.
+    """
+
+    def version(match: re.Match[str]) -> str:
+        quote = match[2] or ('"' if _YAML_NUMBER_RE.fullmatch(new_version) else "")
+        return f"{match[1]}{quote}{new_version}{quote}"
+
+    text = _CFF_VERSION_RE.sub(version, text, count=1)
+    return _CFF_DATE_RE.sub(rf"\g<1>\g<2>{_release_date()}\g<2>", text, count=1)
+
+
+def replace_dated_json_version(text: str, new_version: str, date_field: str) -> str:
+    """Set the version of a citation file in JSON, and today in *date_field* if it is there."""
+    document, _ = _load_versioned_json(text, "the citation file")
+    document["version"] = new_version
+    if date_field in document:
+        document[date_field] = _release_date()
     return _dump_json_like(document, text)
 
 

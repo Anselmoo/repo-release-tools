@@ -1392,3 +1392,61 @@ def test_cmd_tree_output_replays_warnings(
     # diverted to a file.
     captured = capsys.readouterr().out + capsys.readouterr().err
     assert "Empty directory" in captured or "empty_widget" in captured
+
+
+# -- path filters -------------------------------------------------------------
+
+
+def _shown(tmp_path: Path, capsys: pytest.CaptureFixture[str], *flags: str) -> list[str]:
+    from repo_release_tools import cli
+
+    for name in ("src/a.py", "src/deep/b.py", "docs/a.md", "docs/x/b.md", "README.md"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    out = tmp_path.parent / "tree.txt"
+    argv = ["tree", str(tmp_path), "--format", "flat", "--output", str(out), *flags]
+    args = cli.build_parser().parse_args(argv)
+    assert args.handler(args) == 0, capsys.readouterr().err
+    return out.read_text(encoding="utf-8").split()
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["--only", "*.md"], ["README.md"]),
+        (["--only", "**/*.md"], ["docs/", "docs/x/", "docs/x/b.md", "docs/a.md", "README.md"]),
+        (["--only", "src"], ["src/", "src/deep/", "src/deep/b.py", "src/a.py"]),
+        (["--only", "src/", "--exclude", "src/deep/"], ["src/", "src/a.py"]),
+        (["--exclude", "docs/**", "--exclude", "src"], ["README.md"]),
+        (["--only", "none"], []),
+    ],
+)
+def test_path_filters(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flags: list[str], expected: list[str]
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    assert _shown(root, capsys, *flags) == expected
+
+
+def test_a_filter_keeps_an_empty_directory_it_did_not_empty() -> None:
+    entries: list[tree.TreeEntry] = [("empty", True, []), ("cut", True, None)]
+    assert tree.filter_entries(entries, exclude=("x",)) == entries
+
+
+@pytest.mark.parametrize(
+    "recording", ["snapshot", "check", "manifest", "compressed", "fix_empty_dirs"]
+)
+def test_path_filters_are_refused_where_the_tree_is_recorded(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], recording: str
+) -> None:
+    args = _args(root=str(tmp_path), only=["src"], **{recording: True})
+    assert tree.cmd_tree(args) == 1
+    assert "--only and --exclude" in capsys.readouterr().err
+    assert not (tmp_path / ".rrt").exists()
+
+
+def test_an_invalid_filter_is_reported(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "a").write_text("x", encoding="utf-8")
+    assert tree.cmd_tree(_args(root=str(tmp_path), exclude=["[z-a]"])) == 1
+    assert "invalid path pattern" in capsys.readouterr().err

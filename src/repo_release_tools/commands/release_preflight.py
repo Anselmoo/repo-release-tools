@@ -8,7 +8,7 @@ deletes anything.
 
 | Check | Question | Problem | Needs a token |
 |---|---|---|---|
-| `version` | Does the version file agree with the newest draft release? | `fail` | yes |
+| `version` | Does the version file agree with the next draft or upcoming release? | `fail` | yes |
 | `branch` | Is the `release_branch` name still free on the remote? | `fail` | no |
 | `workflow` | Did the watched workflows succeed on the default branch? | `warn` | yes |
 | `registry` | Is the version still missing on the package registry? | `fail` | no |
@@ -34,6 +34,11 @@ repository. The list never changes the exit code.
 The GitHub checks read a token from `GITHUB_TOKEN` or `GH_TOKEN`. Without one they
 are skipped, and the other checks still run.
 
+A primary remote on GitLab is asked as well. GitLab has no draft releases, so `version`
+looks at upcoming ones, which have a release date in the future. `workflow` looks at the
+latest finished pipelines of the default branch and needs no `watch_workflows`. A public
+project needs no token. Others need `GITLAB_TOKEN` with the scope `read_api`.
+
 ## Examples
 
 ```bash
@@ -54,8 +59,12 @@ watch_workflows = ["release-drafter.yml"]
 - GitHub shows draft releases only to a token with push access. It does not say
   when it hides them, so no visible draft means `skipped`.
 - With `--version`, a version file that holds another version also fails.
-- The token is sent to `https://api.github.com` only, and never printed. Other
-  hosts, GitHub Enterprise included, skip the GitHub checks.
+- A GitHub token is sent to `https://api.github.com` only, and never printed. GitHub
+  Enterprise is not supported.
+- A GitLab token is sent to gitlab.com, to the server in `GITLAB_HOST`, or to the
+  server of the running CI job. Any other host skips these checks.
+- `CI_JOB_TOKEN` can read releases, but GitLab lets it list no pipelines.
+- The job list covers GitHub workflows only, not `.gitlab-ci.yml`.
 - The `workflow` check reads the last five completed runs. Skipped and neutral
   runs do not count, and an old failure behind a success is fine.
 - The job list is a best effort. rrt has no YAML parser and reads only the common
@@ -95,10 +104,11 @@ from repo_release_tools.commands.release_verify import (
 from repo_release_tools.config import RrtConfig, VersionGroup
 from repo_release_tools.sync._http import FetchError
 from repo_release_tools.sync.github import GitHubClient, parse_github_repo, read_github_token
+from repo_release_tools.sync.gitlab import GitLabClient, connect_gitlab
 from repo_release_tools.sync.matching import same_version
 from repo_release_tools.tools.workflow_triggers import WORKFLOW_DIR, ReleaseJob, release_jobs
 from repo_release_tools.ui import VerbosePrinter
-from repo_release_tools.version.render import render_pep440, render_semver
+from repo_release_tools.version.render import render_pep440, render_semver, render_tag_version
 from repo_release_tools.version.semver import Version
 from repo_release_tools.workflow import git
 
@@ -152,7 +162,15 @@ class ReleasePreflightResult:
     error: str | None = None
 
 
-def _connect(config: RrtConfig, environ: Mapping[str, str]) -> GitHubClient | str:
+type Client = GitHubClient | GitLabClient
+
+
+def _forge(client: Client) -> str:
+    """Return the name of the service that *client* asks."""
+    return "GitLab" if isinstance(client, GitLabClient) else "GitHub"
+
+
+def _connect(config: RrtConfig, environ: Mapping[str, str]) -> Client | str:
     """Return a client for the primary remote, or the reason why there is none.
 
     The reason never contains the remote URL, which can hold credentials.
@@ -163,7 +181,8 @@ def _connect(config: RrtConfig, environ: Mapping[str, str]) -> GitHubClient | st
         return f"there is no remote {remote!r}"
     repo = parse_github_repo(url)
     if repo is None:
-        return f"remote {remote!r} is not a github.com repository"
+        gitlab = connect_gitlab(url, environ)
+        return gitlab or f"remote {remote!r} is not a github.com or known GitLab repository"
     token = read_github_token(environ)
     if token is None:
         return "set GITHUB_TOKEN or GH_TOKEN to ask GitHub"
@@ -171,16 +190,18 @@ def _connect(config: RrtConfig, environ: Mapping[str, str]) -> GitHubClient | st
 
 
 def _check_version(
-    config: RrtConfig, group: VersionGroup, current: str, version: str, client: GitHubClient | str
+    config: RrtConfig, group: VersionGroup, current: str, version: str, client: Client | str
 ) -> PreflightCheck:
-    """Compare the version file with *version* and with the newest draft release (P1).
+    """Compare the version file with *version* and with the next release (P1).
+
+    That is the newest draft release on GitHub and the upcoming release on GitLab.
 
     Args:
         config: Loaded rrt configuration.
         group: Version group to check.
         current: Version the primary target holds.
         version: Planned version.
-        client: GitHub client, or the reason why there is none.
+        client: Client of the forge, or the reason why there is none.
     """
 
     def result(status: CheckStatus, message: str) -> PreflightCheck:
@@ -191,20 +212,25 @@ def _check_version(
         return result("fail", f"{path} has {current}, not {version}")
     if isinstance(client, str):
         return result("skipped", client)
+    kind, hint = "draft", "drafts need push access"
     try:
-        tags = client.draft_tags()
+        if isinstance(client, GitLabClient):
+            kind, hint = "upcoming", "GitLab has no drafts"
+            tags = client.upcoming_tags()
+        else:
+            tags = client.draft_tags()
     except FetchError as exc:
-        return result("skipped", f"GitHub gave no answer: {exc}")
+        return result("skipped", f"{_forge(client)} gave no answer: {exc}")
     if not tags:
-        return result("skipped", "no draft release is visible; drafts need push access")
+        return result("skipped", f"no {kind} release is visible; {hint}")
     prefix = group.tag_prefix.replace("{group}", group.name)
     drafts = [tag.removeprefix(prefix) for tag in tags if tag.startswith(prefix)]
     drafted = next((draft for draft in drafts if draft[:1].isdigit()), None)
     if drafted is None:
-        return result("skipped", f"no draft release tag starts with {prefix!r} and a version")
+        return result("skipped", f"no {kind} release tag starts with {prefix!r} and a version")
     if not same_version(current, drafted, ""):
-        return result("fail", f"{path} has {current}, draft release says {drafted}")
-    return result("ok", f"{path} has {current}, as draft release {prefix}{drafted}")
+        return result("fail", f"{path} has {current}, {kind} release says {drafted}")
+    return result("ok", f"{path} has {current}, as {kind} release {prefix}{drafted}")
 
 
 def _spellings(version: str) -> list[str]:
@@ -267,12 +293,24 @@ def _check_workflow(client: GitHubClient, workflow: str, branch: str) -> Preflig
     return PreflightCheck("workflow", status, f"{workflow}: {text}{where}")
 
 
-def _check_workflows(group: VersionGroup, client: GitHubClient | str) -> list[PreflightCheck]:
+def _check_pipelines(client: GitLabClient) -> PreflightCheck:
+    """Check the latest pipelines of the default branch on GitLab (P3)."""
+    try:
+        branch = client.default_branch()
+        status, text = workflow_health(client.pipeline_conclusions(branch))
+    except FetchError as exc:
+        return PreflightCheck("workflow", "skipped", f"GitLab gave no answer: {exc}")
+    return PreflightCheck("workflow", status, f"pipelines on {branch}: {text}")
+
+
+def _check_workflows(group: VersionGroup, client: Client | str) -> list[PreflightCheck]:
     """Check every watched workflow on the default branch (P3)."""
 
     def skipped(message: str) -> list[PreflightCheck]:
         return [PreflightCheck("workflow", "skipped", message)]
 
+    if isinstance(client, GitLabClient):
+        return [_check_pipelines(client)]
     if not group.release.watch_workflows:
         return skipped("[tool.rrt.release].watch_workflows is not set")
     if isinstance(client, str):
@@ -325,7 +363,10 @@ def _started_jobs(config: RrtConfig, group: VersionGroup, version: str) -> tuple
     prerelease: bool | None = None
     with suppress(ValueError):  # a calendar version may have a form that Version rejects
         prerelease = Version.parse(version).is_pre_release()
-    tag = group.tag_prefix.replace("{group}", group.name) + version
+    spelled = version
+    with suppress(RuntimeError):  # a label such as -nightly has no PEP 440 form
+        spelled = render_tag_version(version, group.effective_tag_spelling)
+    tag = group.tag_prefix.replace("{group}", group.name) + spelled
     root = git.repository_root(config.root) or config.root
     return release_jobs(_read_workflow_files(root), tag, prerelease=prerelease)
 

@@ -51,6 +51,21 @@ def render_pep440(version: str) -> str:
         ) from None
 
 
+def render_tag_version(version: str, spelling: str | None) -> str:
+    """Return *version* as a release tag spells it.
+
+    Args:
+        version: Version in any spelling.
+        spelling: ``semver``, ``pep440`` or ``None`` to leave it as it is.
+
+    Raises:
+        RuntimeError: As :func:`render_pep440` does.
+    """
+    if spelling == "pep440":
+        return render_pep440(version)
+    return render_semver(version) if spelling == "semver" else version
+
+
 def render_oci_tag(version: str) -> str:
     """Return *version* as an image tag: its SemVer spelling with ``-`` instead of ``+``.
 

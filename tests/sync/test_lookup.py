@@ -187,3 +187,19 @@ def test_pypi_ignores_trailing_zeros(
 ) -> None:
     """PEP 440 pads the release segment with zeros, so 24.1 and 24.1.0 are one version."""
     assert same_version(wanted, published, provider) is same
+
+
+def test_lookup_pypi_reads_the_hashes(monkeypatch: pytest.MonkeyPatch) -> None:
+    files: list[object] = [
+        {"filename": "a.whl", "digests": {"sha256": "ab"}},
+        {"filename": "b.whl", "digests": {}},
+        {"filename": "c.whl"},
+        {"digests": {"sha256": "cd"}},
+        "broken",
+    ]
+    answer = {"releases": {"1.0.0": files, "2.0.0": {"odd": 1}}}
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen(answer))
+    assert providers.lookup_versions("pkg").hashes == {
+        "1.0.0": {"a.whl": "ab", "b.whl": "", "c.whl": ""},
+        "2.0.0": {},
+    }

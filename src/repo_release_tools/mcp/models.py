@@ -338,9 +338,13 @@ class PublishReviewResult(BaseModel):
     """What a publish would make public, as in `rrt git publish-review --json`."""
 
     target: str
+    kind: str = "snapshot"
+    commit: str | None = None
     digest: str | None = None
     needs_approval: bool = False
     approved: bool = False
+    approved_files: list[str] = Field(default_factory=list)
+    open_files: list[str] = Field(default_factory=list)
     new: list[str] = Field(default_factory=list)
     changed: list[str] = Field(default_factory=list)
     removed: list[str] = Field(default_factory=list)
@@ -361,6 +365,8 @@ class PublishSnapshotResult(BaseModel):
     error: str | None = None
     excluded_paths: tuple[str, ...] = ()
     review: PublishReviewResult | None = None
+    mirror_only_commits: list[str] = Field(default_factory=list)
+    up_to_date: bool = False
 
 
 class EolCheckEntry(BaseModel):
@@ -403,10 +409,19 @@ class ReleaseCheckResponse(BaseModel):
     error: str | None = None
 
 
+class FileComparisonEntry(BaseModel):
+    """One built file compared with the package index by SHA-256."""
+
+    name: str
+    status: Literal["same", "differs", "missing", "only-on-index"]
+    local: str | None = None
+    published: str | None = None
+
+
 class ReleaseVerifyResponse(BaseModel):
     """Whether one version is on its registry; the ``rrt release verify --json`` object."""
 
-    status: Literal["found", "not-found", "unreachable", "error"]
+    status: Literal["found", "not-found", "mismatch", "unreachable", "error"]
     message: str
     group: str | None = None
     version: str | None = None
@@ -415,6 +430,7 @@ class ReleaseVerifyResponse(BaseModel):
     index_url: str | None = None
     published_as: str | None = None
     listed_without_files: bool = False
+    files: list[FileComparisonEntry] = Field(default_factory=list)
 
 
 class PreflightCheckEntry(BaseModel):

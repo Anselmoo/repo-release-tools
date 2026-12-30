@@ -754,3 +754,27 @@ def test_bump_commit_valid_custom_template_works(
 
     subjects = _git_log_subjects(tmp_path)
     assert "rel 0.6.0" in subjects
+
+
+def test_bump_follows_the_pep440_scheme(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A label without a PEP 440 form keeps its SemVer spelling."""
+    from repo_release_tools.commands.bump import spell_for_group
+    from repo_release_tools.config import load_config
+    from repo_release_tools.version.semver import Version
+
+    _init_git(tmp_path)
+    head = '[tool.rrt]\nversion_scheme = "pep440"\n'
+    _write_and_commit_initial(tmp_path, _PYPROJECT_WITH_UPSTREAM.replace("[tool.rrt]\n", head, 1))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sync_cmd, "fetch_versions", lambda *_: ["0.6.0rc1"])
+    options = {"bump": True, "commit": True, "tag": True}
+    assert sync_cmd.cmd_sync(_ns(**options, dry_run=True)) == 0
+    assert "Would tag: v0.6.0rc1" in capsys.readouterr().out
+    assert sync_cmd.cmd_sync(_ns(**options)) == 0
+    assert 'version = "0.6.0rc1"' in (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
+    assert _git_tags(tmp_path) == ["v0.6.0rc1"]
+    assert "0.6.0rc1" in _git_log_subjects(tmp_path)[0]
+    group = load_config(tmp_path).resolve_group()
+    assert spell_for_group(group, Version.parse("1.0.0-nightly.1")) == "1.0.0-nightly.1"

@@ -4,9 +4,11 @@ import argparse
 import pathlib
 
 import pytest
+from publish_fixtures import PublishRepo, isolate, run_git
 
 from repo_release_tools.commands import git_backport
 from repo_release_tools.config.model import PublishTarget, RrtConfig
+from repo_release_tools.publish import service
 
 
 def test_register_adds_git_backport_from_target_parser() -> None:
@@ -92,38 +94,109 @@ def test_backport_rejects_base_ref_starting_with_dash(
     assert "must not start with '-'" in capsys.readouterr().err
 
 
-def test_backport_happy_path_lists_commits_and_prints_next_steps(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def _args(**changes: object) -> argparse.Namespace:
+    values = {"remote": None, "branch": None, "base_ref": None, "dry_run": False, **changes}
+    return argparse.Namespace(target="mirror", **values)
+
+
+@pytest.fixture
+def repo(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> PublishRepo:
+    isolate(tmp_path, monkeypatch)
+    repo = PublishRepo(tmp_path)
+    monkeypatch.chdir(repo.root)
+    return repo
+
+
+def _publish(repo: PublishRepo) -> str | None:
+    return service.publish(repo.root, service.resolve_request(repo.root, target="mirror"))
+
+
+def _clone(repo: PublishRepo) -> pathlib.Path:
+    clone = repo.root.parent / "clone"
+    run_git(repo.root.parent, "clone", "-q", str(repo.mirror), str(clone))
+    run_git(clone, "config", "user.name", "Mia")
+    run_git(clone, "config", "user.email", "mia@example.com")
+    return clone
+
+
+def _mirror_commit(clone: pathlib.Path, name: str, text: str, subject: str) -> str:
+    (clone / name).write_text(text)
+    run_git(clone, "add", "-A")
+    run_git(clone, "commit", "-q", "-m", subject)
+    run_git(clone, "push", "-q", "origin", "HEAD:main")
+    return run_git(clone, "rev-parse", "HEAD")
+
+
+def _pending(capsys: pytest.CaptureFixture[str], **changes: object) -> str:
+    capsys.readouterr()
+    assert git_backport.cmd_backport_from_target(_args(**changes)) == 0
+    return capsys.readouterr().out
+
+
+def test_the_snapshot_commit_itself_is_never_proposed(
+    repo: PublishRepo, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    config = _config_with_demo_target(tmp_path)
-    monkeypatch.setattr(git_backport, "load_or_autodetect_config", lambda root: config)
-    monkeypatch.setattr(git_backport.git, "is_git_repository", lambda root: True)
-    monkeypatch.setattr(git_backport.git, "current_branch", lambda root: "main")
+    assert _publish(repo)
+    out = _pending(capsys)
+    assert "nothing to backport" in out
+    assert "Snapshots, not listed for backport (1)" in out
+    assert "cherry-pick" not in out
 
-    fetch_commands: list[list[str]] = []
-    monkeypatch.setattr(
-        git_backport.git,
-        "run",
-        lambda cmd, cwd, *, dry_run, label: fetch_commands.append(cmd) or "",
-    )
-    monkeypatch.setattr(
-        git_backport.git,
-        "capture",
-        lambda cmd, cwd: "def5678 fix docs\nabc1234 tweak workflow",
-    )
 
-    args = argparse.Namespace(target="demo", remote=None, branch=None, base_ref=None, dry_run=False)
-    monkeypatch.chdir(tmp_path)
-    assert git_backport.cmd_backport_from_target(args) == 0
+def test_commits_after_an_orphan_snapshot_are_listed_oldest_first(
+    repo: PublishRepo, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _publish(repo)
+    clone = _clone(repo)
+    first = _mirror_commit(clone, "a.txt", "a\n", "fix a")
+    second = _mirror_commit(clone, "b.txt", "b\n", "fix b")
+    out = _pending(capsys)
+    assert "Pending commits (2)" in out
+    assert "git checkout -b backport/mirror main" in out
+    pick = next(line for line in out.splitlines() if "cherry-pick" in line).split()
+    assert first.startswith(pick[-2])
+    assert second.startswith(pick[-1])
+    assert "-x" in pick
+    # The printed command works, and what it picked is not proposed again.
+    repo.git("cherry-pick", "-x", *pick[-2:])
+    assert "nothing to backport" in _pending(capsys)
 
-    assert fetch_commands == [["git", "fetch", "mirror", "main"]]
 
-    out = capsys.readouterr().out
-    assert "def5678 fix docs" in out
-    assert "abc1234 tweak workflow" in out
-    assert "git checkout -b backport/demo main" in out
-    # Cherry-pick order must be oldest-first (reversed from git log's newest-first).
-    assert "git cherry-pick abc1234 def5678" in out
+def test_with_kept_history_only_new_work_is_listed(
+    repo: PublishRepo, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo.configure('history = "keep"')
+    repo.commit()
+    _publish(repo)
+    clone = _clone(repo)
+    fix = _mirror_commit(clone, "sub/open.txt", "fixed on the mirror\n", "fix open")
+    # Picked with a conflict, so only the note of `cherry-pick -x` names the commit.
+    repo.commit({"sub/open.txt": "fixed another way\n"})
+    repo.git("commit", "-q", "--amend", "-m", f"fix open\n\n(cherry picked from commit {fix})")
+    _publish(repo)
+    out = _pending(capsys)
+    assert "nothing to backport" in out
+    assert "Snapshots, not listed for backport (2)" in out
+
+
+def test_backport_reports_a_base_that_does_not_exist(
+    repo: PublishRepo, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _publish(repo)
+    assert git_backport.cmd_backport_from_target(_args(base_ref="nowhere")) == 1
+    assert "nowhere" in capsys.readouterr().err
+
+
+def test_backport_uses_the_given_remote_branch_and_base(
+    repo: PublishRepo, capsys: pytest.CaptureFixture[str]
+) -> None:
+    other = PublishRepo.bare(repo.root.parent / "other.git")
+    repo.git("branch", "older")
+    repo.commit({"new.txt": "new\n"})
+    repo.git("push", "-q", str(other), "HEAD:refs/heads/next")
+    out = _pending(capsys, remote=str(other), branch="next", base_ref="older")
+    assert "Pending commits (1)" in out
+    assert "git checkout -b backport/mirror older" in out
 
 
 def test_backport_dry_run_skips_fetch_and_listing(
@@ -151,54 +224,3 @@ def test_backport_dry_run_skips_fetch_and_listing(
     assert git_backport.cmd_backport_from_target(args) == 0
     assert run_calls == [(["git", "fetch", "mirror", "main"], True)]
     assert "[DRY RUN]" in capsys.readouterr().out
-
-
-def test_backport_no_pending_commits_returns_friendly_message(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    config = _config_with_demo_target(tmp_path)
-    monkeypatch.setattr(git_backport, "load_or_autodetect_config", lambda root: config)
-    monkeypatch.setattr(git_backport.git, "is_git_repository", lambda root: True)
-    monkeypatch.setattr(git_backport.git, "current_branch", lambda root: "main")
-    monkeypatch.setattr(git_backport.git, "run", lambda cmd, cwd, *, dry_run, label: "")
-    monkeypatch.setattr(git_backport.git, "capture", lambda cmd, cwd: "")
-
-    args = argparse.Namespace(target="demo", remote=None, branch=None, base_ref=None, dry_run=False)
-    monkeypatch.chdir(tmp_path)
-    assert git_backport.cmd_backport_from_target(args) == 0
-    assert "nothing to backport" in capsys.readouterr().out.lower()
-
-
-def test_backport_remote_branch_base_ref_overrides(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config = _config_with_demo_target(tmp_path)
-    monkeypatch.setattr(git_backport, "load_or_autodetect_config", lambda root: config)
-    monkeypatch.setattr(git_backport.git, "is_git_repository", lambda root: True)
-    monkeypatch.setattr(git_backport.git, "current_branch", lambda root: "main")
-
-    fetch_commands: list[list[str]] = []
-    monkeypatch.setattr(
-        git_backport.git,
-        "run",
-        lambda cmd, cwd, *, dry_run, label: fetch_commands.append(cmd) or "",
-    )
-    log_ranges: list[str] = []
-
-    def _capture(cmd: list[str], cwd: pathlib.Path) -> str:
-        log_ranges.append(cmd[2])
-        return ""
-
-    monkeypatch.setattr(git_backport.git, "capture", _capture)
-
-    args = argparse.Namespace(
-        target="demo",
-        remote="override-remote",
-        branch="override-branch",
-        base_ref="origin/main",
-        dry_run=False,
-    )
-    monkeypatch.chdir(tmp_path)
-    assert git_backport.cmd_backport_from_target(args) == 0
-    assert fetch_commands == [["git", "fetch", "override-remote", "override-branch"]]
-    assert log_ranges == ["origin/main..FETCH_HEAD"]

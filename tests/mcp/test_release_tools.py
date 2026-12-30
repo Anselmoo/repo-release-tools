@@ -217,3 +217,21 @@ def test_plan_tools_are_registered_read_only() -> None:
         assert annotations is not None
         assert annotations.read_only_hint is True
         assert annotations.idempotent_hint is idempotent
+
+
+def test_verify_compares_files_inside_the_repository(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _ctx(repo, config=load_or_autodetect_config(repo))
+    (repo / "dist").mkdir()
+    (repo / "dist" / "demo.whl").write_text("x")
+    monkeypatch.setattr(
+        "repo_release_tools.commands.release_verify.lookup_versions",
+        lambda package, provider, *, index: RegistryLookup(
+            "ok", ("1.0.0",), hashes={"1.0.0": {"demo.whl": "ab"}}
+        ),
+    )
+    result = _tools()["rrt_release_verify"](ctx, dist="dist")
+    assert (result.status, result.files[0].status) == ("mismatch", "differs")
+    outside = _tools()["rrt_release_verify"](ctx, dist="../dist")
+    assert (outside.status, outside.message) == ("error", "../dist is outside the repository")

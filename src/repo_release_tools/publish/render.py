@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import html
 import re
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from importlib import resources
 from string import Template
 from typing import NamedTuple
@@ -130,23 +130,31 @@ def _section(title: str, items: Sequence[str]) -> str:
     return f"<section><h3>{title} ({len(items)})</h3><ul>{''.join(items)}</ul></section>"
 
 
-def _path_items(paths: Iterable[str]) -> list[str]:
+def _approved_note(path: str, approved: Mapping[str, str]) -> str:
+    """Return who approved *path*, or nothing."""
+    return f" (approved by {_text(approved[path])})" if path in approved else ""
+
+
+def _path_items(paths: Iterable[str], approved: Mapping[str, str]) -> list[str]:
     """Return one list item per path."""
-    return [f"<li><code>{_text(path)}</code></li>" for path in paths]
+    return [
+        f"<li><code>{_text(path)}</code>{_approved_note(path, approved)}</li>" for path in paths
+    ]
 
 
-def _decisions_html(review: Review) -> str:
+def _decisions_html(review: Review, approved: Mapping[str, str]) -> str:
     """Return everything a person has to decide, and every exception to it."""
     diffs = {change.path: change.diff for change in (*review.new, *review.changed)}
     new = [
-        f"<li><details open><summary><code>{_text(change.path)}</code></summary>"
+        f"<li><details{'' if change.path in approved else ' open'}><summary>"
+        f"<code>{_text(change.path)}</code>{_approved_note(change.path, approved)}</summary>"
         f"{_diff_html(change)}</details></li>"
         for change in review.new
     ]
     sections = (
         _section("Findings", [_finding_html(f, diffs.get(f.path)) for f in review.findings]),
         _section("New files", new),
-        _section("Not checked", _path_items(review.unchecked)),
+        _section("Not checked", _path_items(review.unchecked, approved)),
         _section(
             "Excepted findings", [_finding_html(f, diffs.get(f.path)) for f in review.excepted]
         ),
@@ -205,7 +213,20 @@ def default_template() -> str:
     return source.read_text(encoding="utf-8")
 
 
-def render_review(review: Review, *, template: str | None) -> str:
+def _status(review: Review, approved: Mapping[str, str]) -> str:
+    """Return the headline of the page."""
+    if not review.needs_approval:
+        return "Nothing to decide"
+    if not approved:
+        return "Approval needed"
+    if approved.keys() == review.pending.keys():
+        return "Approved file by file"
+    return f"Approval needed, {len(approved)} of {len(review.pending)} files approved"
+
+
+def render_review(
+    review: Review, *, template: str | None, approved: Mapping[str, str] | None = None
+) -> str:
     """Return the review page as HTML.
 
     Args:
@@ -213,14 +234,16 @@ def render_review(review: Review, *, template: str | None) -> str:
         template: Text of a :class:`string.Template` with the names of
             :data:`PLACEHOLDERS`; ``None`` for the default. Values are safe in text and
             in quoted attributes, not inside ``<script>`` or ``<style>``.
+        approved: Path to approver for files that were approved one by one.
 
     Raises:
         PublishReviewError: For an unusable *template*.
     """
     page = _checked_template(default_template() if template is None else template)
     spec = review.spec
+    approved = approved or {}
     values = {
-        "status": "Approval needed" if review.needs_approval else "Nothing to decide",
+        "status": _status(review, approved),
         "summary": (
             f"{len(review.new)} new, {len(review.changed)} changed, "
             f"{len(review.removed)} removed, {len(review.unchecked)} not checked, "
@@ -234,7 +257,7 @@ def render_review(review: Review, *, template: str | None) -> str:
         "message": _text(spec.message, keep="\n\t"),
         "identity": _text(spec.identity, keep="\n"),
         "digest": _text(review.digest),
-        "decisions": _decisions_html(review),
+        "decisions": _decisions_html(review, approved),
         "changes": _changes_html(review),
     }
     return page.substitute(values)

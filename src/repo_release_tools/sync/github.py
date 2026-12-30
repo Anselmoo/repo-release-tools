@@ -14,16 +14,20 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
-from repo_release_tools.sync._http import FetchError, fetch_json, quote_path_segment
+from repo_release_tools.sync._http import (
+    TOKEN_RE,
+    FetchError,
+    fetch_json,
+    quote_path_segment,
+    split_remote_url,
+)
 from repo_release_tools.sync.providers import USER_AGENT
 
 GITHUB_API_URL = "https://api.github.com"
 GITHUB_HOST = "github.com"
 TOKEN_VARIABLES = ("GITHUB_TOKEN", "GH_TOKEN")
 
-_SCP_URL_RE = re.compile(r"^(?:[^@/:]+@)?(?P<host>[^@/:]+):(?P<path>[^:]+)$")
 _NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
-_TOKEN_RE = re.compile(r"[!-~]+")
 
 
 def parse_github_repo(url: str) -> tuple[str, str] | None:
@@ -37,20 +41,11 @@ def parse_github_repo(url: str) -> tuple[str, str] | None:
     >>> parse_github_repo("https://gitlab.com/octo/hello") is None
     True
     """
-    text = url.strip()
-    if "://" in text:
-        try:
-            parts = urllib.parse.urlsplit(text)
-        except ValueError:
-            return None
-        if parts.scheme not in ("https", "ssh"):
-            return None
-        host, path = parts.hostname or "", parts.path
-    elif match := _SCP_URL_RE.match(text):
-        host, path = match["host"].lower(), match["path"]
-    else:
+    parts = split_remote_url(url)
+    if parts is None:
         return None
-    names = path.strip("/").removesuffix(".git").split("/")
+    host, path = parts
+    names = path.split("/")
     if host != GITHUB_HOST or len(names) != 2:
         return None
     if any(name in (".", "..") or not _NAME_RE.fullmatch(name) for name in names):
@@ -105,7 +100,7 @@ class GitHubClient:
             FetchError: Without a usable answer, or for a token that is not plain
                 printable ASCII (``http.client`` would echo it in its own error).
         """
-        if not _TOKEN_RE.fullmatch(self.token):
+        if not TOKEN_RE.fullmatch(self.token):
             raise FetchError("the GitHub token contains characters a token cannot have")
         url = f"{GITHUB_API_URL}/repos/{self.owner}/{self.repo}{path}"
         if query:

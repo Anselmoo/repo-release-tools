@@ -647,3 +647,29 @@ def test_workspace_bump_parser_accepts_base_flag() -> None:
     )
     with pytest.raises(SystemExit):
         parser.parse_args(["workspace", "bump", "rc", "--packages", "api", "--base", "bogus"])
+
+
+@pytest.mark.parametrize(
+    ("bump", "code", "text"), [("rc", 0, "1.0.1rc1"), ("2.0.0-nightly.1", 1, "nightly")]
+)
+def test_workspace_bump_follows_the_pep440_scheme(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bump: str,
+    code: int,
+    text: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    config = _make_pkg_config(tmp_path / "api")
+    group = dataclasses.replace(config.version_groups[0], version_scheme="pep440")
+    _patch_configs(
+        monkeypatch, {tmp_path / "api": dataclasses.replace(config, version_groups=[group])}
+    )
+    args = _args(bump=bump, packages="api", no_changelog=True)
+    assert cmd_workspace_bump(args) == code
+    captured = capsys.readouterr()
+    assert text in captured.out + captured.err
+    if code == 0:
+        written = (tmp_path / "api/src/pkg/__init__.py").read_text(encoding="utf-8")
+        assert written == '__version__ = "1.0.1rc1"\n'

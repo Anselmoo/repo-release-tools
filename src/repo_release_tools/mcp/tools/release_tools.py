@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
@@ -94,13 +94,16 @@ def register(mcp: FastMCP) -> None:
         registry: str | None = None,
         package: str | None = None,
         index_url: str | None = None,
+        dist: str | None = None,
     ) -> ReleaseVerifyResponse:
         """Ask the package registry once whether a version is published.
 
         Use after publishing, because a green upload job is no evidence. The version
         defaults to the group's current one; registry and package come from
         [tool.rrt.release] or the primary version target. index_url is "pypi" or
-        "testpypi". Status "unreachable" means no answer, not a missing version.
+        "testpypi". dist names a directory in the repository whose wheels and sdists are
+        compared with PyPI by SHA-256; status "mismatch" means that one has other content.
+        Status "unreachable" means no answer, not a missing version.
         Read-only. Requires network access; it does not wait, so call it again later.
         """
         from repo_release_tools.commands.release_verify import verify_release
@@ -108,6 +111,10 @@ def register(mcp: FastMCP) -> None:
         config = _config_or_problem(ctx)
         if isinstance(config, str):
             return ReleaseVerifyResponse(status="error", message=config)
+        folder = None if dist is None else (config.root / dist).resolve()
+        if folder is not None and not folder.is_relative_to(config.root.resolve()):
+            message = f"{dist} is outside the repository"
+            return ReleaseVerifyResponse(status="error", message=message)
         result = verify_release(
             config,
             version=version,
@@ -115,6 +122,7 @@ def register(mcp: FastMCP) -> None:
             registry=registry,
             package=package,
             index_url=index_url,
+            dist=folder,
         )
         return ReleaseVerifyResponse(**asdict(result))
 
@@ -195,11 +203,13 @@ def register(mcp: FastMCP) -> None:
         tag: str | None = None,
         group: str | None = None,
         image_config: str | None = None,
+        require: list[Literal["wheel", "sdist", "mcpb"]] | None = None,
     ) -> VerifyDistResponse:
         """Read the version inside wheels, sdists and .mcpb bundles and compare it with the release.
 
         Use after a build and before an upload. directory defaults to dist. image_config
-        is a JSON file with the output of `docker inspect`. Paths are relative to the
+        is a JSON file with the output of `docker inspect`. require lists kinds of files
+        that must be there. Paths are relative to the
         repository root and must stay inside it. A "not-checked" file was not compared;
         never report it as correct. Offline and read-only.
         """
@@ -215,6 +225,7 @@ def register(mcp: FastMCP) -> None:
             image_config=image_config,
             tag=tag,
             group=group,
+            require=require or (),
             confine=True,
         )
         return VerifyDistResponse(**asdict(result))

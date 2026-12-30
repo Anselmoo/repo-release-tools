@@ -4730,3 +4730,43 @@ def test_update_changelog_promoted_line_is_unchanged(
     assert capsys.readouterr().out == (
         f"{GLYPHS.bullet.ok} {changelog} updated (promoted [Unreleased] to [1.1.0])\n"
     )
+
+
+@pytest.mark.parametrize(
+    ("line", "flags"),
+    [('version_scheme = "pep440"', []), ("", ["--scheme", "pep440"])],
+)
+def test_pep440_scheme_spells_the_new_version(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], line: str, flags: list[str]
+) -> None:
+    """A chosen pep440 scheme reaches the file, the branch, the changelog and the commit."""
+    init_git_repo(tmp_path)
+    (tmp_path / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n\n- x\n")
+    path = _write_base_pyproject(tmp_path, "0.2.0a2", line + "\nlock_command = []")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "chore: start"], cwd=tmp_path, check=True)
+
+    assert _run_cli(tmp_path, ["bump", "alpha", *flags]) == 0, capsys.readouterr()
+
+    assert 'version = "0.2.0a3"' in path.read_text(encoding="utf-8")
+    assert "## [0.2.0a3]" in (tmp_path / "CHANGELOG.md").read_text(encoding="utf-8")
+    log = subprocess.run(
+        ["git", "log", "-1", "--format=%D %s"], cwd=tmp_path, capture_output=True, text=True
+    ).stdout
+    assert "release/v0.2.0a3" in log
+    assert "0.2.0-alpha" not in log
+
+
+def test_inferred_pep440_keeps_the_semver_spelling(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_base_pyproject(tmp_path, "0.2.0a2", "")
+    assert _run_cli(tmp_path, ["bump", "alpha", "--dry-run"]) == 0
+    assert "0.2.0-alpha.3" in capsys.readouterr().out
+
+
+def test_pep440_scheme_refuses_a_version_without_that_spelling(tmp_path: Path) -> None:
+    _, config = _default_group_config(tmp_path)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "1.0.0"\n')
+    with pytest.raises(BumpResolutionError, match="nightly"):
+        resolve_bump_target(config, _options(bump="2.0.0-nightly.1", version_scheme="pep440"))

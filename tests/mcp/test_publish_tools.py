@@ -236,3 +236,34 @@ def test_outside_a_repository(tmp_path: Path, call: Caller) -> None:
     shutil.rmtree(repo.root / ".git")
     assert "not inside a Git work tree" in str(call.publish(repo, target="mirror").error)
     assert "not inside a Git work tree" in str(call.review(repo).error)
+
+
+# --- kept history, trees and commits -------------------------------------------
+
+
+def test_a_kept_history_grows_and_names_mirror_only_commits(tmp_path: Path, call: Caller) -> None:
+    repo = PublishRepo(tmp_path, gate='history = "keep"')
+    assert call.publish(repo, target="mirror", **PUBLISH).published is True
+    assert call.warnings == []
+    again = call.publish(repo, target="mirror", **PUBLISH)
+    assert (again.published, again.up_to_date, again.error) == (False, True, None)
+    clone = tmp_path / "clone"
+    run_git(tmp_path, "clone", "-q", str(repo.mirror), str(clone))
+    who = ("-c", "user.name=B", "-c", "user.email=b@example.com")
+    run_git(clone, *who, "commit", "-q", "--allow-empty", "-m", "made on the mirror")
+    run_git(clone, "push", "-q", "origin", "main")
+    preview = call.publish(repo, target="mirror")
+    assert [entry.split(" ", 1)[1] for entry in preview.mirror_only_commits] == [
+        "made on the mirror"
+    ]
+
+
+def test_review_of_a_tree_and_of_a_commit(tmp_path: Path, call: Caller) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    commit = repo.commit({"new.txt": "x"})
+    one = call.review(repo, commit=commit)
+    assert (one.kind, one.commit, one.new) == ("commit", commit, ["new.txt"])
+    assert one.open_files == ["new.txt"]
+    tree = call.review(repo, tree="HEAD:sub")
+    assert (tree.kind, tree.new) == ("tree", ["open.txt"])
+    assert "not both" in str(call.review(repo, tree="HEAD", commit="HEAD").error)

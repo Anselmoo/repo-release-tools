@@ -32,7 +32,7 @@ def _review_result(
     :func:`~repo_release_tools.publish.text.visible` here.
     """
     data = review_data(request, decision)
-    for key in ("new", "changed", "removed", "unchecked"):
+    for key in ("new", "changed", "removed", "unchecked", "approved_files", "open_files"):
         data[key] = [visible(path) for path in data[key]]
     for key in ("findings", "excepted"):
         data[key] = [{**finding, "path": visible(finding["path"])} for finding in data[key]]
@@ -57,20 +57,33 @@ def register(mcp: FastMCP) -> None:
         branch: str | None = None,
         message: str | None = None,
         exclude: list[str] | None = None,
+        tree: str | None = None,
+        commit: str | None = None,
     ) -> PublishReviewResult:
         """Compare the snapshot of a publish target with its mirror before publishing.
 
         Lists files that become public for the first time, matches of the target's content
         rules (without the matched text) and files no rule could read. It cannot approve:
         when needs_approval is true and approved is false, ask the user to run
-        `rrt git publish-review <target> --approve HEAD` in their own terminal.
-        Read-only. Requires access to the mirror.
+        `rrt git publish-review <target> --approve HEAD` in their own terminal, where
+        `--file PATH` approves single files. open_files lists what is still undecided.
+
+        ``tree`` reviews a finished tree or commit as it is, without the includes and
+        excludes of the target. ``commit`` reviews what one commit adds to its first
+        parent, without reading the mirror. Read-only. Otherwise requires access to the
+        mirror.
         """
         root: Path = ctx.lifespan_context.get("root", Path.cwd())
         try:
             root = service.repository_top(root)
             request = service.resolve_request(
-                root, target=target, branch=branch, message=message, exclude=exclude or ()
+                root,
+                target=target,
+                branch=branch,
+                message=message,
+                exclude=exclude or (),
+                tree=tree,
+                commit=commit,
             )
             service.check_repository(root, request)
             review = service.review_request(root, request)
@@ -113,6 +126,11 @@ def register(mcp: FastMCP) -> None:
         target requires an approval, only that target name is accepted, never a remote,
         and the push is refused until a person has approved the review. This tool cannot
         approve; see rrt_publish_review.
+
+        A target with ``history = "keep"`` gets one commit on top of its own history
+        instead of a force-push. ``mirror_only_commits`` then lists commits made on the
+        mirror that this publish undoes, and ``up_to_date`` says that nothing was pushed
+        because the mirror holds the content already.
         """
         cwd: Path = ctx.lifespan_context.get("root", Path.cwd())
         dry_run = dry_run or not confirm
@@ -134,24 +152,27 @@ def register(mcp: FastMCP) -> None:
             )
             result.remote, result.branch = request.shown_remote, request.branch
             dirty = service.check_repository(root, request)
-            result.excluded_paths = service.excluded_paths(root, request.exclude)
+            result.excluded_paths = service.excluded_paths(root, request)
             decision = service.decide(
                 root, request, environ=os.environ, expected_digest=expect_digest
             )
             if decision is not None:
                 result.review = _review_result(request, decision)
+            result.mirror_only_commits = [
+                visible(entry) for entry in service.mirror_only_commits(root, request, decision)
+            ]
             await ctx.info(f"Publish target: {result.remote}:{result.branch}")
             if dry_run:
                 if dirty is not None:
                     await ctx.warning(f"A real run would refuse: {dirty}")
                 return result
-            await ctx.warning(
-                f"Force-pushing a snapshot to {result.remote}:{result.branch} — "
-                "this overwrites remote history"
-            )
-            service.publish(root, request, decision)
+            if not request.keeps_history:
+                await ctx.warning(
+                    f"Force-pushing a snapshot to {result.remote}:{result.branch} — "
+                    "this overwrites remote history"
+                )
+            result.published = service.publish(root, request, decision) is not None
+            result.up_to_date = not result.published
         except FAILURES as exc:
             result.error = failure_text(exc, cwd)
-            return result
-        result.published = True
         return result

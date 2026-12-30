@@ -18,16 +18,19 @@ from repo_release_tools.publish import approval as approval_module
 from repo_release_tools.publish.approval import (
     NOTES_REF,
     confirm_in_terminal,
+    file_approvals,
     find_approval,
     github_approval,
     gitlab_approval,
     read_notes,
+    write_file_approvals,
     write_note,
 )
 from repo_release_tools.publish.models import (
     IDENTITY_PATH,
     MESSAGE_PATH,
     Approval,
+    FileApproval,
     FileChange,
     Finding,
     PublishReviewError,
@@ -119,6 +122,27 @@ def test_notes_round_trip(repo: tuple[Path, str]) -> None:
     assert NOTES_REF == "refs/notes/rrt/publish-approvals"
     lines = _git(root, "notes", f"--ref={NOTES_REF}", "show", commit).splitlines()
     assert [json.loads(line) for line in lines if line] == [asdict(first), asdict(second)]
+
+
+def _file(path: str = "a", digest: str = "1", **fields: str) -> FileApproval:
+    return replace(FileApproval(digest, path, "mirror", "Ann", "now"), **fields)
+
+
+def test_file_approvals_count_from_every_commit(repo: tuple[Path, str]) -> None:
+    root, first = repo
+    review = make_review(pending={"b": "2", "a": "1", "ü\udcff": "3", "open": "4"})
+    assert file_approvals(root, review) == {}
+    write_file_approvals(root, first, [_file(), _file("ü\udcff", "3", approver="Bob")])
+    second = _commit(root)
+    write_note(root, _approval(second))
+    write_file_approvals(root, second, [_file(approver="Later"), _file("b", "2")])
+    unfit = [_file("open", "5"), _file("open", "4", target="x"), _file("open", "4", approver=" ")]
+    write_file_approvals(root, second, [*unfit, _file("gone", "1")])
+    found = file_approvals(root, review)
+    assert list(found) == ["b", "a", "ü\udcff"]
+    assert (found["b"], found["ü\udcff"]) == ("Ann", "Bob")
+    assert found["a"] in ("Ann", "Later")
+    assert read_notes(root, second) == (_approval(second),)
 
 
 def test_unreadable_note_lines_are_skipped(repo: tuple[Path, str]) -> None:

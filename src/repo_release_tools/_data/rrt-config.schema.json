@@ -41,6 +41,14 @@
         ""
       ]
     },
+    "tag_spelling": {
+      "type": "string",
+      "enum": [
+        "semver",
+        "pep440"
+      ],
+      "description": "How release tags spell a pre-release: 'semver' gives v1.2.0-rc.1, 'pep440' gives v1.2.0rc1. Followed by 'rrt tag', 'rrt release plan' and 'rrt release preflight'. Unset, it is 'pep440' when version_scheme is set to 'pep440'. A version_groups entry overrides this global value."
+    },
     "prerelease_base": {
       "type": "string",
       "enum": [
@@ -73,7 +81,7 @@
       "items": {
         "type": "string"
       },
-      "description": "Command to regenerate lockfiles after a version bump (e.g. ['uv', 'lock', '-U'])."
+      "description": "Command to regenerate lockfiles after a version bump. Defaults to ['uv', 'lock'] with a pyproject.toml. Set ['uv', 'lock', '-U'] to upgrade every dependency as well."
     },
     "generated_files": {
       "type": "array",
@@ -178,6 +186,9 @@
               "package_lock_json",
               "mcp_server_json",
               "mcpb_manifest",
+              "citation_cff",
+              "codemeta_json",
+              "zenodo_json",
               "python_version",
               "go_version",
               "cargo_toml",
@@ -305,6 +316,27 @@
             "default": [],
             "description": "Globs (fnmatch, repo-relative) of tracked paths that are left out of the snapshot."
           },
+          "include": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "description": "Globs of the only tracked paths that may become public, so a new file stays private until it is named. Unlike in exclude, `*` stays inside one folder, `**` crosses folders and `docs/` means everything below. exclude still applies. Unset, every tracked path may become public.",
+            "examples": [
+              ["README.md", "LICENSE", "src/"]
+            ]
+          },
+          "history": {
+            "type": "string",
+            "enum": [
+              "replace",
+              "keep"
+            ],
+            "default": "replace",
+            "description": "'replace' force-pushes one commit without history. 'keep' adds one commit to the history of the mirror and names the source commit in the trailer Rrt-Source-Commit; the default message is then 'Update snapshot'."
+          },
           "require_approval": {
             "type": "boolean",
             "default": false,
@@ -430,6 +462,14 @@
           "tag_prefix": {
             "type": "string",
             "default": "v"
+          },
+          "tag_spelling": {
+            "type": "string",
+            "enum": [
+              "semver",
+              "pep440"
+            ],
+            "description": "Per-group override of the global tag_spelling (semver or pep440)."
           },
           "prerelease_base": {
             "type": "string",

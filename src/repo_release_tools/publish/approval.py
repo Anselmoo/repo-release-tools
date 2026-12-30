@@ -4,6 +4,9 @@ An approval belongs to one digest, one commit and one target. It comes from a Gi
 written after a question in the terminal, from a protected environment on GitHub, or
 from a manual GitLab job. The two CI sources trust the variables of the runner.
 
+A note can also hold approvals of single files. Such an approval belongs to the content of
+one file, so it counts for every commit until that file changes.
+
 Two results are kept apart. "Nobody approved" is ``None`` plus a reason for the caller's
 ``on_reason``. "The question could not be answered" is a :class:`PublishReviewError`.
 """
@@ -20,7 +23,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO
 
-from repo_release_tools.publish.models import Approval, Finding, PublishReviewError, Review
+from repo_release_tools.publish.models import (
+    Approval,
+    FileApproval,
+    Finding,
+    PublishReviewError,
+    Review,
+)
+from repo_release_tools.publish.snapshot import BlobReader
 from repo_release_tools.publish.text import visible
 from repo_release_tools.sync._http import FetchError
 from repo_release_tools.sync.github import GitHubClient, parse_github_repo, read_github_token
@@ -69,15 +79,21 @@ def _git(root: Path, args: Sequence[str], *, stdin: bytes = b"") -> bytes:
     return result.stdout
 
 
-def _parse_line(line: bytes) -> Approval | None:
-    """Return the approval in one line of a note, or ``None`` for anything else."""
+def _read_line(line: bytes, kind: type[Approval | FileApproval]) -> dict[str, str] | None:
+    """Return the values of one line of a note that has exactly the fields of *kind*."""
     try:
         data = json.loads(line)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(data, dict) or set(data) != {item.name for item in fields(Approval)}:
+    if not isinstance(data, dict) or set(data) != {item.name for item in fields(kind)}:
         return None
-    if not all(isinstance(value, str) for value in data.values()):
+    return data if all(isinstance(value, str) for value in data.values()) else None
+
+
+def _parse_line(line: bytes) -> Approval | None:
+    """Return the approval in one line of a note, or ``None`` for anything else."""
+    data = _read_line(line, Approval)
+    if data is None:
         return None
     approval = Approval(**data)
     needed = (approval.digest, approval.commit, approval.target, approval.approver)
@@ -108,6 +124,49 @@ def write_note(root: Path, approval: Approval) -> None:
         raise PublishReviewError("the approval is incomplete or does not come from the terminal")
     _git(root, ["cat-file", "-e", f"{approval.commit}^{{commit}}"])
     _git(root, ["notes", f"--ref={NOTES_REF}", "append", "-F", "-", approval.commit], stdin=line)
+
+
+def write_file_approvals(root: Path, commit: str, approvals: Sequence[FileApproval]) -> None:
+    """Append *approvals* to the note of *commit*, one JSON line for each.
+
+    Args:
+        root: Directory inside the repository.
+        commit: Full id of the commit the files were reviewed in.
+        approvals: At least one approval.
+
+    Raises:
+        PublishReviewError: When git fails.
+    """
+    _require_commit_id(commit)
+    text = "\n".join(json.dumps(asdict(approval)) for approval in approvals).encode("ascii")
+    _git(root, ["notes", f"--ref={NOTES_REF}", "append", "-F", "-", commit], stdin=text)
+
+
+def file_approvals(root: Path, review: Review) -> dict[str, str]:
+    """Return ``path -> approver`` for every pending path of *review* that was approved.
+
+    The notes of all commits count, because the digest of a file names its content.
+
+    Args:
+        root: Directory inside the repository.
+        review: Review with its pending paths.
+
+    Raises:
+        PublishReviewError: When git fails.
+    """
+    listed = _git(root, ["notes", f"--ref={NOTES_REF}", "list"]).decode("ascii").splitlines()
+    found: dict[str, str] = {}
+    with BlobReader(root) as read:
+        for entry in listed:
+            for line in read(entry.split()[0]).split(b"\n"):
+                data = _read_line(line, FileApproval)
+                if data is None or not data["approver"].strip():
+                    continue
+                path = data["path"]
+                known = (review.spec.target, review.pending.get(path))
+                if (data["target"], data["digest"]) == known:
+                    found.setdefault(path, data["approver"])
+    return {path: found[path] for path in review.pending if path in found}
 
 
 def read_notes(root: Path, commit: str) -> tuple[Approval, ...]:
@@ -372,6 +431,7 @@ def confirm_in_terminal(
     stdout: IO[str],
     environ: Mapping[str, str],
     approver: str,
+    files: Sequence[str] = (),
 ) -> Approval | None:
     """Show every decision, then ask for the start of the digest.
 
@@ -383,6 +443,7 @@ def confirm_in_terminal(
         stdout: Terminal to print to.
         environ: Environment variables; any of :data:`CI_VARIABLES` refuses.
         approver: Name to record.
+        files: Paths the approval is limited to; empty for the whole review.
 
     Returns:
         The approval, not yet written; ``None`` when the answer does not match.
@@ -399,6 +460,10 @@ def confirm_in_terminal(
         raise PublishReviewError("an approval needs the name of the approver")
     _print_review(review, stdout)
     printer = VerbosePrinter()
+    if files:
+        printer.action(f"You approve only these files ({len(files)})", stream=stdout)
+        for path in files:
+            printer.line(visible(path), indent=2, stream=stdout)
     printer.line(
         f"To approve, type the first {DIGEST_PREFIX} characters of the digest on the review page: ",
         newline=False,

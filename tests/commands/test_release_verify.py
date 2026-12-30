@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -370,6 +371,7 @@ def test_exit_codes_and_streams(
         "index_url",
         "published_as",
         "listed_without_files",
+        "files",
     }
     assert err == ""
 
@@ -433,3 +435,94 @@ def test_cicd_verifies_pypi_after_the_upload() -> None:
     assert command.endswith('rrt release verify --version "${GITHUB_REF_NAME#v}" --wait 300')
     argv = ["release", "verify", "--version", "1.0.0", "--wait", "300"]
     assert cli.build_parser().parse_args(argv).wait == 300
+
+
+# -- files --------------------------------------------------------------------
+
+WHEEL, SDIST = "demo-1.4.0rc1-py3-none-any.whl", "demo-1.4.0rc1.tar.gz"
+
+
+def _dist(root: Path, *names: str) -> dict[str, str]:
+    """Write built files and return their SHA-256 by name."""
+    (root / "dist").mkdir()
+    (root / "dist" / "notes.txt").write_text("not a distribution")
+    for name in names:
+        (root / "dist" / name).write_text(name)
+    return {name: hashlib.sha256(name.encode()).hexdigest() for name in names}
+
+
+def _with_hashes(hashes: dict[str, str]) -> RegistryLookup:
+    return RegistryLookup("ok", ("1.4.0rc1",), hashes={"1.4.0rc1": hashes})
+
+
+def test_local_files_match_the_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hashes = _dist(tmp_path, WHEEL, SDIST)
+    _answers(monkeypatch, _with_hashes({**hashes, "other.whl": "ab"}))
+    result = verify_release(_repo(tmp_path), dist=tmp_path / "dist")
+    assert result.status == "found"
+    assert (
+        result.message
+        == "demo 1.4.0rc1 is on PyPI, and 2 local files match; only on the index: other.whl"
+    )
+    assert [(file.name, file.status) for file in result.files] == [
+        (WHEEL, "same"),
+        (SDIST, "same"),
+        ("other.whl", "only-on-index"),
+    ]
+
+
+def test_a_missing_file_is_waited_for_and_another_content_is_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hashes = _dist(tmp_path, WHEEL, SDIST)
+    config, naps = _repo(tmp_path), list[float]()
+
+    def verify(*answers: RegistryLookup) -> release_verify.ReleaseVerifyResult:
+        _answers(monkeypatch, *answers)
+        naps.clear()
+        return verify_release(
+            config, dist=tmp_path / "dist", wait=60, clock=lambda: 0.0, sleep=naps.append
+        )
+
+    partial = _with_hashes({WHEEL: hashes[WHEEL]})
+    assert (verify(partial, _with_hashes(hashes)).status, naps) == ("found", [5])
+    wrong = verify(_with_hashes({**hashes, SDIST: "ab"}))
+    assert (wrong.status, naps) == ("mismatch", [])
+    assert wrong.message == f"demo 1.4.0rc1 on PyPI has other content: {SDIST}"
+    _answers(monkeypatch, partial)
+    missing = verify_release(config, dist=tmp_path / "dist")
+    assert missing.status == "not-found"
+    assert missing.message == f"demo 1.4.0rc1 on PyPI lacks: {SDIST}"
+
+
+def test_files_that_cannot_be_compared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _answers(monkeypatch, FOUND)
+    config = _repo(tmp_path)
+    assert "cannot read" in verify_release(config, dist=tmp_path / "dist").message
+    _dist(tmp_path)
+    assert "holds no wheel or sdist" in verify_release(config, dist=tmp_path / "dist").message
+    other = verify_release(config, dist=tmp_path / "dist", registry="npm", package="demo")
+    assert (other.status, "only be compared on pypi" in other.message) == ("error", True)
+    assert calls == []
+
+
+def test_dist_from_the_command_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _dist(tmp_path, WHEEL)
+    _repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    _answers(monkeypatch, _with_hashes({WHEEL: ""}))
+    assert _run(["release", "verify", "--dist", "dist", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["files"][0]["status"] == "differs"
+
+
+def test_files_only_on_the_index_are_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hashes = _dist(tmp_path, WHEEL)
+    _repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    _answers(monkeypatch, _with_hashes({**hashes, SDIST: "ab"}))
+    assert _run(["release", "verify", "--dist", "dist"]) == 0
+    assert f"only on the index: {SDIST}" in " ".join(capsys.readouterr().out.split())

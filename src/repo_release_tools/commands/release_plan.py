@@ -107,7 +107,7 @@ from repo_release_tools.sync.matching import same_version
 from repo_release_tools.ui import VerbosePrinter
 from repo_release_tools.version import pep440
 from repo_release_tools.version.channel import Channel, classify
-from repo_release_tools.version.render import render_pep440, render_semver
+from repo_release_tools.version.render import render_pep440, render_semver, render_tag_version
 from repo_release_tools.version.semver import Version
 from repo_release_tools.version.targets import (
     find_pins,
@@ -435,11 +435,13 @@ def build_release_plan(
         plan = replace(plan, source_version=source)
         prefix = resolved.tag_prefix.replace("{group}", resolved.name)
         version = source if tag is None else _version_of_tag(tag, prefix)
+        if tag is None:
+            tag = prefix + render_tag_version(source, resolved.effective_tag_spelling)
         channel = classify(version)
         plan = replace(
             plan,
             version=version,
-            tag=prefix + version,
+            tag=tag,
             channel=channel,
             is_prerelease=channel in ("prerelease", "dev"),
         )

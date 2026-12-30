@@ -25,8 +25,9 @@ extra_commit_types = []
 # Paths to generated files that should be staged after a bump.
 generated_files = []
 
-# Command to regenerate lockfiles after a version bump (e.g. ['uv', 'lock',
-# '-U']).
+# Command to regenerate lockfiles after a version bump. Defaults to ['uv',
+# 'lock'] with a pyproject.toml. Set ['uv', 'lock', '-U'] to upgrade every
+# dependency as well.
 lock_command = []
 
 # Which bumps move pin targets. 'final-only' (default): a pre-release or dev
@@ -58,6 +59,13 @@ release_branch = "..."
 # create/check --prefix' and to anchor the generated changelog range to the
 # unit's own latest tag.
 tag_prefix = "..."
+
+# How release tags spell a pre-release: 'semver' gives v1.2.0-rc.1, 'pep440'
+# gives v1.2.0rc1. Followed by 'rrt tag', 'rrt release plan' and 'rrt release
+# preflight'. Unset, it is 'pep440' when version_scheme is set to 'pep440'. A
+# version_groups entry overrides this global value.
+# one of: pep440, semver
+tag_spelling = "pep440"
 
 # The grammar the version is read, bumped and written in: 'semver'
 # (1.2.3-rc.1), 'pep440' (1.2.3rc1) or 'calver' (2026.05.15). No default: when
@@ -349,6 +357,18 @@ branch = "..."
 # snapshot.
 exclude = []
 
+# 'replace' force-pushes one commit without history. 'keep' adds one commit to
+# the history of the mirror and names the source commit in the trailer Rrt-
+# Source-Commit; the default message is then 'Update snapshot'.
+# one of: keep, replace
+history = "keep"
+
+# Globs of the only tracked paths that may become public, so a new file stays
+# private until it is named. Unlike in exclude, `*` stays inside one folder,
+# `**` crosses folders and `docs/` means everything below. exclude still
+# applies. Unset, every tracked path may become public.
+include = ["..."]
+
 # Message of the snapshot commit.
 message = "..."
 
@@ -460,6 +480,10 @@ release_branch = "..."
 
 tag_prefix = "..."
 
+# Per-group override of the global tag_spelling (semver or pep440).
+# one of: pep440, semver
+tag_spelling = "pep440"
+
 # upstream: ($ref — see the referenced section for details)
 
 # Per-group override of the global version_scheme (semver, pep440 or calver).
@@ -483,7 +507,7 @@ field = "..."
 # Well-known target type. Use 'pattern' with a 1-capture-group regex to read
 # the version from a dependency pin or arbitrary string. All other kinds are
 # mutually exclusive with 'pattern' and 'section'+'field'.
-# one of: cargo_toml, csproj, gemspec, go_version, maven_pom, mcp_server_json, mcpb_manifest, package_json, package_lock_json, pattern, pep621, python_version
+# one of: cargo_toml, citation_cff, codemeta_json, csproj, gemspec, go_version, maven_pom, mcp_server_json, mcpb_manifest, package_json, package_lock_json, pattern, pep621, python_version, zenodo_json
 kind = "cargo_toml"
 
 # Path to the file containing the version string, relative to the project

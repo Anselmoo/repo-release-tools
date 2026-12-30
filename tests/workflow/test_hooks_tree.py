@@ -99,20 +99,19 @@ def test_lock_merge_path_argument_is_optional(tmp_path: Path) -> None:
     assert _lock_paths(ours) == {"a", "b", "c"}
 
 
-def test_lock_merge_missing_base_counts_as_empty_set(tmp_path: Path) -> None:
-    ours = _write(tmp_path / "ours", {"a"})
-    theirs = _write(tmp_path / "theirs", {"b"})
-    assert hooks.main(["lock-merge", str(tmp_path / "absent"), str(ours), str(theirs)]) == 0
-    assert _lock_paths(ours) == {"a", "b"}
-
-
-def test_lock_merge_empty_base_file_counts_as_empty_set(tmp_path: Path) -> None:
+@pytest.mark.parametrize("content", [None, "", _LEGACY_LOCK])
+def test_lock_merge_refuses_a_missing_or_legacy_base(
+    tmp_path: Path, content: str | None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without a base, a path that one side deleted would come back."""
     base = tmp_path / "base"
-    base.write_text("", encoding="utf-8")
+    if content is not None:
+        base.write_text(content, encoding="utf-8")
     ours = _write(tmp_path / "ours", {"a"})
-    theirs = _write(tmp_path / "theirs", {"b"})
-    assert hooks.main(["lock-merge", str(base), str(ours), str(theirs)]) == 0
-    assert _lock_paths(ours) == {"a", "b"}
+    theirs = _write(tmp_path / "theirs", {"a", "deleted-by-us"})
+    assert hooks.main(["lock-merge", str(base), str(ours), str(theirs)]) == 1
+    assert _lock_paths(ours) == {"a"}
+    assert "rrt tree --snapshot" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -138,15 +137,6 @@ def test_lock_merge_refuses_legacy_or_garbage_input_and_keeps_ours(
     assert rc == 1
     assert files["ours"].read_bytes() == before
     assert "lock-merge" in capsys.readouterr().err
-
-
-def test_lock_merge_legacy_base_counts_as_empty_set(tmp_path: Path) -> None:
-    base = tmp_path / "base"
-    base.write_text(_LEGACY_LOCK, encoding="utf-8")
-    ours = _write(tmp_path / "ours", {"a", "b"})
-    theirs = _write(tmp_path / "theirs", {"b", "c"})
-    assert hooks.main(["lock-merge", str(base), str(ours), str(theirs)]) == 0
-    assert _lock_paths(ours) == {"a", "b", "c"}
 
 
 def test_lock_merge_legacy_side_fails_with_the_snapshot_repair_in_the_message(

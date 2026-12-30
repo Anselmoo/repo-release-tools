@@ -6,7 +6,11 @@ could read. The page quotes matched text, so it is internal: by default it lies 
 directory, readable only for its owner.
 
 `--approve <commit>` asks for the approval in a terminal and records it as a Git note. The
-note counts for this commit, this target and this result only.
+note counts for this commit, this target and this result only. With `--file` it covers single
+files instead, and then it counts in later commits too, until the file changes.
+
+`--tree` reviews a finished tree and `--commit` one commit, for a project that pushes to its
+mirror by other means. Exit code 0 is then the permission to push.
 
 The exit code is 0 when nothing is left to decide, 1 when an approval is missing or the
 review failed, and 3 when the mirror gave no usable answer.
@@ -33,8 +37,19 @@ from repo_release_tools.commands._publish_render import (
     review_data,
 )
 from repo_release_tools.config import load_primary_remote
-from repo_release_tools.publish.approval import NOTES_REF, confirm_in_terminal, write_note
-from repo_release_tools.publish.models import MirrorUnreadableError, PublishReviewError, Review
+from repo_release_tools.publish.approval import (
+    NOTES_REF,
+    confirm_in_terminal,
+    write_file_approvals,
+    write_note,
+)
+from repo_release_tools.publish.models import (
+    COMMIT,
+    FileApproval,
+    MirrorUnreadableError,
+    PublishReviewError,
+    Review,
+)
 from repo_release_tools.publish.render import render_review
 from repo_release_tools.publish.service import (
     Decision,
@@ -56,6 +71,9 @@ EXIT_UNREADABLE = 3
 GIT_PUBLISH_REVIEW_EXAMPLES = (
     "  $ rrt git publish-review mirror\n"
     "  $ rrt git publish-review mirror --approve HEAD\n"
+    "  $ rrt git publish-review mirror --approve HEAD --file docs/new.md\n"
+    "  $ rrt git publish-review mirror --tree build/mirror\n"
+    "  $ rrt git publish-review mirror --commit HEAD\n"
     "  $ rrt git publish-review mirror --json --output /tmp/review.html"
 )
 
@@ -72,6 +90,10 @@ class PublishReviewOptions:
     output: str | None
     json: bool
     approve: str | None
+    files: tuple[str, ...]
+    tree: str | None
+    commit: str | None
+    expect_digest: str | None
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> PublishReviewOptions:
@@ -85,12 +107,21 @@ class PublishReviewOptions:
             output=args.output,
             json=args.json,
             approve=args.approve,
+            files=tuple(dict.fromkeys(args.file or ())),
+            tree=args.tree,
+            commit=args.commit,
+            expect_digest=args.expect_digest,
         )
 
     def command(self, name: str, *extra: str) -> str:
         """Return the shell command ``rrt git <name>`` for the same snapshot."""
         parts = ["rrt", "git", name, self.target]
-        for flag, value in (("--branch", self.branch), ("--message", self.message)):
+        for flag, value in (
+            ("--branch", self.branch),
+            ("--message", self.message),
+            ("--tree", self.tree),
+            ("--commit", self.commit),
+        ):
             if value:
                 parts += [flag, value]
         for pattern in self.exclude:
@@ -162,8 +193,10 @@ def _approver(root: Path) -> str:
     return f"{name} <{email}>" if name and email else ""
 
 
-def _refuse_approval(root: Path, commit: str, request: PublishRequest, review: Review) -> None:
-    """Refuse an approval that could not count or is for another commit.
+def _refuse_approval(
+    root: Path, commit: str, files: tuple[str, ...], request: PublishRequest, review: Review
+) -> None:
+    """Refuse an approval that could not count, is for another commit or for no open file.
 
     Raises:
         PublishReviewError: With the reason.
@@ -179,6 +212,9 @@ def _refuse_approval(root: Path, commit: str, request: PublishRequest, review: R
         raise PublishReviewError(
             f"{commit!r} is not the commit that would be published, {review.spec.commit}."
         )
+    unknown = [path for path in files if path not in review.pending]
+    if unknown:
+        raise PublishReviewError(f"Nothing to approve in: {', '.join(unknown)}")
 
 
 def _approve(
@@ -191,14 +227,30 @@ def _approve(
         stdout=sys.stdout,
         environ=os.environ,
         approver=_approver(root),
+        files=opts.files,
     )
     if approval is None:
         return 1
-    write_note(root, approval)
+    still_open: list[str] = []
+    if opts.files:
+        who = {"target": approval.target, "approver": approval.approver, "at": approval.at}
+        pending = decision.review.pending
+        chosen = [FileApproval(digest=pending[path], path=path, **who) for path in opts.files]
+        write_file_approvals(root, approval.commit, chosen)
+        still_open = [path for path in decision.open_files if path not in opts.files]
+    else:
+        write_note(root, approval)
     printer.line(f"Approved by {visible(approval.approver)}", ok=True)
+    if still_open:
+        printer.warn(f"{len(still_open)} still open")
+        for path in still_open:
+            printer.list_item(visible(path))
+        return 1
     printer.action("Share the approval, for example with CI:")
     remote = shlex.join(["git", "push", load_primary_remote(root), NOTES_REF])
     printer.list_item(visible(remote))
+    if opts.tree or opts.commit:
+        return 0
     printer.action("Publish:")
     confirm = "--yes-i-know-this-overwrites-remote-history"
     printer.list_item(opts.command("publish-snapshot", confirm))
@@ -232,17 +284,23 @@ def _run(opts: PublishReviewOptions) -> int:
         branch=opts.branch,
         message=opts.message,
         exclude=opts.exclude,
+        tree=opts.tree,
+        commit=opts.commit,
     )
+    if opts.files and opts.approve is None:
+        raise PublishReviewError("--file needs --approve.")
     dirty = check_repository(root, request)
-    if dirty is not None:
+    if dirty is not None and not (opts.tree or opts.commit):
         printer.warn(f"The review covers the last commit only. {dirty}", stream=sys.stderr)
     page = _page_path(root, request.target, opts.output)
     template = _template(root, request)
     review = review_request(root, request)
     if opts.approve is not None:
-        _refuse_approval(root, opts.approve, request, review)
-    decision = authorize(root, request, review, environ=os.environ)
-    _write_page(page, render_review(review, template=template))
+        _refuse_approval(root, opts.approve, opts.files, request, review)
+    decision = authorize(
+        root, request, review, environ=os.environ, expected_digest=opts.expect_digest
+    )
+    _write_page(page, render_review(review, template=template, approved=decision.approved_files))
     if opts.json:
         payload = {**review_data(request, decision), "page": str(page)}
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
@@ -253,6 +311,7 @@ def _run(opts: PublishReviewOptions) -> int:
         Remote=visible(review.spec.remote_url),
         Branch=visible(request.branch),
         Commit=review.spec.commit,
+        **({"Compared with": "its first parent"} if review.spec.kind == COMMIT else {}),
         Page=visible(str(page)),
     )
     if opts.approve is not None and not decision.allowed:
@@ -281,7 +340,7 @@ def register_publish_review(git_sub: argparse._SubParsersAction[argparse.Argumen
             "mirror and write a review page: new files, matches of the content rules and "
             "files no rule could read. Nothing is pushed. Exits 0 when nothing is left to "
             "decide, 1 when an approval is missing or the review failed, and 3 when the "
-            "mirror cannot be read."
+            "mirror cannot be read. --tree and --commit review what other tools push."
         ),
         epilog=GIT_PUBLISH_REVIEW_EXAMPLES,
     )
@@ -302,12 +361,41 @@ def register_publish_review(git_sub: argparse._SubParsersAction[argparse.Argumen
         help="Where to write the review page. Defaults to a file in the Git directory. A path "
         "in the work tree must be ignored by git.",
     )
+    subject = parser.add_mutually_exclusive_group()
+    subject.add_argument(
+        "--tree",
+        default=None,
+        metavar="TREE",
+        help="Review this finished tree or commit as it is, instead of a snapshot of HEAD. "
+        "The includes and excludes of the target do not apply.",
+    )
+    subject.add_argument(
+        "--commit",
+        default=None,
+        metavar="COMMIT",
+        help="Review only what COMMIT adds to its first parent. The mirror is not read.",
+    )
+    parser.add_argument(
+        "--expect-digest",
+        default=None,
+        metavar="DIGEST",
+        help="Digest of the review a person approved in CI. Any other result is refused.",
+    )
+    parser.add_argument(
+        "--file",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="With --approve: approve only this file, until its content changes. Repeatable. "
+        "Also takes <message> and <identity>.",
+    )
     mode = parser.add_mutually_exclusive_group()
     add_json_flag(mode)
     mode.add_argument(
         "--approve",
         default=None,
         metavar="COMMIT",
-        help="Approve the result for COMMIT, which must be HEAD. Asks in the terminal.",
+        help="Approve the result for COMMIT, which must be HEAD or the one of --commit. Asks "
+        "in the terminal.",
     )
     parser.set_defaults(handler=cmd_publish_review)
