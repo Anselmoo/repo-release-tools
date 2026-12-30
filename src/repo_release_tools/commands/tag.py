@@ -28,6 +28,8 @@ for many version control and release automation tools.
   lets `rrt bump` anchor that group's changelog range to its own tags.
 - The prefix can be overridden for one invocation using `--prefix <string>`.
 - The prefix can be removed entirely using `--prefix ""`.
+- `tag_spelling = "pep440"` names a pre-release `v1.2.0rc1` instead of
+  `v1.2.0-rc.1`. It is the default for `version_scheme = "pep440"`.
 - Tag names are derived directly from the current version read from the
   active `[tool.rrt]` configuration group.
 
@@ -88,6 +90,7 @@ from repo_release_tools.config import (
     load_or_autodetect_config,
 )
 from repo_release_tools.ui import DryRunPrinter, VerbosePrinter
+from repo_release_tools.version.render import render_tag_version
 from repo_release_tools.version.targets import read_group_current_version
 from repo_release_tools.workflow import git
 
@@ -125,6 +128,19 @@ def _resolve_prefix(prefix: str | None, group: VersionGroup) -> str:
     return group.tag_prefix if prefix is None else prefix
 
 
+def _read_tag_version(group: VersionGroup) -> str:
+    """Return the current version of *group* as its tags spell it.
+
+    Raises:
+        ValueError: When the version has no such spelling.
+    """
+    version = str(read_group_current_version(group))
+    try:
+        return render_tag_version(version, group.effective_tag_spelling)
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
+
+
 def _load_config_and_version(root: Path, group_name: str | None) -> tuple[VersionGroup, str] | None:
     """Load config and return (group, version_str), printing errors on failure."""
     try:
@@ -144,13 +160,11 @@ def _load_config_and_version(root: Path, group_name: str | None) -> tuple[Versio
 
     try:
         group = config.resolve_group(group_name)
+        return group, _read_tag_version(group)
     except ValueError as exc:
         p = VerbosePrinter()
         p.line(str(exc), ok=False, stream=sys.stderr)
         return None
-
-    current = read_group_current_version(group)
-    return group, str(current)
 
 
 def _existing_tags(root: Path) -> list[str]:
@@ -235,10 +249,10 @@ def _cmd_tag_create_batch(opts: TagCreateOptions, root: Path, group_names: list[
     for name in group_names:
         try:
             group = config.resolve_group(name)
+            version = _read_tag_version(group)
         except ValueError as exc:
             VerbosePrinter(verbose=verbose).line(str(exc), ok=False, stream=sys.stderr)
             return 1
-        version = str(read_group_current_version(group))
         tag = _tag_name_for_group(version, _resolve_prefix(opts.prefix, group), group.name)
         if tag in existing and not opts.force:
             VerbosePrinter(verbose=verbose).line(
@@ -436,10 +450,10 @@ def _cmd_tag_check_batch(opts: TagCheckOptions, root: Path, group_names: list[st
     for name in group_names:
         try:
             group = config.resolve_group(name)
+            resolved.append((group, _read_tag_version(group)))
         except ValueError as exc:
             VerbosePrinter(verbose=verbose).line(str(exc), ok=False, stream=sys.stderr)
             return 1
-        resolved.append((group, str(read_group_current_version(group))))
 
     existing_tags = _existing_tags(root)
     p = VerbosePrinter(verbose=verbose)

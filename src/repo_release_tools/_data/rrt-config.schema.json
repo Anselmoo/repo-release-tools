@@ -41,6 +41,14 @@
         ""
       ]
     },
+    "tag_spelling": {
+      "type": "string",
+      "enum": [
+        "semver",
+        "pep440"
+      ],
+      "description": "How release tags spell a pre-release: 'semver' gives v1.2.0-rc.1, 'pep440' gives v1.2.0rc1. Followed by 'rrt tag', 'rrt release plan' and 'rrt release preflight'. Unset, it is 'pep440' when version_scheme is set to 'pep440'. A version_groups entry overrides this global value."
+    },
     "prerelease_base": {
       "type": "string",
       "enum": [
@@ -451,6 +459,14 @@
           "tag_prefix": {
             "type": "string",
             "default": "v"
+          },
+          "tag_spelling": {
+            "type": "string",
+            "enum": [
+              "semver",
+              "pep440"
+            ],
+            "description": "Per-group override of the global tag_spelling (semver or pep440)."
           },
           "prerelease_base": {
             "type": "string",

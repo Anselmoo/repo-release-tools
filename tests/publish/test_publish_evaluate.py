@@ -350,7 +350,12 @@ def test_pending_names_every_decision_and_outlives_other_changes() -> None:
     assert (IDENTITY_PATH in _review({}, {}, identity="internal.example").pending) is True
     later = _review(files | {"old": "again"}, published, message="other", commit="e" * 40)
     assert later.pending == {k: v for k, v in review.pending.items() if k != MESSAGE_PATH}
-    for change in ({"target": "x"}, {"branch": "x"}, {"remote_url": "https://example.com/x"}):
+    changes: list[dict[str, Any]] = [
+        {"target": "x"},
+        {"branch": "x"},
+        {"remote_url": "https://example.com/x"},
+    ]
+    for change in changes:
         assert _review(files, published, **change).pending["new"] != review.pending["new"]
     assert _review(files | {"new": "2"}, published).pending["new"] != review.pending["new"]
     strict = _review(files, published, rules=(HOST, ContentRule("c", "clean")))

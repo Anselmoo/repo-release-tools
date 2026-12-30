@@ -1295,3 +1295,18 @@ def test_replace_all_versions_atomic_rollback_failure_is_surfaced(tmp_path: Path
     assert str(f1) in message
     assert exc_info.value.__cause__ is not None
     assert isinstance(exc_info.value.__cause__, PermissionError)
+
+
+def test_npm_and_cargo_manifests_keep_the_semver_spelling(tmp_path: Path) -> None:
+    from repo_release_tools.config import VersionTarget
+    from repo_release_tools.version.targets import replace_version_in_file
+
+    package = tmp_path / "package.json"
+    package.write_text('{\n  "version": "1.0.0"\n}\n', encoding="utf-8")
+    replace_version_in_file(
+        VersionTarget(path=package, kind="package_json"), "1.1.0rc1", dry_run=False
+    )
+    assert '"1.1.0-rc.1"' in package.read_text(encoding="utf-8")
+    pep440 = VersionTarget(path=package, kind="package_json", ci_format="pep440")
+    replace_version_in_file(pep440, "1.1.0rc2", dry_run=False)
+    assert '"1.1.0rc2"' in package.read_text(encoding="utf-8")

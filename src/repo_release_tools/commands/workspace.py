@@ -99,6 +99,7 @@ from repo_release_tools.commands.bump import (
     BUMP_KINDS,
     add_prerelease_base_flag,
     resolve_prerelease_base,
+    spell_pep440,
 )
 from repo_release_tools.config import (
     RrtConfig,
@@ -290,7 +291,9 @@ def cmd_workspace_bump(args: argparse.Namespace) -> int:
         try:
             base = resolve_prerelease_base(config, group, bump_kind, current, opts.prerelease_base)
             new = _compute_new_version(bump_kind, current, base)
-        except ValueError as exc:
+            if new is not None and group.version_scheme == "pep440":
+                new = spell_pep440(new)
+        except (RuntimeError, ValueError) as exc:
             p = VerbosePrinter(verbose=verbose)
             p.line(f"{pkg_path.name}: {exc}", ok=False, stream=sys.stderr)
             return 1

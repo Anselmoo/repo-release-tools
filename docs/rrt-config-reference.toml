@@ -59,6 +59,13 @@ release_branch = "..."
 # unit's own latest tag.
 tag_prefix = "..."
 
+# How release tags spell a pre-release: 'semver' gives v1.2.0-rc.1, 'pep440'
+# gives v1.2.0rc1. Followed by 'rrt tag', 'rrt release plan' and 'rrt release
+# preflight'. Unset, it is 'pep440' when version_scheme is set to 'pep440'. A
+# version_groups entry overrides this global value.
+# one of: pep440, semver
+tag_spelling = "pep440"
+
 # The grammar the version is read, bumped and written in: 'semver'
 # (1.2.3-rc.1), 'pep440' (1.2.3rc1) or 'calver' (2026.05.15). No default: when
 # unset it is inferred from the primary target. A calendar-shaped version
@@ -349,6 +356,18 @@ branch = "..."
 # snapshot.
 exclude = []
 
+# 'replace' force-pushes one commit without history. 'keep' adds one commit to
+# the history of the mirror and names the source commit in the trailer Rrt-
+# Source-Commit; the default message is then 'Update snapshot'.
+# one of: keep, replace
+history = "keep"
+
+# Globs of the only tracked paths that may become public, so a new file stays
+# private until it is named. Unlike in exclude, `*` stays inside one folder,
+# `**` crosses folders and `docs/` means everything below. exclude still
+# applies. Unset, every tracked path may become public.
+include = ["..."]
+
 # Message of the snapshot commit.
 message = "..."
 
@@ -459,6 +478,10 @@ prerelease_base = "auto"
 release_branch = "..."
 
 tag_prefix = "..."
+
+# Per-group override of the global tag_spelling (semver or pep440).
+# one of: pep440, semver
+tag_spelling = "pep440"
 
 # upstream: ($ref — see the referenced section for details)
 

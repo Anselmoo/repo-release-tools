@@ -147,7 +147,7 @@ def test_version_check(
     [
         ("https://github.com/o/r", {}, "GITHUB_TOKEN or GH_TOKEN"),
         ("https://github.com/o/r", {"GH_TOKEN": ""}, "GITHUB_TOKEN or GH_TOKEN"),
-        (f"https://u:{_TOKEN}@gitlab.com/o/r", _ENV, "'origin' is not a github.com repository"),
+        (f"https://u:{_TOKEN}@codeberg.org/o/r", _ENV, "is not a github.com or known GitLab"),
         (None, _ENV, "no remote 'origin'"),
     ],
 )
@@ -521,3 +521,61 @@ def test_cli_reports_errors(
     out, err = capsys.readouterr()
     assert json.loads(out)["ok"] is False
     assert err == ""
+
+
+# -- GitLab -------------------------------------------------------------------
+
+
+@pytest.fixture
+def gitlab(monkeypatch: pytest.MonkeyPatch, world: World) -> World:
+    world.url = "git@gitlab.com:group/sub/r.git"
+
+    def give(value: list[str] | FetchError) -> list[str]:
+        if isinstance(value, FetchError):
+            raise value
+        return value
+
+    client = release_preflight.GitLabClient
+    monkeypatch.setattr(client, "upcoming_tags", lambda self: give(world.drafts))
+    monkeypatch.setattr(client, "default_branch", lambda self: "main")
+    monkeypatch.setattr(
+        client, "pipeline_conclusions", lambda self, branch: give(world.runs["draft.yml"])
+    )
+    return world
+
+
+def test_gitlab_is_asked_without_a_token_or_watched_workflows(
+    tmp_path: Path, gitlab: World
+) -> None:
+    found = _status(_repo(tmp_path, extra=""), environ={})
+    assert found["version"] == ("ok", "pyproject.toml has 1.4.0, as upcoming release v1.4.0")
+    assert found["workflow"][0] == "ok"
+    assert found["workflow"][1].startswith("pipelines on main: ")
+
+
+@pytest.mark.parametrize(
+    ("drafts", "runs", "version", "workflow"),
+    [
+        (["v1.5.0"], ["failure"], ("fail", "upcoming release says 1.5.0"), "warn"),
+        ([], ["success"], ("skipped", "no upcoming release is visible; GitLab"), "ok"),
+        (
+            FetchError("HTTP 401"),
+            FetchError("HTTP 401"),
+            ("skipped", "GitLab gave no answer: HTTP 401"),
+            "skipped",
+        ),
+    ],
+)
+def test_gitlab_findings(
+    tmp_path: Path,
+    gitlab: World,
+    drafts: list[str] | FetchError,
+    runs: list[str] | FetchError,
+    version: tuple[str, str],
+    workflow: str,
+) -> None:
+    gitlab.drafts, gitlab.runs = drafts, {"draft.yml": runs}
+    found = _status(_repo(tmp_path), environ={})
+    assert found["version"][0] == version[0]
+    assert version[1] in found["version"][1]
+    assert found["workflow"][0] == workflow

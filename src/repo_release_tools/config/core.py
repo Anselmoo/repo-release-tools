@@ -51,6 +51,7 @@ from .model import (
     VALID_PIN_POLICIES,
     VALID_PIN_TARGET_MISSING,
     VALID_PRERELEASE_BASES,
+    VALID_TAG_SPELLINGS,
     VALID_TARGET_KINDS,
     VALID_UPSTREAM_PROVIDERS,
     VALID_VERSION_SCHEMES,
@@ -929,6 +930,7 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
             raw.get("prerelease_base", DEFAULT_PRERELEASE_BASE)
         ),
         "version_scheme": _validate_version_scheme(raw.get("version_scheme")),
+        "tag_spelling": _validate_tag_spelling(raw.get("tag_spelling")),
         "lock_command": raw.get("lock_command", _default_lock_command(config_file)),
         "generated_files": raw.get("generated_files", _default_generated_files(config_file)),
         "generated_assets": raw.get("generated_assets", []),
@@ -1795,6 +1797,16 @@ def _validate_version_scheme(value: object) -> str | None:
     return value
 
 
+def _validate_tag_spelling(value: object) -> str | None:
+    """Return *value* when it is a valid ``tag_spelling`` (or unset), else raise."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in VALID_TAG_SPELLINGS:
+        allowed = ", ".join(sorted(VALID_TAG_SPELLINGS))
+        raise ValueError(f"tag_spelling must be one of {allowed}, got {value!r}")
+    return value
+
+
 def _load_version_group(
     root: Path,
     *,
@@ -1866,6 +1878,13 @@ def _load_version_group(
                 error="version_scheme must be a string",
                 allow_none_default=True,
             ),
+            FieldSpec(
+                "tag_spelling",
+                str,
+                default=defaults["tag_spelling"],
+                error="tag_spelling must be a string",
+                allow_none_default=True,
+            ),
         ],
     )
     release_branch = cast("str", simple_fields["release_branch"])
@@ -1877,6 +1896,7 @@ def _load_version_group(
         raise ValueError(f"changelog_workflow must be one of {allowed}, got {changelog_workflow!r}")
     prerelease_base = _validate_prerelease_base(simple_fields["prerelease_base"])
     version_scheme = _validate_version_scheme(simple_fields["version_scheme"])
+    tag_spelling = _validate_tag_spelling(simple_fields["tag_spelling"])
 
     lock_command_raw = raw_group.get("lock_command", defaults["lock_command"])
     auto_gen: list[str] = []
@@ -1961,6 +1981,7 @@ def _load_version_group(
         changelog_paths=changelog_paths,
         prerelease_base=prerelease_base,
         version_scheme=version_scheme,
+        tag_spelling=tag_spelling,
         upstream_package=upstream_package,
         upstream_provider=upstream_provider,
         upstream_commit_message=upstream_commit_message,

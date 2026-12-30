@@ -27,6 +27,8 @@ VALID_PRERELEASE_BASES = frozenset(PRERELEASE_BASES)
 # Issue #259 T1.2: the grammar a version group's version follows. Mirrors
 # version.scheme.VERSION_SCHEMES so config, CLI (--scheme) and MCP (scheme) agree.
 VALID_VERSION_SCHEMES = frozenset(VERSION_SCHEMES)
+# How a release tag spells a pre-release: v1.2.0-rc.1 or v1.2.0rc1.
+VALID_TAG_SPELLINGS = frozenset({"semver", "pep440"})
 # Issue #271 decision D-6: whether a pre-release or dev bump moves pin targets.
 PIN_POLICY_FINAL_ONLY = "final-only"
 PIN_POLICY_ALL = "all"
@@ -653,10 +655,19 @@ class VersionGroup:
     prerelease_base: str = DEFAULT_PRERELEASE_BASE
     # None means "infer the scheme from the primary target".
     version_scheme: str | None = None
+    # None means "pep440 when version_scheme says so, else as the command reads it".
+    tag_spelling: str | None = None
     upstream_package: str | None = None
     upstream_provider: str = "pypi"
     upstream_commit_message: str = "Mirror: {version}"
     release: ReleaseConfig = field(default_factory=ReleaseConfig)
+
+    @property
+    def effective_tag_spelling(self) -> str | None:
+        """How tags of this group are spelled; ``None`` when nothing says so."""
+        if self.tag_spelling is None and self.version_scheme == "pep440":
+            return "pep440"
+        return self.tag_spelling
 
     def primary_target(self) -> VersionTarget:
         """Return the target used as the canonical version source."""

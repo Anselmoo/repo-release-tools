@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1233,3 +1234,34 @@ def test_single_group_renders_group_token_from_configured_prefix(
 
     assert cmd_tag_check(_args_check(prefix=None, strict=True, group="sdk")) == 0
     assert "Tag 'sdk-v1.2.3' is present and consistent." in capsys.readouterr().out
+
+
+def _spelled(config: RrtConfig, **fields: str) -> RrtConfig:
+    groups = [dataclasses.replace(group, **fields) for group in config.version_groups]  # ty: ignore[invalid-argument-type]
+    return dataclasses.replace(config, version_groups=groups)
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({"tag_spelling": "pep440"}, "1.2.0rc1"),
+        ({"version_scheme": "pep440"}, "1.2.0rc1"),
+        ({"version_scheme": "pep440", "tag_spelling": "semver"}, "1.2.0-rc.1"),
+        ({}, "1.2.0-rc.1"),
+    ],
+)
+def test_tag_spelling(tmp_path: Path, fields: dict[str, str], expected: str) -> None:
+    config = _spelled(_make_config(tmp_path, "1.2.0-rc.1"), **fields)
+    with patch("repo_release_tools.commands.tag.load_or_autodetect_config", return_value=config):
+        loaded = _load_config_and_version(tmp_path, None)
+    assert loaded is not None
+    assert loaded[1] == expected
+
+
+def test_tag_without_a_pep440_spelling_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _spelled(_make_config(tmp_path, "1.2.0-nightly.1"), tag_spelling="pep440")
+    with patch("repo_release_tools.commands.tag.load_or_autodetect_config", return_value=config):
+        assert _load_config_and_version(tmp_path, None) is None
+    assert "nightly" in capsys.readouterr().err

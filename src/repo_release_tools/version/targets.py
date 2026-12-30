@@ -113,6 +113,8 @@ _REGEX_KINDS: dict[str, _RegexVersionKind] = {
 _JSON_KINDS = frozenset({"package_json", "package_lock_json", "mcp_server_json", "mcpb_manifest"})
 # Of these, the ones whose "version" is always written in its SemVer spelling.
 _SEMVER_KINDS = frozenset({"mcp_server_json", "mcpb_manifest"})
+# Kinds whose tools accept SemVer only, unless ci_format asks for PEP 440.
+_SEMVER_TOOL_KINDS = frozenset({"package_json", "package_lock_json", "cargo_toml"})
 # server.json packages[].registryType -> spelling of that package's version.
 _PACKAGE_RENDERERS: dict[object, Callable[[str], str]] = {
     "pypi": render_pep440,
@@ -162,6 +164,7 @@ def _validate_pep440_target(target: VersionTarget, new_version: str) -> None:
 
 def _compute_updated_content(target: VersionTarget, text: str, new_version: str) -> str:
     """Compute the updated file content for a version target without writing to disk."""
+    new_version = _written_version(target, new_version)
     if target.kind == "package_json":
         return replace_package_json_version(text, new_version)
     if target.kind == "package_lock_json":
@@ -186,8 +189,16 @@ def _compute_updated_content(target: VersionTarget, text: str, new_version: str)
 
 
 def _written_version(target: VersionTarget, new_version: str) -> str:
-    """Return *new_version* as *target* stores it; JSON manifests hold the SemVer spelling."""
-    return render_semver(new_version) if target.kind in _SEMVER_KINDS else new_version
+    """Return *new_version* as *target* stores it.
+
+    MCP manifests always hold the SemVer spelling. So do npm and Cargo manifests, because
+    their tools reject ``1.2.0rc1``, unless ``ci_format`` asks for PEP 440.
+    """
+    semver = target.kind in _SEMVER_KINDS or (
+        target.ci_format != "pep440"
+        and (target.kind in _SEMVER_TOOL_KINDS or target.path.name == "Cargo.toml")
+    )
+    return render_semver(new_version) if semver else new_version
 
 
 def _read_text(path: Path) -> str:

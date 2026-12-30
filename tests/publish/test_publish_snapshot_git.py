@@ -87,7 +87,7 @@ def mirror(tmp_path: Path) -> Path:
 
 
 def _spec(root: Path, *, exclude: tuple[str, ...] = (), **changes: str) -> SnapshotSpec:
-    options = {
+    options: dict[str, Any] = {
         "target": "demo",
         "push_url": "/m.git",
         "branch": "main",

@@ -47,3 +47,11 @@ def test_label_without_a_pep440_spelling_is_an_error() -> None:
     """A version PyPI can never carry is refused instead of being written verbatim."""
     with pytest.raises(RuntimeError, match=r"1\.2\.0-nightly.*no PEP 440 spelling"):
         render_pep440("1.2.0-nightly")
+
+
+def test_render_tag_version() -> None:
+    from repo_release_tools.version.render import render_tag_version
+
+    assert render_tag_version("1.2.0-rc.1", "pep440") == "1.2.0rc1"
+    assert render_tag_version("1.2.0rc1", "semver") == "1.2.0-rc.1"
+    assert render_tag_version("1.2.0rc1", None) == "1.2.0rc1"
