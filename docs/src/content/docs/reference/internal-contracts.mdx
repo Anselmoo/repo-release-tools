@@ -211,6 +211,12 @@ the same cases, and neither ever pushes or rebases.
 deliberate: the MCP tool asks the registry once and has no `wait`, because a tool
 call should not block for minutes.
 
+`rrt_release_plan` and `rrt_verify_dist` (MCP) call the same `build_release_plan` and
+`verify_dist` as `rrt release plan` and `rrt release verify-dist`. Each returns the
+CLI's `--json` object. The `release-plan` action input runs the CLI command, so its
+output of that name is the same object too. One difference is deliberate: the MCP tool
+reads only paths inside the repository, where the CLI reads any path it is given.
+
 **Legitimate, intentional differences** (API contract, not divergence):
 
 - **Return shape.** MCP tools return typed Pydantic models
@@ -292,6 +298,11 @@ configuration or a flag is wrong. It exits 3 when the registry gave no usable
 answer. A release workflow can then tell a failed upload from an outage. 2 stays
 reserved for argparse. `rrt release preflight` keeps the 0 or 1 convention: a
 failed check exits 1, a warning or a skipped check does not.
+
+`rrt release plan` and `rrt release verify-dist` keep the 0 or 1 convention too. A dev
+version that publishes nothing is a valid plan and exits 0. An unknown version form
+exits 1, and `--strict` adds a tag that differs from the version files. `verify-dist`
+exits 1 on a mismatch, an unreadable artifact or an empty directory.
 
 **Publish review exit codes.** `rrt git publish-review` is the other command with a
 third code. It exits 0 when nothing is left to decide. It exits 1 when an approval
