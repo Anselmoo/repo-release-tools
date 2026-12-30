@@ -260,6 +260,138 @@
       },
       "additionalProperties": false
     },
+    "publish_targets": {
+      "type": "object",
+      "description": "Named destinations of `rrt git publish-snapshot`, one table per target.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "remote"
+        ],
+        "properties": {
+          "remote": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Remote name or URL of the mirror."
+          },
+          "branch": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Branch on the mirror.",
+            "default": "main"
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Message of the snapshot commit.",
+            "default": "Initial commit"
+          },
+          "exclude": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "default": [],
+            "description": "Globs (fnmatch, repo-relative) of tracked paths that are left out of the snapshot."
+          },
+          "require_approval": {
+            "type": "boolean",
+            "default": false,
+            "description": "Refuse to publish new files, findings and unchecked content until a person has approved them."
+          },
+          "approval_sources": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "note",
+                "github",
+                "gitlab"
+              ]
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "default": [
+              "note"
+            ],
+            "description": "Where an approval may come from: a git note, a GitHub environment or a manual GitLab job."
+          },
+          "approval_environment": {
+            "type": "string",
+            "minLength": 1,
+            "description": "GitHub environment whose approval counts. Two targets that accept 'github' need different environments.",
+            "default": "publish"
+          },
+          "review_template": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Repo-relative path of a custom HTML template for the review page."
+          },
+          "content_rules": {
+            "type": "array",
+            "description": "Search rules for the published lines, paths, commit message and identity. The config is published too, unless it is excluded.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "pattern"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Unique rule name. Exceptions refer to it."
+                },
+                "pattern": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Python regular expression, searched in one line at a time."
+                }
+              }
+            }
+          },
+          "exceptions": {
+            "type": "array",
+            "description": "Accepted findings. An exception ends when the matched line changes.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "rule",
+                "path",
+                "finding",
+                "reason"
+              ],
+              "properties": {
+                "rule": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Name of the content rule."
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Exact path of the finding, as the review prints it."
+                },
+                "finding": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{16}$",
+                  "description": "Fingerprint of the finding, as the review prints it."
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Why the finding may become public."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "version_groups": {
       "type": "array",
       "description": "Named release units for monorepo or multi-component projects.",

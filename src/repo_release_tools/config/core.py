@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import tomllib
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
 from glob import has_magic
 from pathlib import Path
 from typing import cast
@@ -26,6 +27,8 @@ from .model import (
     AUTODETECTED_CONFIG_BASENAME,
     CONFIG_FILE_CANDIDATES,
     CONFIG_SECTION_BY_FILE,
+    DEFAULT_APPROVAL_ENVIRONMENT,
+    DEFAULT_APPROVAL_SOURCES,
     DEFAULT_CHANGELOG,
     DEFAULT_CHANGELOG_WORKFLOW,
     DEFAULT_INIT_CONFIG,
@@ -55,6 +58,8 @@ from .model import (
     ArtifactTarget,
     CommandGroupEntry,
     ConsumedArtifact,
+    ContentException,
+    ContentRule,
     DocsConfig,
     DocsSkeletonConfig,
     EolConfig,
@@ -200,6 +205,27 @@ def load_primary_remote(cwd: Path) -> str:
         if is_missing_tool_rrt_error(exc):
             return "origin"
         raise ValueError(f"Failed to load primary_remote configuration: {exc}") from exc
+
+
+def load_publish_targets(cwd: Path) -> dict[str, PublishTarget]:
+    """Load ``[tool.rrt.publish_targets]`` from the rrt config in *cwd*, if available.
+
+    Only this table is read, so a problem elsewhere in the config cannot hide a target
+    that needs an approval. Returns an empty dict when no config file or no
+    ``[tool.rrt]`` section exists.
+
+    Raises:
+        ValueError: When the config cannot be read or the table is invalid.
+    """
+    for config_file in iter_config_files(cwd):
+        try:
+            raw = _load_raw_config(config_file)
+            return _load_publish_targets(raw.get("publish_targets", {}))
+        except MissingRrtConfigError:
+            continue
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Failed to load the publish targets: {exc}") from exc
+    return {}
 
 
 def load_git_config(cwd: Path) -> GitConfig:
@@ -1451,46 +1477,156 @@ def _load_field_targets(raw_targets: object) -> list[FieldTarget]:
     return targets
 
 
+def _refuse_unknown_keys(raw: dict[str, object], known: Iterable[str], where: str) -> None:
+    """Raise ``ValueError`` when *raw* has a key that is not in *known*."""
+    unknown = sorted(set(raw) - set(known))
+    if unknown:
+        raise ValueError(f"{where} has unknown key(s): {', '.join(unknown)}")
+
+
+def _load_string_tables(raw: object, keys: tuple[str, ...], where: str) -> list[dict[str, str]]:
+    """Parse an array of tables that hold exactly the non-empty strings *keys*.
+
+    Raises:
+        ValueError: When the shape is wrong, a key is missing or a key is unknown.
+    """
+    if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+        raise ValueError(f"{where} must be an array of tables")
+    specs = [_str_field(key, f"{where} entries must have a non-empty {key!r}") for key in keys]
+    entries: list[dict[str, str]] = []
+    for item in cast("list[dict[str, object]]", raw):
+        _refuse_unknown_keys(item, keys, f"{where} entry")
+        entries.append(cast("dict[str, str]", _walk_fields(item, specs)))
+    return entries
+
+
+def _publish_target_fields(where: str) -> list[FieldSpec]:
+    """Return the scalar and string-list fields of the publish target *where*."""
+
+    def text(key: str, default: str) -> FieldSpec:
+        return _str_field(key, f"{where} must have a non-empty {key!r}", default=default)
+
+    template_error = f"{where}.review_template must be a non-empty string"
+    return [
+        text("remote", ""),
+        text("branch", "main"),
+        text("message", "Initial commit"),
+        _str_list_field(
+            "exclude", f"{where}.exclude must be a list of non-empty strings", default=[]
+        ),
+        FieldSpec(
+            "require_approval",
+            bool,
+            default=False,
+            error=f"{where}.require_approval must be true or false",
+        ),
+        _str_list_field(
+            "approval_sources",
+            f"{where}.approval_sources must be a list of non-empty strings",
+            default=list(DEFAULT_APPROVAL_SOURCES),
+        ),
+        _str_field(
+            "approval_environment",
+            f"{where}.approval_environment must be a non-empty string",
+            default=DEFAULT_APPROVAL_ENVIRONMENT,
+        ),
+        replace(
+            _str_field("review_template", template_error, default=None), allow_none_default=True
+        ),
+    ]
+
+
+_APPROVAL_KEYS = frozenset(
+    {
+        "approval_sources",
+        "approval_environment",
+        "review_template",
+        "content_rules",
+        "exceptions",
+    }
+)
+
+
+def _is_about_approval(key: str) -> bool:
+    """Return whether *key* shows that a publish target is meant to have the gate.
+
+    That is a key only the gate uses, or a misspelled ``require_approval``. Such a typo
+    must not switch the gate off without a word.
+    """
+    if key == "require_approval":
+        return False
+    return (
+        key in _APPROVAL_KEYS
+        or "approv" in key.casefold()
+        or bool(difflib.get_close_matches(key.casefold(), ["require_approval"], cutoff=0.8))
+    )
+
+
+def _load_publish_target(name: str, raw_entry: object) -> PublishTarget:
+    """Parse one publish target.
+
+    Older configurations may carry an unknown key, so it is an error only when
+    :func:`_is_about_approval` says that the gate is involved.
+    """
+    where = f"publish_targets.{name}"
+    if not isinstance(raw_entry, dict):
+        raise ValueError(f"{where} must be a table")
+    entry = cast("dict[str, object]", raw_entry)
+    fields = _walk_fields(entry, _publish_target_fields(where))
+    if fields["require_approval"] or any(map(_is_about_approval, entry)):
+        _refuse_unknown_keys(entry, PublishTarget.__dataclass_fields__, where)
+    rules = _load_string_tables(
+        entry.get("content_rules", []), ("name", "pattern"), f"{where}.content_rules"
+    )
+    exceptions = _load_string_tables(
+        entry.get("exceptions", []), ("rule", "path", "finding", "reason"), f"{where}.exceptions"
+    )
+    target = PublishTarget(
+        remote=cast("str", fields["remote"]),
+        branch=cast("str", fields["branch"]),
+        message=cast("str", fields["message"]),
+        exclude=tuple(cast("list[str]", fields["exclude"])),
+        require_approval=cast("bool", fields["require_approval"]),
+        approval_sources=tuple(cast("list[str]", fields["approval_sources"])),
+        approval_environment=cast("str", fields["approval_environment"]),
+        review_template=cast("str | None", fields["review_template"]),
+        content_rules=tuple(ContentRule(**rule) for rule in rules),
+        exceptions=tuple(ContentException(**exception) for exception in exceptions),
+    )
+    try:
+        target.validate()
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from exc
+    return target
+
+
+def _refuse_shared_environment(targets: dict[str, PublishTarget]) -> None:
+    """Refuse two GitHub-approved targets that share an environment.
+
+    GitHub reports an approval per environment and run, not per target, so an approval
+    of one target would count for the other. It compares the names without case.
+    """
+    owners: dict[str, str] = {}
+    for name, target in targets.items():
+        if "github" not in target.approval_sources:
+            continue
+        owner = owners.setdefault(target.approval_environment.casefold(), name)
+        if owner != name:
+            raise ValueError(
+                f"publish_targets {owner!r} and {name!r} accept GitHub approvals and need "
+                "different values for approval_environment"
+            )
+
+
 def _load_publish_targets(raw_targets: object) -> dict[str, PublishTarget]:
     """Parse a table of named publish target entries into ``PublishTarget`` objects."""
     if not isinstance(raw_targets, dict):
         raise ValueError("publish_targets must be a table of named entries")
-    targets: dict[str, PublishTarget] = {}
-    for name, raw_entry in cast("dict[str, object]", raw_targets).items():
-        if not isinstance(raw_entry, dict):
-            raise ValueError(f"publish_targets.{name} must be a table")
-        typed_entry = cast("dict[str, object]", raw_entry)
-        fields = _walk_fields(
-            typed_entry,
-            [
-                _str_field(
-                    "remote", f"publish_targets.{name} must have a non-empty 'remote'", default=""
-                ),
-                _str_field(
-                    "branch",
-                    f"publish_targets.{name} must have a non-empty 'branch'",
-                    default="main",
-                ),
-                _str_field(
-                    "message",
-                    f"publish_targets.{name} must have a non-empty 'message'",
-                    default="Initial commit",
-                ),
-                _str_list_field(
-                    "exclude",
-                    f"publish_targets.{name}.exclude must be a list of non-empty strings",
-                    default=[],
-                ),
-            ],
-        )
-        target = PublishTarget(
-            remote=cast("str", fields["remote"]),
-            branch=cast("str", fields["branch"]),
-            message=cast("str", fields["message"]),
-            exclude=tuple(cast("list[str]", fields["exclude"])),
-        )
-        target.validate()
-        targets[name] = target
+    targets = {
+        name: _load_publish_target(name, raw_entry)
+        for name, raw_entry in cast("dict[str, object]", raw_targets).items()
+    }
+    _refuse_shared_environment(targets)
     return targets
 
 
@@ -1793,6 +1929,7 @@ __all__ = [
     "load_git_config",
     "load_or_autodetect_config",
     "load_primary_remote",
+    "load_publish_targets",
     "recommend_init_config",
     "recommend_init_config_for_go",
     "recommend_init_section_for_cargo",

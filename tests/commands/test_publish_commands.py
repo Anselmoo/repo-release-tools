@@ -1,0 +1,893 @@
+"""``rrt git publish-review`` and ``publish-snapshot`` against real temporary repositories."""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import stat
+import tomllib
+from collections.abc import Callable
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, NamedTuple
+from urllib.request import Request
+
+import pytest
+from publish_fixtures import CONFIRM, PublishRepo, isolate, run_git
+
+from repo_release_tools import cli
+from repo_release_tools.commands import _publish_render, publish_review
+from repo_release_tools.publish import approval, service, snapshot
+from repo_release_tools.publish.models import Finding, PublishReviewError
+from repo_release_tools.sync import github
+from repo_release_tools.workflow import git
+
+GATE = "require_approval = true"
+RULE = """
+[[tool.rrt.publish_targets.mirror.content_rules]]
+name = "host"
+pattern = 'internal\\.example\\.com'
+"""
+SECRET = "see internal.example.com\n"
+
+
+class Result(NamedTuple):
+    """Exit code and output of one command."""
+
+    code: int
+    out: str
+    err: str
+
+
+Run = Callable[..., Result]
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    isolate(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def run(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> Run:
+    """Run ``rrt git <arguments>`` in a directory through the real parser and handler."""
+
+    def _run(cwd: Path, *argv: str) -> Result:
+        monkeypatch.chdir(cwd)
+        args = cli.build_parser().parse_args(["git", *argv])
+        capsys.readouterr()
+        code = args.handler(args)
+        return Result(code, *capsys.readouterr())
+
+    return _run
+
+
+class Tty(io.StringIO):
+    """A text stream that claims to be a terminal."""
+
+    def isatty(self) -> bool:
+        """Return true."""
+        return True
+
+
+def _review(run: Run, repo: PublishRepo, *argv: str) -> dict[str, Any]:
+    return json.loads(run(repo.root, "publish-review", "mirror", "--json", *argv).out)
+
+
+def _approve(run: Run, repo: PublishRepo, *argv: str, answer: str | None = None) -> tuple[int, str]:
+    """Approve HEAD as a person at a terminal would. Return exit code and what was shown."""
+    if answer is None:
+        answer = _review(run, repo, *argv)["digest"][:8]
+    shown = Tty()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("sys.stdin", Tty(f"{answer}\n"))
+        patch.setattr("sys.stdout", shown)
+        code = run(repo.root, "publish-review", "mirror", "--approve", "HEAD", *argv).code
+    return code, shown.getvalue()
+
+
+def _publish(run: Run, repo: PublishRepo, *argv: str) -> Result:
+    return run(repo.root, "publish-snapshot", "mirror", CONFIRM, *argv)
+
+
+def _published_once(run: Run, repo: PublishRepo) -> None:
+    """Approve and publish the first snapshot."""
+    assert _approve(run, repo)[0] == 0
+    assert _publish(run, repo).code == 0
+
+
+# --- acceptance criteria of issue #332 ---------------------------------------
+
+
+def test_ac1_publish_without_a_needed_approval_names_files_and_findings(
+    tmp_path: Path, run: Run
+) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE, more=RULE)
+    repo.commit({"docs/new.md": f"one\n{SECRET}"})
+    result = _publish(run, repo)
+    assert result.code == 1
+    assert "not approved" in result.err
+    assert "rrt git publish-review mirror" in result.err
+    for text in ("docs/new.md", "sub/open.txt", "host: docs/new.md:2", "no approval recorded"):
+        assert text in result.out
+    assert "internal.example.com" not in result.out + result.err
+    assert repo.published() == []
+
+
+def test_ac2_a_clean_change_of_a_public_file_passes_without_approval(
+    tmp_path: Path, run: Run
+) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE, more=RULE)
+    _published_once(run, repo)
+    repo.commit({"sub/open.txt": "changed\n"})
+    result = _publish(run, repo)
+    assert result.code == 0
+    assert "No approval needed" in result.out
+    assert run_git(repo.mirror, "show", "main:sub/open.txt") == "changed"
+    assert run_git(repo.mirror, "rev-list", "--count", "main") == "1"
+
+    repo.commit({"sub/open.txt": SECRET})
+    refused = _publish(run, repo)
+    assert refused.code == 1
+    assert "host: sub/open.txt:1" in refused.out
+
+
+def test_ac3_an_approval_counts_for_one_commit_and_one_target(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    other = PublishRepo.bare(tmp_path / "other.git")
+    repo.configure(
+        GATE,
+        f'[tool.rrt.publish_targets.other]\nremote = "{other.as_posix()}"\n'
+        'require_approval = true\nexclude = ["internal/*"]',
+    )
+    repo.commit()
+    assert _approve(run, repo)[0] == 0
+    assert run(repo.root, "publish-snapshot", "other", CONFIRM).code == 1
+    assert run_git(other, "for-each-ref") == ""
+
+    repo.git("commit", "-q", "--allow-empty", "-m", "same tree, other commit")
+    assert _publish(run, repo).code == 1
+    assert repo.published() == []
+
+
+def test_ac4_an_unreadable_mirror_or_an_invalid_rule_stops(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    repo.mirror.rename(tmp_path / "gone.git")
+    assert run(repo.root, "publish-review", "mirror").code == 3
+    refused = _publish(run, repo)
+    assert refused.code == 1
+    assert "Cannot read the mirror" in refused.err
+    assert run(repo.root, "publish-snapshot", "mirror", "--dry-run").code == 1
+
+    (tmp_path / "gone.git").rename(repo.mirror)
+    repo.configure(GATE, RULE.replace("internal", "("))
+    repo.commit()
+    for command in (("publish-review", "mirror"), ("publish-snapshot", "mirror", CONFIRM)):
+        result = run(repo.root, *command)
+        assert result.code == 1
+        assert "invalid pattern" in result.err
+    assert repo.published() == []
+
+
+def test_ac5_the_first_publish_lists_every_file_as_new(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    data = _review(run, repo)
+    assert data["new"] == ["pyproject.toml", "sub/open.txt"]
+    assert data["needs_approval"] is True
+    assert data["approved"] is False
+    assert data["changed"] == data["removed"] == data["unchecked"] == data["findings"] == []
+
+
+class _Links(HTMLParser):
+    """Collect everything in a page that could load something."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.loading: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Record scripts, links and sources."""
+        if tag in ("script", "link", "img", "iframe") or {"src", "href"} & {a for a, _ in attrs}:
+            self.loading.append(tag)
+
+
+def test_ac6_the_page_is_self_contained_and_a_template_can_replace_it(
+    tmp_path: Path, run: Run
+) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    page = Path(_review(run, repo)["page"])
+    parser = _Links()
+    parser.feed(page.read_text(encoding="utf-8"))
+    assert parser.loading == []
+
+    repo.configure(f'{GATE}\nreview_template = "internal/review.html"')
+    repo.commit({"internal/review.html": "<h1>OURS</h1>$digest$decisions"})
+    data = _review(run, repo)
+    text = Path(data["page"]).read_text(encoding="utf-8")
+    assert text.startswith(f"<h1>OURS</h1>{data['digest']}")
+    assert "sub/open.txt" in text
+
+    repo.commit({"internal/review.html": "$digest"})
+    assert "$decisions" in run(repo.root, "publish-review", "mirror").err
+    repo.commit({"internal/review.html": b"\xff"})
+    assert "Cannot read the review template" in run(repo.root, "publish-review", "mirror").err
+
+
+def test_ac7_file_content_is_escaped_on_the_page(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    repo.commit({"evil.md": "<script>alert(1)</script>\n"})
+    text = Path(_review(run, repo)["page"]).read_text(encoding="utf-8")
+    assert "<script" not in text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in text
+
+
+def test_ac8_without_the_gate_a_publish_needs_no_approval(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path)
+    result = _publish(run, repo)
+    assert result.code == 0
+    assert "approv" not in result.out.lower()
+    assert repo.published() == ["pyproject.toml", "sub/open.txt"]
+    log = run_git(repo.mirror, "log", "--format=%an|%s|%P", "main")
+    assert log == "Tester|Initial commit|"
+    assert repo.git("for-each-ref", "refs/rrt") == ""
+
+
+# --- the gate end to end ------------------------------------------------------
+
+
+def test_nothing_local_changes_when_a_snapshot_is_published(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    repo.write({"untracked.txt": "mine\n"})
+    before = repo.state()
+    _published_once(run, repo)
+    assert repo.state() == before
+    assert (repo.root / "internal" / "plain.txt").read_text() == "private\n"
+
+
+@pytest.mark.parametrize("gate", ["", GATE])
+def test_a_commit_hook_cannot_add_a_file(tmp_path: Path, run: Run, gate: str) -> None:
+    repo = PublishRepo(tmp_path, gate=gate)
+    hook = repo.root / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho x > smuggled.txt\ngit add smuggled.txt\n")
+    hook.chmod(0o755)
+    if gate:
+        _published_once(run, repo)
+    else:
+        assert _publish(run, repo).code == 0
+    assert repo.published() == ["pyproject.toml", "sub/open.txt"]
+    assert not (repo.root / "smuggled.txt").exists()
+
+
+@pytest.mark.parametrize("gate", ["", GATE])
+def test_the_pre_push_hook_still_runs(tmp_path: Path, run: Run, gate: str) -> None:
+    """git-lfs uploads its files there."""
+    repo = PublishRepo(tmp_path, gate=gate)
+    if gate:
+        assert _approve(run, repo)[0] == 0
+    hook = repo.root / ".git" / "hooks" / "pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho stopped by hook >&2\nexit 1\n")
+    hook.chmod(0o755)
+    result = _publish(run, repo)
+    assert result.code == 1
+    assert "stopped by hook" in result.err
+    assert repo.published() == []
+
+
+def _move_mirror(repo: PublishRepo) -> str:
+    """Let someone else push to the mirror. Return the new commit."""
+    commit = repo.git("commit-tree", "-m", "other", "HEAD:sub")
+    repo.git("push", "-q", "--force", str(repo.mirror), f"{commit}:refs/heads/main")
+    return commit
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_a_mirror_that_moves_before_the_push_is_not_overwritten(
+    tmp_path: Path, run: Run, monkeypatch: pytest.MonkeyPatch, first: bool
+) -> None:
+    """The lease holds for an empty mirror as well as for a published one."""
+    repo = PublishRepo(tmp_path, gate=GATE)
+    if not first:
+        _published_once(run, repo)
+        repo.commit({"sub/open.txt": "changed\n"})
+    else:
+        assert _approve(run, repo)[0] == 0
+    moved: list[str] = []
+    push = snapshot.push_snapshot
+
+    def late(*args: Any, **kwargs: Any) -> None:
+        moved.append(_move_mirror(repo))
+        push(*args, **kwargs)
+
+    monkeypatch.setattr(service, "push_snapshot", late)
+    result = _publish(run, repo)
+    assert result.code == 1
+    assert "The mirror changed since the review" in result.err
+    assert run_git(repo.mirror, "rev-parse", "main") == moved[0]
+
+
+def test_a_mirror_that_moves_after_the_approval_needs_a_new_one(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    assert _approve(run, repo)[0] == 0
+    commit = _move_mirror(repo)
+    result = _publish(run, repo)
+    assert result.code == 1
+    assert "for another target, commit or review result" in result.out
+    assert run_git(repo.mirror, "rev-parse", "main") == commit
+
+
+def test_a_changed_message_or_exclude_needs_a_new_approval(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    code, shown = _approve(run, repo, "--message", "Hello you", "--exclude", "x*")
+    assert code == 0
+    command = f"rrt git publish-snapshot mirror --message 'Hello you' --exclude 'x*' {CONFIRM}"
+    assert command in shown
+    assert _publish(run, repo).code == 1
+    other = _publish(run, repo, "--message", "Hi", "--exclude", "x*")
+    assert "rrt git publish-review mirror --message Hi --exclude 'x*'" in " ".join(
+        other.err.split()
+    )
+    assert _publish(run, repo, "--message", "Hello you", "--exclude", "x*").code == 0
+    assert run_git(repo.mirror, "log", "--format=%s", "main") == "Hello you"
+
+
+@pytest.mark.parametrize("target", [None, "open", "alias"])
+def test_a_gated_mirror_has_no_way_around(tmp_path: Path, run: Run, target: str | None) -> None:
+    """Neither a bare remote nor another target reaches a mirror that needs an approval."""
+    repo = PublishRepo(tmp_path)
+    url = repo.mirror.as_posix()
+    repo.git("remote", "add", "public", url)
+    repo.configure(
+        GATE,
+        f'[tool.rrt.publish_targets.open]\nremote = "{tmp_path.as_posix()}/open.git"\n'
+        '[tool.rrt.publish_targets.alias]\nremote = "public"',
+    )
+    repo.commit()
+    PublishRepo.bare(tmp_path / "open.git")
+    named = [target] if target else []
+    remotes = [[]] if target == "alias" else [["--remote", url], ["--remote", "public"]]
+    for remote in remotes:
+        result = run(repo.root, "publish-snapshot", *named, *remote, CONFIRM)
+        assert result.code == 1
+        assert "mirror" in result.err and "needs an approval" in " ".join(result.err.split())
+        assert ("Name a publish target" in result.err) is (target is None)
+    assert repo.published() == []
+    replaced = _publish(run, repo, "--remote", f"{tmp_path.as_posix()}/open.git")
+    assert replaced.code == 1
+    assert "cannot be replaced" in replaced.err
+    assert run(repo.root, "publish-snapshot", "open", CONFIRM).code == 0
+    for alias in ("public", url.replace("mirror.git", "MIRROR.git")):
+        repo.git("remote", "set-url", "public", url if alias == "public" else alias)
+        other = run(repo.root, "publish-snapshot", "alias", "--branch", "dev", CONFIRM)
+        assert other.code == 1
+        assert "same repository as 'mirror'" in " ".join(other.err.split())
+    assert run_git(repo.mirror, "for-each-ref") == ""
+
+
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        ("require_aproval = true", "unknown key.*require_aproval"),
+        ("Require-Approval = true", "unknown key.*Require-Approval"),
+        ('approval_source = ["note"]', "unknown key.*approval_source"),
+        ('approval_sources = ["note"]\nexcludes = ["x"]', "unknown key.*excludes"),
+        ('require_approval = "yes"', "must be true or false"),
+    ],
+)
+def test_a_misspelled_gate_is_an_error(tmp_path: Path, run: Run, config: str, message: str) -> None:
+    repo = PublishRepo(tmp_path, gate=config)
+    for argv in (["mirror"], ["--remote", str(repo.mirror)]):
+        result = run(repo.root, "publish-snapshot", *argv, CONFIRM)
+        assert result.code == 1
+        assert re.search(message, result.err)
+    assert repo.published() == []
+
+
+def test_a_mirror_equal_to_the_primary_push_url_is_refused(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    origin = PublishRepo.bare(tmp_path / "origin.git")
+    repo.git("remote", "add", "origin", str(origin))
+    repo.git("remote", "add", "public", str(repo.mirror))
+    repo.git("remote", "set-url", "--push", "public", str(origin))
+    repo.write(
+        {
+            "pyproject.toml": (repo.root / "pyproject.toml")
+            .read_text()
+            .replace(repo.mirror.as_posix(), "public")
+        }
+    )
+    repo.commit()
+    for command in ("publish-review", "publish-snapshot"):
+        result = run(repo.root, command, "mirror")
+        assert result.code == 1
+        assert "same URL as origin" in result.err
+
+
+# --- exceptions and unchecked files -------------------------------------------
+
+
+def test_the_printed_exception_accepts_the_finding(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE, more=RULE)
+    _published_once(run, repo)
+    repo.commit({"sub/open.txt": f"{SECRET}{SECRET}"})
+    shown = run(repo.root, "publish-review", "mirror").out
+    block = shown[shown.index("[[tool.rrt") :]
+    assert block.count("[[tool.rrt") == 1
+    repo.configure(GATE, RULE + block)
+    repo.commit()
+    data = _review(run, repo)
+    assert data["needs_approval"] is False
+    assert [(f["path"], f["line"]) for f in data["excepted"]] == [
+        ("sub/open.txt", 1),
+        ("sub/open.txt", 2),
+    ]
+    assert "say why" in data["excepted"][0]["reason"]
+    assert "Excepted findings (2)" in _publish(run, repo).out
+
+
+def test_exception_blocks_are_valid_toml_for_any_name() -> None:
+    names = ['a"b\\c', "tab\there", "\u202egnp.exe", "\U000e0101", "ä.txt", "\x7f"]
+    findings = [Finding("r", name, 1, "x", "0" * 16) for name in (*names, "bad\udcff")]
+    text = _publish_render.exception_blocks("my target", findings)
+    entries = tomllib.loads(text)["tool"]["rrt"]["publish_targets"]["my target"]["exceptions"]
+    assert [entry["path"] for entry in entries] == names
+    assert "\u202e" not in text
+
+
+def test_a_changed_binary_needs_an_approval(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    repo.commit({"logo.bin": b"\0one"})
+    _published_once(run, repo)
+    repo.commit({"logo.bin": b"\0two"})
+    data = _review(run, repo)
+    assert (data["new"], data["changed"], data["unchecked"]) == ([], ["logo.bin"], ["logo.bin"])
+    assert "Not checked (1)" in _publish(run, repo).out
+
+
+# --- publish-review -------------------------------------------------------------
+
+
+def test_review_output_never_shows_the_match_or_the_digest(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE, more=RULE)
+    commit = repo.commit({"docs/a\x1b[2J.md": SECRET})
+    result = run(repo.root, "publish-review", "mirror")
+    assert result.code == 1
+    assert "internal.example.com" not in result.out
+    assert "\x1b[2J" not in result.out
+    data = _review(run, repo)
+    assert data["digest"][:8] not in result.out
+    assert f"publish-review mirror --approve {commit}" in result.out
+    assert data["findings"][0].keys() == {"rule", "path", "line", "fingerprint"}
+    assert "internal.example.com" in Path(data["page"]).read_text()
+
+
+def test_the_page_lies_in_the_git_directory_for_the_owner_only(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    page = Path(_review(run, repo)["page"])
+    assert page == repo.root / ".git" / "rrt" / "publish-review-mirror.html"
+    assert stat.S_IMODE(page.stat().st_mode) == 0o600
+    page.chmod(0o644)
+    _review(run, repo)
+    assert stat.S_IMODE(page.stat().st_mode) == 0o600
+    assert [entry.name for entry in page.parent.iterdir()] == [page.name]
+
+
+def test_output_must_not_become_part_of_a_snapshot(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    repo.commit({".gitignore": "build/\n"})
+    refused = run(repo.root / "sub", "publish-review", "mirror", "--output", "page.html")
+    assert refused.code == 1
+    assert "not ignored" in refused.err
+    outside = str(tmp_path / "new" / "page.html")
+    for output in ("build/page.html", ".git/page.html", outside):
+        assert _review(run, repo, "--output", output)["page"] == str((repo.root / output).resolve())
+        assert (repo.root / output).is_file()
+    unwritable = run(repo.root, "publish-review", "mirror", "--output", str(tmp_path))
+    assert unwritable.code == 1
+    assert "Cannot write the review page" in unwritable.err
+
+
+def test_an_ungated_target_can_be_reviewed_but_not_approved(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path)
+    result = run(repo.root, "publish-review", "mirror")
+    assert result.code == 0
+    assert "requires no approval" in result.out
+    assert _review(run, repo)["needs_approval"] is False
+    code, _ = _approve(run, repo)
+    assert code == 1
+
+
+def test_review_of_uncommitted_changes_covers_the_commit_only(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    repo.write({"sub/open.txt": "draft\n"})
+    result = run(repo.root, "publish-review", "mirror")
+    assert "covers the last commit only" in result.err
+    page = repo.root / ".git" / "rrt" / "publish-review-mirror.html"
+    assert "draft" not in page.read_text()
+
+
+def test_unknown_target_and_missing_configuration(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    assert "No publish target named 'nope'" in run(repo.root, "publish-review", "nope").err
+    outside = run(tmp_path, "publish-review", "mirror")
+    assert (outside.code, "not inside a Git work tree" in outside.err) == (1, True)
+    (repo.root / "pyproject.toml").unlink()
+    missing = run(repo.root / "sub", "publish-review", "mirror")
+    assert missing.code == 1
+    assert missing.err
+
+
+# --- approve ----------------------------------------------------------------------
+
+
+def test_the_approval_is_recorded_with_name_and_shared_by_a_push(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    code, shown = _approve(run, repo)
+    assert code == 0
+    page = str(repo.root / ".git" / "rrt" / "publish-review-mirror.html")
+    assert shown.index(page) < shown.index("sub/open.txt") < shown.index("To approve, type")
+    assert "git push origin refs/notes/rrt/publish-approvals" in shown
+    (noted,) = approval.read_notes(repo.root, repo.git("rev-parse", "HEAD"))
+    assert (noted.approver, noted.source) == ("Tester <t@example.com>", "note")
+    assert _review(run, repo)["approved"] is True
+    again = run(repo.root, "publish-review", "mirror", "--approve", "HEAD")
+    assert again.code == 0
+    assert "Approved by Tester <t@example.com> (note)" in again.out
+
+
+def test_a_wrong_answer_records_nothing(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    code, shown = _approve(run, repo, answer="00000000")
+    assert code == 1
+    assert "Not approved" in shown
+    assert approval.read_notes(repo.root, repo.git("rev-parse", "HEAD")) == ()
+
+
+def test_no_terminal_no_approval(tmp_path: Path, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    monkeypatch.setattr("sys.stdin", io.StringIO("x\n"))
+    result = run(repo.root, "publish-review", "mirror", "--approve", "HEAD")
+    assert result.code == 1
+    assert "person at a terminal" in result.err
+
+
+def test_only_the_commit_that_would_be_published_can_be_approved(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    repo.commit({"sub/open.txt": "two\n"})
+    for commit in ("HEAD~1", "no-such-ref", "-x"):
+        result = run(repo.root, "publish-review", "mirror", f"--approve={commit}")
+        assert result.code == 1
+        assert "is not the commit that would be published" in result.err
+
+
+def test_a_target_without_the_note_source_refuses_the_terminal(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=f'{GATE}\napproval_sources = ["gitlab"]')
+    result = run(repo.root, "publish-review", "mirror", "--approve", "HEAD")
+    assert result.code == 1
+    assert "'note' is not in its approval_sources" in result.err
+
+
+def test_an_approver_needs_a_name(tmp_path: Path) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    repo.git("config", "--unset", "user.name")
+    assert publish_review._approver(repo.root) == ""
+
+
+# --- approvals from CI ------------------------------------------------------------
+
+
+def _gitlab(monkeypatch: pytest.MonkeyPatch, commit: str) -> None:
+    for name, value in {
+        "CI": "true",
+        "GITLAB_CI": "true",
+        "CI_COMMIT_SHA": commit,
+        "CI_JOB_MANUAL": "true",
+        "CI_COMMIT_REF_PROTECTED": "true",
+        "GITLAB_USER_LOGIN": "ann",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_a_manual_gitlab_job_approves_the_reviewed_digest_only(
+    tmp_path: Path, run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = PublishRepo(tmp_path, gate=f'{GATE}\napproval_sources = ["gitlab"]')
+    digest = _review(run, repo)["digest"]
+    _gitlab(monkeypatch, repo.git("rev-parse", "HEAD"))
+    assert "no expected digest" in _publish(run, repo).out
+    wrong = _publish(run, repo, "--expect-digest", "0" * 64)
+    assert wrong.code == 1
+    assert "differs from the reviewed one" in wrong.out
+    assert repo.published() == []
+    result = _publish(run, repo, "--expect-digest", digest)
+    assert result.code == 0
+    assert "Approved by ann (gitlab)" in result.out
+
+
+def test_a_protected_github_environment_approves(
+    tmp_path: Path, run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = PublishRepo(tmp_path, gate=f'{GATE}\napproval_sources = ["note", "github"]')
+    digest = _review(run, repo)["digest"]
+    for name, value in {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_SHA": repo.git("rev-parse", "HEAD"),
+        "GITHUB_RUN_ID": "7",
+        "GITHUB_REPOSITORY": "acme/source",
+        "GITHUB_TOKEN": "t",
+    }.items():
+        monkeypatch.setenv(name, value)
+    entry = {
+        "state": "approved",
+        "environments": [{"name": "publish"}],
+        "user": {"login": "ann", "type": "User"},
+        "comment": "",
+    }
+    asked: list[str] = []
+
+    def fetch_json(request: Request, **_: object) -> Any:
+        asked.append(request.full_url)
+        return [entry]
+
+    monkeypatch.setattr(github, "fetch_json", fetch_json)
+    assert _publish(run, repo).code == 1
+    assert asked == []
+    result = _publish(run, repo, "--expect-digest", digest)
+    assert result.code == 0
+    assert "Approved by ann (github)" in result.out
+    assert "acme/source/actions/runs/7/approvals" in asked[0]
+
+
+def test_an_expected_digest_must_match_even_when_nothing_is_to_decide(
+    tmp_path: Path, run: Run
+) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    _published_once(run, repo)
+    repo.commit({"sub/open.txt": "changed\n"})
+    assert _publish(run, repo, "--expect-digest", "0" * 64).code == 1
+    assert _publish(run, repo, "--expect-digest", _review(run, repo)["digest"]).code == 0
+
+
+def test_an_expected_digest_without_a_gate_is_refused(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path)
+    result = _publish(run, repo, "--expect-digest", "0" * 64)
+    assert result.code == 1
+    assert "require_approval" in result.err
+    assert repo.published() == []
+
+
+# --- publish-snapshot, with and without a gate ------------------------------------
+
+
+@pytest.mark.parametrize("start", [".", "sub"])
+def test_excludes_hold_for_unusual_names_and_from_a_subdirectory(
+    tmp_path: Path, run: Run, start: str
+) -> None:
+    repo = PublishRepo(tmp_path)
+    result = run(repo.root / start, "publish-snapshot", "mirror", CONFIRM, "--exclude", "pypro*")
+    assert result.code == 0
+    assert repo.published() == ["sub/open.txt"]
+
+
+@pytest.mark.parametrize("gate", ["", GATE])
+def test_preview_pushes_nothing_and_says_what_a_push_would_do(
+    tmp_path: Path, run: Run, gate: str
+) -> None:
+    repo = PublishRepo(tmp_path, gate=gate)
+    before = repo.state()
+    for argv in ([], ["--dry-run"], ["--dry-run", CONFIRM]):
+        result = run(repo.root, "publish-snapshot", "mirror", *argv)
+        assert result.code == 0
+        assert "[DRY RUN]" in result.out
+        assert "nothing was pushed" in result.out
+        assert ("Refusing to push without" in result.out) is (CONFIRM not in argv)
+        assert "Would leave out internal/plain.txt" in result.out
+        lease = "--force-with-lease=refs/heads/main:" if gate else "--force"
+        assert f"git push {lease} -- {repo.mirror}" in result.out
+        assert ("Not approved" in result.out) is bool(gate)
+    assert repo.published() == []
+    assert repo.state() == before
+
+
+def test_a_gated_preview_shows_the_approval(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    assert _approve(run, repo)[0] == 0
+    result = run(repo.root, "publish-snapshot", "mirror", "--dry-run")
+    assert result.code == 0
+    assert "Approved by Tester" in result.out
+
+
+@pytest.mark.parametrize("gate", ["", GATE])
+def test_uncommitted_changes_are_refused_and_kept(tmp_path: Path, run: Run, gate: str) -> None:
+    repo = PublishRepo(tmp_path, gate=gate)
+    draft = repo.root / "sub" / "open.txt"
+    draft.write_text("uncommitted\n")
+    result = _publish(run, repo)
+    assert result.code == 1
+    assert "uncommitted changes" in result.err
+    preview = run(repo.root, "publish-snapshot", "mirror", "--dry-run")
+    assert preview.code == 0
+    assert "A real run would refuse" in preview.out
+    assert draft.read_text() == "uncommitted\n"
+    assert repo.published() == []
+
+
+def test_untracked_files_stay_private_and_do_not_block(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path)
+    repo.write({"notes.txt": "untracked\n"})
+    assert _publish(run, repo).code == 0
+    assert "notes.txt" not in repo.published()
+    assert (repo.root / "notes.txt").exists()
+
+
+@pytest.mark.parametrize("argv", [[CONFIRM], ["--dry-run"]])
+def test_an_unreadable_file_list_stops(
+    tmp_path: Path, run: Run, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    """Without the list the excludes cannot be applied, so nothing may be pushed."""
+    repo = PublishRepo(tmp_path)
+    monkeypatch.setattr(git, "tracked_paths", lambda root: None)
+    result = run(repo.root, "publish-snapshot", "mirror", *argv)
+    assert result.code == 1
+    assert "Cannot list the tracked files" in result.err
+    assert repo.published() == []
+
+
+@pytest.mark.parametrize("gate", ["", GATE])
+def test_a_remote_that_looks_like_an_option_runs_no_command(
+    tmp_path: Path, run: Run, gate: str
+) -> None:
+    """``--receive-pack=<command>`` must reach git as a repository, not as an option."""
+    repo = PublishRepo(tmp_path)
+    marker = tmp_path / "ran"
+    evil = f"--receive-pack=touch {marker}"
+    config = (repo.root / "pyproject.toml").read_text().replace(repo.mirror.as_posix(), evil)
+    repo.commit({"pyproject.toml": config.replace("exclude =", f"{gate}\nexclude =")})
+    argvs = [["mirror"]] if gate else [["mirror"], [f"--remote={evil}"]]
+    for argv in argvs:
+        assert run(repo.root, "publish-snapshot", *argv, CONFIRM).code == 1
+    assert not marker.exists()
+
+
+def test_the_primary_remote_is_never_overwritten(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path)
+    repo.git("remote", "add", "origin", str(repo.mirror))
+    for argv in (["mirror"], ["--remote", "origin"], ["--remote", f"{repo.mirror}/"]):
+        for extra in ([CONFIRM], ["--dry-run"]):
+            result = run(repo.root, "publish-snapshot", *argv, *extra)
+            assert result.code == 1
+            assert "same URL as origin" in result.err
+    assert repo.published() == []
+
+
+def test_origin_may_be_the_mirror_when_another_remote_is_primary(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path)
+    repo.git("remote", "add", "origin", str(repo.mirror))
+    config = (repo.root / "pyproject.toml").read_text()
+    primary = '[tool.rrt]\nprimary_remote = "gitlab"\n\n[[tool.rrt.version_targets]]'
+    repo.commit({"pyproject.toml": config.replace("[[tool.rrt.version_targets]]", primary)})
+    for remote in ("origin", str(repo.mirror)):
+        assert run(repo.root, "publish-snapshot", "--remote", remote, CONFIRM).code == 0
+
+
+@pytest.mark.parametrize("gate", ["", GATE])
+def test_an_operation_in_progress_blocks(tmp_path: Path, run: Run, gate: str) -> None:
+    repo = PublishRepo(tmp_path, gate=gate)
+    (repo.root / ".git" / "rebase-merge").mkdir()
+    for argv in ([CONFIRM], ["--dry-run"]):
+        result = run(repo.root, "publish-snapshot", "mirror", *argv)
+        assert result.code == 1
+        assert "Cannot publish while a rebase is in progress" in result.err
+
+
+def test_a_failed_push_leaves_nothing_behind_and_hides_credentials(
+    tmp_path: Path, run: Run
+) -> None:
+    repo = PublishRepo(tmp_path)
+    before = repo.state()
+    url = f"file://bob:s3cret@localhost{tmp_path}/missing.git"
+    result = run(repo.root, "publish-snapshot", "--remote", url, CONFIRM)
+    assert result.code == 1
+    assert "git push failed" in result.err
+    assert "s3cret" not in result.out + result.err
+    assert repo.state() == before
+
+
+def test_every_push_url_of_an_ungated_remote_is_used(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path)
+    second = PublishRepo.bare(tmp_path / "second.git")
+    repo.git("remote", "add", "public", str(repo.mirror))
+    for url in (repo.mirror, second):
+        repo.git("remote", "set-url", "--add", "--push", "public", str(url))
+    assert run(repo.root, "publish-snapshot", "--remote", "public", CONFIRM).code == 0
+    assert run_git(second, "rev-parse", "main") == run_git(repo.mirror, "rev-parse", "main")
+
+
+def test_a_detached_checkout_stays_detached(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path)
+    repo.git("checkout", "-q", "--detach")
+    before = repo.state()
+    assert _publish(run, repo).code == 0
+    assert repo.state() == before
+
+
+def test_full_branch_names_work_and_tags_do_not(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path)
+    assert _publish(run, repo, "--branch", "refs/heads/dev").code == 0
+    assert repo.published("dev") == ["pyproject.toml", "sub/open.txt"]
+    refused = _publish(run, repo, "--branch", "refs/tags/v1")
+    assert refused.code == 1
+    assert "is not a branch" in refused.err
+
+
+def test_publishing_without_a_configuration(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path)
+    for project in (None, '[project]\nname = "x"\n'):
+        (repo.root / "pyproject.toml").unlink(missing_ok=True)
+        repo.commit({"pyproject.toml": project} if project else {})
+        result = run(repo.root, "publish-snapshot", "--remote", str(repo.mirror), CONFIRM)
+        assert result.code == 0, result.err
+    named = _publish(run, repo)
+    assert named.code == 1
+    assert named.err
+    none = run(repo.root, "publish-snapshot", CONFIRM)
+    assert "No --remote given and no config target resolved one" in none.err
+
+
+def test_a_configuration_that_cannot_be_read_stops(tmp_path: Path, run: Run) -> None:
+    """Whether it asks for an approval is unknown."""
+    repo = PublishRepo(tmp_path)
+    repo.commit({"pyproject.toml": "[tool.rrt"})
+    result = run(repo.root, "publish-snapshot", "--remote", str(repo.mirror), CONFIRM)
+    assert result.code == 1
+    assert "Failed to load the publish targets" in result.err
+    assert repo.published() == []
+
+
+# --- service ----------------------------------------------------------------------
+
+
+def test_the_service_refuses_a_gated_publish_without_its_own_decision(tmp_path: Path) -> None:
+    """No caller can leave the review out or bring one for another target."""
+    repo = PublishRepo(tmp_path, gate=GATE)
+    other = PublishRepo.bare(tmp_path / "other.git")
+    request = service.resolve_request(repo.root, target="mirror")
+    with pytest.raises(PublishReviewError, match="not approved"):
+        service.publish(repo.root, request)
+    review = service.review_request(repo.root, request)
+    denied = service.authorize(repo.root, request, review, environ={})
+    with pytest.raises(PublishReviewError, match="not approved"):
+        service.publish(repo.root, request, denied)
+    (repo.root / "sub" / "open.txt").write_text("dirty")
+    allowed = service.Decision(review, allowed=True)
+    with pytest.raises(PublishReviewError, match="uncommitted"):
+        service.publish(repo.root, request, allowed)
+    repo.git("checkout", "-q", "sub/open.txt")
+    repo.git("config", f"url.{other}.insteadOf", str(repo.mirror))
+    with pytest.raises(PublishReviewError, match="another mirror"):
+        service.publish(repo.root, request, allowed)
+    with pytest.raises(PublishReviewError, match="needs a publish target"):
+        service.review_request(repo.root, service.PublishRequest("x", "main", "m"))
+    assert repo.published() == []
+
+
+def test_a_missing_git_program_stops_the_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", "")
+    with pytest.raises(PublishReviewError, match="git could not run"):
+        snapshot.push_snapshot(tmp_path, "x", "c" * 40, "main", lease=None, pinned=False)
+
+
+@pytest.mark.parametrize(
+    ("text", "secrets", "expected"),
+    [
+        ("fatal: 'https://u:p@h/x.git/' gone", (), "fatal: 'https://h/x.git/' gone"),
+        ("at https://u:p'w@h/x.git", ("https://u:p'w@h/x.git",), "at https://h/x.git"),
+        ("ssh://git:p@h/x and https://h/y?token=1", (), "ssh://git@h/x and https://h/y"),
+        ("no url", (), "no url"),
+    ],
+)
+def test_redact(text: str, secrets: tuple[str, ...], expected: str) -> None:
+    assert snapshot.redact(text, *secrets) == expected

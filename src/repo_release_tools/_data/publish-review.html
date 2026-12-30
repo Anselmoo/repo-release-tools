@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Publish review: $target</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --text: #1f2328; --page: #ffffff; --soft: #f6f8fa; --line: #d1d9e0; --quiet: #59636e;
+  --add: #dafbe1; --del: #ffebe9; --mark: #ffd33d; --mark-text: #1f2328; --warn: #9a6700;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #e6edf3; --page: #0d1117; --soft: #161b22; --line: #3d444d; --quiet: #9198a1;
+    --add: #12361f; --del: #4a1b1d; --mark: #e3b341; --mark-text: #0d1117; --warn: #d29922;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 64rem; padding: 1.5rem 1rem 4rem; color: var(--text); background: var(--page); font: 1rem/1.5 system-ui, sans-serif; }
+h1, h2, h3 { line-height: 1.25; }
+h2 { margin-top: 2.5rem; border-bottom: 1px solid var(--line); padding-bottom: .3rem; }
+code, pre { font-family: ui-monospace, Consolas, monospace; font-size: .875rem; }
+code, pre, dd { overflow-wrap: anywhere; }
+pre { margin: .5rem 0; padding: .75rem; white-space: pre-wrap; background: var(--soft); border: 1px solid var(--line); border-radius: 6px; }
+ul { list-style: none; margin: 0; padding: 0; }
+li { margin: .5rem 0; }
+li p { margin: .25rem 0; }
+summary { cursor: pointer; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; margin: 1rem 0; }
+dt { color: var(--quiet); }
+dd { margin: 0; }
+mark { background: var(--mark); color: var(--mark-text); }
+.lines { white-space: pre-wrap; }
+.notice { border-left: 4px solid var(--warn); padding: .5rem 1rem; background: var(--soft); }
+.unchecked { color: var(--warn); }
+.file, .hunk, .note { color: var(--quiet); }
+.add { background: var(--add); }
+.del { background: var(--del); }
+</style>
+</head>
+<body>
+<header>
+<p class="notice">Internal page. It quotes content that may not be public. Do not publish or commit it.</p>
+<h1>Publish review: $target</h1>
+<p><strong>$status</strong> ($summary)</p>
+<dl>
+<dt>Remote</dt><dd><code>$remote_url</code></dd>
+<dt>Branch</dt><dd><code>$branch</code></dd>
+<dt>Source commit</dt><dd><code>$commit</code></dd>
+<dt>Public now</dt><dd><code>$published</code></dd>
+<dt>Message</dt><dd class="lines">$message</dd>
+<dt>Identity</dt><dd class="lines">$identity</dd>
+<dt>Digest</dt><dd><code>$digest</code></dd>
+</dl>
+</header>
+<main>
+<h2>Decisions</h2>
+$decisions
+<h2>Other changes</h2>
+$changes
+</main>
+</body>
+</html>

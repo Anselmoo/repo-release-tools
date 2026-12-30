@@ -25,6 +25,8 @@ summary first, followed by the details needed to act on the result.
   no-history snapshot of tracked content to a secondary remote (e.g. a public
   mirror); `--exclude` drops specific paths (secrets, internal docs) from
   that snapshot. It refuses to run while tracked files have uncommitted changes.
+  `rrt git publish-review` shows what the push would make public. A target with
+  `require_approval = true` is published only after a person approved that.
   `rrt git backport-from-target` is the read-only counterpart:
   it fetches a publish target and lists commits pending backport to the
   primary, along with the exact commands to cherry-pick them manually.
@@ -80,6 +82,8 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 - `rrt git land feat/parser --restore-generated`
 - `rrt git commits-since v1.2.0 --exclude HANDOFF.md --count`
 - `rrt git check-dirty-tree --ignore-generated`
+- `rrt git publish-review mirror`
+- `rrt git publish-review mirror --approve HEAD`
 - `rrt git catch-up`
 - `rrt git catch-up --dry-run`
 - `rrt git catch-up --apply`
@@ -99,6 +103,11 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 - The latest-tag lookup matches the prefix literally, not as a glob. With
   prefix `v`, a tag named `vnext` is ignored rather than breaking the range.
   Build metadata never decides precedence; equal versions fall back to tag name.
+- `publish-snapshot` takes the content from the last commit and runs no commit
+  hooks. The `pre-push` hook still runs.
+- An approval counts for one commit, one target and one result. See the
+  [publish-review Action](/repo-release-tools/publish-review-action/) for the
+  setup in CI and for what an approval does not protect against.
 - `land` is local only and never pushes. It deletes the branch with `-D` only
   after checking that `--onto` contains it, because `-d` checks against HEAD.
 - `catch-up` previews by default, and only `--apply` merges. `--dry-run` spells
@@ -163,13 +172,12 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 
 from __future__ import annotations
 
-import datetime as dt
 import functools
 import os
 import posixpath
 import re
 import subprocess
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -737,8 +745,8 @@ _SCP_STYLE_RE = re.compile(r"^(?:[\w.-]+@)?([\w.-]+):(.+)$")
 def normalize_remote_url(url: str) -> str:
     """Normalize a git remote URL to a scheme-and-case-insensitive host/path form.
 
-    Used only for the publish-snapshot origin-equality guard, never for the
-    actual push (which always uses the raw configured/flag value). Collapses
+    Used only to compare remotes in the publish guards and in the digest of a publish
+    review, never for the actual push. Collapses
     ``..``/``.`` path segments so a same-repo URL padded with redundant path
     traversal still compares equal to its canonical form.
     """
@@ -755,7 +763,7 @@ def normalize_remote_url(url: str) -> str:
     if "@" in value.split("/", 1)[0]:
         value = value.split("@", 1)[1]
 
-    value = value.removesuffix(".git").rstrip("/")
+    value = value.rstrip("/").removesuffix(".git").rstrip("/")
     host, sep, path = value.partition("/")
     if sep:
         path = posixpath.normpath(f"/{path}").lstrip("/")
@@ -771,23 +779,6 @@ def primary_remote_conflict(cwd: Path, remote: str, primary_remote: str = "origi
     ):
         return f"--remote {remote!r} resolves to the same URL as {primary_remote} ({primary_url})."
     return None
-
-
-def unique_snapshot_branch_name(
-    cwd: Path,
-    *,
-    prefix: str = "rrt-snapshot-tmp",
-    now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
-) -> str:
-    """Return a local branch name for a publish-snapshot temp branch, avoiding collisions."""
-    stamp = now().strftime("%Y%m%d%H%M%S")
-    base = f"{prefix}-{stamp}"
-    if not branch_exists(cwd, base):
-        return base
-    suffix = 1
-    while branch_exists(cwd, f"{base}-{suffix}"):
-        suffix += 1
-    return f"{base}-{suffix}"
 
 
 def is_git_repository(cwd: Path) -> bool:

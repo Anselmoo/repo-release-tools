@@ -321,6 +321,64 @@ pattern = "..."
 # one of: all, final-only
 policy = "all"
 
+# Named destinations of `rrt git publish-snapshot`, one table per target.
+[tool.rrt.publish_targets]
+
+[tool.rrt.publish_targets.example]
+
+# GitHub environment whose approval counts. Two targets that accept 'github'
+# need different environments.
+approval_environment = "..."
+
+# Where an approval may come from: a git note, a GitHub environment or a
+# manual GitLab job.
+approval_sources = ["github"]
+
+# Branch on the mirror.
+branch = "..."
+
+# Globs (fnmatch, repo-relative) of tracked paths that are left out of the
+# snapshot.
+exclude = []
+
+# Message of the snapshot commit.
+message = "..."
+
+# Remote name or URL of the mirror.
+remote = "..."
+
+# Refuse to publish new files, findings and unchecked content until a person
+# has approved them.
+require_approval = false
+
+# Repo-relative path of a custom HTML template for the review page.
+review_template = "..."
+
+# Search rules for the published lines, paths, commit message and identity.
+# The config is published too, unless it is excluded.
+[[tool.rrt.publish_targets.example.content_rules]]
+
+# Unique rule name. Exceptions refer to it.
+name = "..."
+
+# Python regular expression, searched in one line at a time.
+pattern = "..."
+
+# Accepted findings. An exception ends when the matched line changes.
+[[tool.rrt.publish_targets.example.exceptions]]
+
+# Fingerprint of the finding, as the review prints it.
+finding = "..."
+
+# Exact path of the finding, as the review prints it.
+path = "..."
+
+# Why the finding may become public.
+reason = "..."
+
+# Name of the content rule.
+rule = "..."
+
 # Where this repository publishes, read by `rrt release verify` and `rrt
 # release preflight`. A version_groups entry overrides each key. With several
 # version groups, set `package` per group.

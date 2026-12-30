@@ -1,6 +1,6 @@
-"""Read-only GitHub REST client for the release preflight (stdlib only).
+"""Read-only GitHub REST client for the release preflight and the publish approval.
 
-Only GET requests are sent, and only to ``https://api.github.com``. The token goes
+It uses only the standard library. Only GET requests are sent, and only to ``https://api.github.com``. The token goes
 into an unredirected header, so ``urllib`` never forwards it to a redirect target.
 No error text contains the token or the remote URL.
 """
@@ -65,6 +65,23 @@ def read_github_token(environ: Mapping[str, str]) -> str | None:
         if token:
             return token
     return None
+
+
+@dataclass(frozen=True)
+class RunApproval:
+    """One entry of the review history of a workflow run.
+
+    Attributes:
+        state: ``approved``, ``rejected`` or ``pending``.
+        login: Login of the reviewer; empty when GitHub names none.
+        user_type: Account type, ``User`` for a person; empty when GitHub names none.
+        environments: Names of the environments the entry applies to.
+    """
+
+    state: str
+    login: str
+    user_type: str
+    environments: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -144,3 +161,39 @@ class GitHubClient:
             raise FetchError("unexpected answer without 'workflow_runs'")
         found = [run.get("conclusion") if isinstance(run, dict) else None for run in runs]
         return [item if isinstance(item, str) else "unknown" for item in found]
+
+    def run_approvals(self, run_id: str) -> list[RunApproval]:
+        """Return the review history of a workflow run, in the order GitHub gives.
+
+        GitHub does not document that order and sends no times. The history also
+        spans every attempt of a run that was started again.
+
+        Args:
+            run_id: Id of the workflow run.
+
+        Raises:
+            FetchError: Without a usable answer. One unreadable entry is enough,
+                because it could be a rejection.
+        """
+        data = self._get(f"/actions/runs/{quote_path_segment(run_id)}/approvals")
+        if not isinstance(data, list):
+            raise FetchError("unexpected answer without a list of approvals")
+        return [_run_approval(item) for item in data]
+
+
+def _run_approval(item: object) -> RunApproval:
+    """Read one entry of the review history; :class:`FetchError` when it is malformed."""
+    entry = item if isinstance(item, dict) else {}
+    state, listed = entry.get("state"), entry.get("environments")
+    environments = listed if isinstance(listed, list) else [None]
+    names = [env.get("name") if isinstance(env, dict) else None for env in environments]
+    known = [name for name in names if isinstance(name, str)]
+    if not isinstance(state, str) or len(known) != len(names):
+        raise FetchError("unexpected entry in the list of approvals")
+    user = entry.get("user")
+    fields = user if isinstance(user, dict) else {}
+    login, user_type = (
+        value if isinstance(value, str) else ""
+        for value in (fields.get("login"), fields.get("type"))
+    )
+    return RunApproval(state, login, user_type, tuple(known))

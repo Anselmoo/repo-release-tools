@@ -12,7 +12,12 @@ from email.message import Message
 import pytest
 
 from repo_release_tools.sync._http import FetchError
-from repo_release_tools.sync.github import GitHubClient, parse_github_repo, read_github_token
+from repo_release_tools.sync.github import (
+    GitHubClient,
+    RunApproval,
+    parse_github_repo,
+    read_github_token,
+)
 
 _SECRET = "ghp_SECRET123"
 
@@ -180,3 +185,56 @@ def test_unknown_workflow_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(FetchError) as caught:
         client.run_conclusions("nope.yml", "main")
     assert caught.value.missing
+
+
+_APPROVALS_PATH = "/repos/o/r/actions/runs/42/approvals"
+
+
+def test_run_approvals(monkeypatch: pytest.MonkeyPatch) -> None:
+    answer = [
+        {
+            "state": "approved",
+            "comment": "ok",
+            "user": {"login": "ann", "type": "User"},
+            "environments": [{"id": 1, "name": "publish"}, {"id": 2, "name": "staging"}],
+        },
+        {"state": "rejected", "user": None, "environments": []},
+        {"state": "pending", "user": {"login": 1}, "environments": [{"name": "publish"}]},
+    ]
+    client, api = _client(monkeypatch, {_APPROVALS_PATH: answer})
+    assert client.run_approvals("42") == [
+        RunApproval("approved", "ann", "User", ("publish", "staging")),
+        RunApproval("rejected", "", "", ()),
+        RunApproval("pending", "", "", ("publish",)),
+    ]
+    assert api.requests[0].get_method() == "GET"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {},
+        "x",
+        ["x"],
+        [{"environments": []}],
+        [{"state": 1, "environments": []}],
+        [{"state": "rejected"}],
+        [{"state": "rejected", "environments": {}}],
+        [{"state": "rejected", "environments": ["publish"]}],
+        [{"state": "rejected", "environments": [{"name": None}]}],
+    ],
+)
+def test_run_approvals_refuses_what_it_cannot_read(
+    monkeypatch: pytest.MonkeyPatch, answer: object
+) -> None:
+    """A rejection must never get lost, so one odd entry spoils the whole answer."""
+    client, _ = _client(monkeypatch, {_APPROVALS_PATH: answer})
+    with pytest.raises(FetchError, match="unexpected"):
+        client.run_approvals("42")
+
+
+def test_run_approvals_quotes_the_run_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, api = _client(monkeypatch, {})
+    with pytest.raises(FetchError):
+        client.run_approvals("../x")
+    assert api.requests[0].full_url.endswith("/actions/runs/..%2Fx/approvals")

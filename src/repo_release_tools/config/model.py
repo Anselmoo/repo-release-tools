@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from textwrap import dedent
 
 from repo_release_tools.conventions import BUILTIN_BRANCH_TYPES, TypeRegistry
@@ -31,6 +31,12 @@ PIN_POLICY_FINAL_ONLY = "final-only"
 PIN_POLICY_ALL = "all"
 DEFAULT_PIN_POLICY = PIN_POLICY_FINAL_ONLY
 VALID_PIN_POLICIES = frozenset({PIN_POLICY_FINAL_ONLY, PIN_POLICY_ALL})
+
+# Issue #332: who may approve what a publish target makes public.
+VALID_APPROVAL_SOURCES = ("note", "github", "gitlab")
+DEFAULT_APPROVAL_SOURCES = ("note",)
+DEFAULT_APPROVAL_ENVIRONMENT = "publish"
+_FINDING_RE = re.compile(r"[0-9a-f]{16}")
 
 # Well-known changelog filenames probed in order when autodetecting.
 CHANGELOG_CANDIDATES = (
@@ -426,13 +432,84 @@ class FieldTarget:
 
 
 @dataclass(frozen=True)
+class ContentRule:
+    """A search rule for content that must not become public unnoticed.
+
+    Attributes:
+        name: Unique name within the publish target; exceptions refer to it.
+        pattern: Regular expression, searched in one line at a time.
+    """
+
+    name: str
+    pattern: str
+
+    def compiled(self) -> re.Pattern[str]:
+        """Return the compiled pattern.
+
+        Raises:
+            ValueError: When the pattern is not a valid regular expression.
+        """
+        try:
+            return re.compile(self.pattern)
+        except (re.error, OverflowError, RecursionError) as exc:
+            raise ValueError(f"rule {self.name!r} has an invalid pattern: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class ContentException:
+    """An accepted finding of a content rule.
+
+    It is bound to the matched line, not to the file, so it stays valid while other
+    lines change and ends as soon as this line does.
+
+    Attributes:
+        rule: Name of the content rule.
+        path: Exact path of the finding, as the review prints it.
+        finding: Fingerprint of the finding, as the review prints it.
+        reason: Why the finding may become public.
+    """
+
+    rule: str
+    path: str
+    finding: str
+    reason: str
+
+    def validate(self) -> None:
+        """Validate the fingerprint; a shortened one would silently match nothing."""
+        if not _FINDING_RE.fullmatch(self.finding):
+            raise ValueError(
+                f"'finding' of the exception for {self.path!r} must be the 16 hex digits "
+                "that the review prints"
+            )
+
+
+@dataclass(frozen=True)
 class PublishTarget:
-    """A named publish-snapshot destination: remote, branch, commit message and excludes."""
+    """A named publish-snapshot destination and the approval it needs.
+
+    Attributes:
+        remote: Remote name or URL.
+        branch: Branch on the mirror.
+        message: Message of the snapshot commit.
+        exclude: Globs of tracked paths that stay private.
+        require_approval: Whether a person has to approve what becomes public.
+        approval_sources: Accepted sources, see :data:`VALID_APPROVAL_SOURCES`.
+        approval_environment: GitHub environment whose approval counts.
+        review_template: Repo-relative path of a custom review page.
+        content_rules: Search rules for the published content.
+        exceptions: Findings that are accepted.
+    """
 
     remote: str
     branch: str = "main"
     message: str = "Initial commit"
     exclude: tuple[str, ...] = ()
+    require_approval: bool = False
+    approval_sources: tuple[str, ...] = DEFAULT_APPROVAL_SOURCES
+    approval_environment: str = DEFAULT_APPROVAL_ENVIRONMENT
+    review_template: str | None = None
+    content_rules: tuple[ContentRule, ...] = ()
+    exceptions: tuple[ContentException, ...] = ()
 
     def validate(self) -> None:
         """Validate publish target configuration."""
@@ -440,6 +517,36 @@ class PublishTarget:
             raise ValueError("publish_targets entries must have a non-empty 'remote'")
         if not self.branch:
             raise ValueError("publish_targets entries must have a non-empty 'branch'")
+        self._validate_sources()
+        self._validate_rules()
+        if self.review_template is not None:
+            template = PurePosixPath(self.review_template)
+            if template.is_absolute() or ".." in template.parts:
+                raise ValueError("review_template must be a path inside the repository")
+
+    def _validate_sources(self) -> None:
+        """Refuse a source list that is empty, repeats itself or names something unknown."""
+        if not self.approval_sources:
+            raise ValueError("approval_sources must name at least one source")
+        for source in self.approval_sources:
+            if source not in VALID_APPROVAL_SOURCES:
+                allowed = ", ".join(VALID_APPROVAL_SOURCES)
+                raise ValueError(f"unknown approval source {source!r} (allowed: {allowed})")
+        if len(set(self.approval_sources)) != len(self.approval_sources):
+            raise ValueError("approval_sources has duplicates")
+
+    def _validate_rules(self) -> None:
+        """Refuse invalid patterns, repeated rule names and exceptions without a rule."""
+        names: set[str] = set()
+        for rule in self.content_rules:
+            if rule.name in names:
+                raise ValueError(f"content_rules: the name {rule.name!r} is used twice")
+            names.add(rule.name)
+            rule.compiled()
+        for exception in self.exceptions:
+            if exception.rule not in names:
+                raise ValueError(f"exception for unknown rule {exception.rule!r}")
+            exception.validate()
 
 
 @dataclass(frozen=True)

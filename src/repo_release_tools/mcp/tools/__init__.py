@@ -84,12 +84,16 @@ registration in dependency order.
   `expected_exit` and `ok` per line. Always defaults to `dry_run=True`, because the lines
   are repository-declared commands. Returns a `GateRunResult`.
 
-### `publish_tools` → `rrt_publish_snapshot`
+### `publish_tools` → `rrt_publish_snapshot`, `rrt_publish_review`
 
 - **`rrt_publish_snapshot`** — Force-pushes a single-commit snapshot of tracked content
   to a secondary remote. Refuses to run when `remote` resolves to the same URL as
   `origin`, or when a git operation (rebase, merge, etc.) is already in progress.
-  Always defaults to `dry_run=True`. Returns a `PublishSnapshotResult`.
+  Always defaults to `dry_run=True`. Returns a `PublishSnapshotResult`. A `target` with
+  `require_approval` is only published with the approval of a person.
+- **`rrt_publish_review`** — Compares the snapshot of a publish target with its mirror.
+  Lists new files, findings without their text, and whether an approval exists.
+  Read-only, needs network access, and cannot approve. Returns a `PublishReviewResult`.
 
 ### `eol_tools` → `rrt_eol`
 

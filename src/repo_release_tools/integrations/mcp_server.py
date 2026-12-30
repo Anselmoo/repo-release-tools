@@ -45,7 +45,8 @@ Three concrete reasons to prefer it over the CLI:
   argument. Backticks, quotes, `!`, `$`, and newlines in a commit message cannot be
   mangled on the way in.
 - **Preview by default.** `rrt_bump`, `rrt_branch_new`, `rrt_publish_snapshot`,
-  `rrt_git_land`, `rrt_git_catch_up` and `rrt_gate_run` all default to `dry_run=True`; `rrt_publish_snapshot` also requires `confirm=True`. On the
+  `rrt_git_land`, `rrt_git_catch_up` and `rrt_gate_run` all default to `dry_run=True`; `rrt_publish_snapshot` also requires `confirm=True`.
+  A publish target with `require_approval` needs a person's approval too, and no tool can give it. On the
   CLI, safety is a flag you must remember. Here it is the default and destruction is the
   opt-in. (`rrt_init_run` also defaults to `dry_run=True`, but it exists to serve the
   `rrt_init` form's submit button — an agent working from a shell gains nothing from it
@@ -175,6 +176,7 @@ for a person to look at.
 | `rrt_release_check` | release, inspection | Version/pin/changelog target validation per group |
 | `rrt_release_verify` | release, inspection | Whether a version is on its package registry; `unreachable` is never `not-found` (not idempotent — network) |
 | `rrt_release_preflight` | release, inspection | Blockers before publishing: draft release, release branch, watched workflows, registry (not idempotent — network) |
+| `rrt_publish_review` | git, publishing | What a publish target would make public and whether it is approved; it cannot approve (not idempotent — network) |
 | `rrt_sync_check` | sync, inspection | Newer upstream package versions (not idempotent — network) |
 | `rrt_folder_check` | folders, inspection | Folder structure policy violations |
 | `rrt_docs_check` | docs, inspection | `.rrt/docs.lock.toml` drift status |
@@ -190,7 +192,7 @@ for a person to look at.
 | `rrt_bump` | versioning | Semver bump — preview or apply; `base` picks the pre-release core like `rrt bump --base`; `scheme` names the version grammar like `rrt bump --scheme` |
 | `rrt_branch_new` | git | Create conventionally-named branch |
 | `rrt_init_run` | init, config | Run `rrt init` with selected target |
-| `rrt_publish_snapshot` | git, publishing | Force-push a single-commit snapshot of tracked content to a secondary remote; `exclude` drops specific glob patterns from the snapshot |
+| `rrt_publish_snapshot` | git, publishing | Force-push a single-commit snapshot of tracked content to a secondary remote; `target` names a configured publish target; `exclude` drops specific glob patterns from the snapshot |
 | `rrt_git_land` | git, branching | Fast-forward `onto`, remove the branch's worktree and delete the branch in one call; local only, never pushes |
 | `rrt_git_catch_up` | git, branching | Merge the default branch into this branch and regenerate rrt-owned files in the merge commit; refuses conflicts rrt cannot resolve, aborting with the worktree as before; local only, never pushes |
 | `rrt_gate_run` | ci, checks | Run `[[tool.rrt.gates]]` lines; returns `exit`, `expected_exit` and `ok` per line |
