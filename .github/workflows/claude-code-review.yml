@@ -1,9 +1,11 @@
 name: 🤖 Claude Code Review
 
 on:
+  # Reviews once when a pull request is ready. After more pushes, tick
+  # "Run the review again" in its comment, so that not every push costs a review.
   pull_request:
-    types: [opened, synchronize, ready_for_review, reopened]
-    # Review only real code changes: lockfile, docs and workflow-only PRs skip it.
+    types: [opened, reopened, ready_for_review, labeled]
+    # Review only real code changes: lockfile, docs and other workflow-only PRs skip it.
     paths:
       - "src/**"
       - "tests/**"
@@ -11,34 +13,46 @@ on:
       - "actions/**"
       - "action.yml"
       - "Dockerfile"
+      - ".github/workflows/claude-code-review.yml"
+  issue_comment:
+    types: [created, edited]
+  pull_request_review_comment:
+    types: [created]
+
+permissions: {}
 
 jobs:
   claude-review:
     name: 🤖 Claude Review
-    # Bot PRs (Dependabot, Renovate) get no repository secrets, so the review
-    # could only fail; skip them.
-    if: github.event.pull_request.user.type != 'Bot'
+    # Bot PRs (Dependabot, Renovate) get no repository secrets, so the review could only fail.
+    # A label starts a run only for a second opinion, a comment only for a command or a ticked box.
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot' &&
+        (github.event.action != 'labeled' || github.event.label.name == 'second-opinion')) ||
+      (github.event_name == 'pull_request_review_comment' && startsWith(github.event.comment.body, '/dispute')) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        (startsWith(github.event.comment.body, '/override') ||
+          (github.event.action == 'edited' && github.event.comment.user.type == 'Bot' && github.event.sender.type == 'User')))
 
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: claude-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      queue: max  # so that no command gets lost
     permissions:
       contents: read
+      issues: write
       pull-requests: write
-      issues: read
-      id-token: write
+      statuses: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
-          fetch-depth: 1
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Run Claude Code Review
-        id: claude-review
-        uses: anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df  # v1
+      - name: Review the pull request
+        uses: Anselmoo/pr-review-gate@b4d2b6351a6710b7fe1c38303e666e068309f3ea  # v1.0.0
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
-          plugins: 'code-review@claude-code-plugins'
-          prompt: '/code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }}'
-          # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
-          # or https://code.claude.com/docs/en/cli-reference for available options
