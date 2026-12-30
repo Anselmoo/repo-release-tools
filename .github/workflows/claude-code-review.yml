@@ -24,7 +24,7 @@ permissions: {}
 jobs:
   claude-review:
     name: 🤖 Claude Review
-    # Bot PRs (Dependabot, Renovate) get no repository secrets, so the review could only fail.
+    # Bot PRs (Dependabot, Renovate) are not reviewed.
     # A label starts a run only for a second opinion, a comment only for a command or a ticked box.
     if: >-
       (github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot' &&
@@ -56,7 +56,7 @@ jobs:
       - name: Review the pull request
         uses: Anselmoo/pr-review-gate@5820b4d8d103d5c958155b92b5fcc74e660eb4bb  # v1.1.0
         with:
-          # Identifiers, not secrets: the rule accepts only runs of this repository.
-          anthropic_federation_rule_id: fdrl_01PMF2vmpveWUkbBZjXJzQzd
-          anthropic_organization_id: 7e451d98-7330-446d-b7f7-775e4d786c28
-          anthropic_workspace_id: wrkspc_01NFcKNRA3vdyVNSTLHTeD92
+          anthropic_federation_rule_id: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic_organization_id: ${{ secrets.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic_service_account_id: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          anthropic_workspace_id: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}
