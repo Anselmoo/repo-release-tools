@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import pathlib
+import subprocess
 
 import pytest
 
@@ -956,6 +957,58 @@ def test_publish_snapshot_excludes_matching_paths_before_commit(
         ["git", "checkout", "main"],
         ["git", "branch", "-D", "rrt-snap-tmp"],
     ]
+
+
+def test_publish_snapshot_keeps_configured_excludes_off_the_mirror(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exclude list of the config entry must reach the push, read from a real file."""
+
+    def run(*cmd: str, cwd: pathlib.Path) -> str:
+        return subprocess.run(
+            ["git", *cmd], cwd=cwd, check=True, capture_output=True, text=True
+        ).stdout
+
+    mirror, source = tmp_path / "mirror.git", tmp_path / "source"
+    run("init", "-q", "--bare", str(mirror), cwd=tmp_path)
+    run("init", "-q", "-b", "main", str(source), cwd=tmp_path)
+    for key, value in (
+        ("user.name", "Test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ):
+        run("config", key, value, cwd=source)
+    (source / "internal").mkdir()
+    (source / "internal" / "secret.txt").write_text("secret\n", encoding="utf-8")
+    (source / "pyproject.toml").write_text(
+        """[project]
+name = "demo"
+version = "1.0.0"
+
+[[tool.rrt.version_targets]]
+path = "pyproject.toml"
+kind = "pep621"
+
+[tool.rrt.publish_targets.mirror]
+remote = "../mirror.git"
+exclude = ["internal/*"]
+""",
+        encoding="utf-8",
+    )
+    run("add", "-A", cwd=source)
+    run("commit", "-q", "-m", "init", cwd=source)
+    monkeypatch.chdir(source)
+    args = argparse.Namespace(
+        target="mirror",
+        remote=None,
+        branch=None,
+        message=None,
+        yes_i_know_this_overwrites_remote_history=True,
+        dry_run=False,
+    )
+    assert git_sync.cmd_publish_snapshot(args) == 0
+    published = run("ls-tree", "-r", "--name-only", "main", cwd=mirror).splitlines()
+    assert published == ["pyproject.toml"]
 
 
 def test_publish_snapshot_push_command_has_option_terminator(

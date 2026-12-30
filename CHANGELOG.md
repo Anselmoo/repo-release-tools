@@ -11,6 +11,7 @@
 - **pins**: add the pin_policy config key
 
 ### Fixed
+- **publish**: honor the exclude list of a publish target
 - **bump**: check the files of the base branch before the bump
 - **version**: render each server.json field in its own format
 - close review findings on pins, locks and image tags

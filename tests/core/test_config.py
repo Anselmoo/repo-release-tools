@@ -4244,6 +4244,31 @@ def test_load_publish_targets_non_string_message() -> None:
         _load_publish_targets({"demo": {"remote": "public", "message": 123}})
 
 
+def test_load_publish_targets_reads_exclude() -> None:
+    from repo_release_tools.config.core import _load_publish_targets
+
+    targets = _load_publish_targets(
+        {"demo": {"remote": "public", "exclude": ["internal/*", "HANDOFF.md"]}}
+    )
+    assert targets["demo"].exclude == ("internal/*", "HANDOFF.md")
+
+
+def test_load_publish_targets_defaults_to_no_exclude() -> None:
+    from repo_release_tools.config.core import _load_publish_targets
+
+    assert _load_publish_targets({"demo": {"remote": "public"}})["demo"].exclude == ()
+
+
+@pytest.mark.parametrize("exclude", ["internal/*", [""], [1]])
+def test_load_publish_targets_rejects_malformed_exclude(exclude: object) -> None:
+    """A malformed list must stop the publish instead of excluding nothing."""
+    from repo_release_tools.config.core import _load_publish_targets
+
+    message = "publish_targets.demo.exclude must be a list of non-empty strings"
+    with pytest.raises(ValueError, match=message):
+        _load_publish_targets({"demo": {"remote": "public", "exclude": exclude}})
+
+
 def test_publish_target_config_roundtrip(tmp_path: Path) -> None:
     cfg_file = tmp_path / "pyproject.toml"
     cfg_file.write_text(
