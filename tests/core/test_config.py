@@ -3339,6 +3339,11 @@ def test_describe_version_target_package_json(tmp_path: Path) -> None:
     assert result == "package.json (version)"
 
 
+def test_describe_version_target_package_lock(tmp_path: Path) -> None:
+    target = VersionTarget(path=tmp_path / "package-lock.json", kind="package_lock_json")
+    assert _describe_version_target(target, root=tmp_path) == "package-lock.json (version)"
+
+
 def test_describe_version_target_mcpb_manifest(tmp_path: Path) -> None:
     target = VersionTarget(path=tmp_path / "manifest.json", kind="mcpb_manifest")
     assert _describe_version_target(target, root=tmp_path) == "manifest.json (version)"

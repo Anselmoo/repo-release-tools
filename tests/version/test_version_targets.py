@@ -28,6 +28,7 @@ from repo_release_tools.version.targets import (
     replace_mcp_server_json_version,
     replace_mcpb_manifest_version,
     replace_package_json_version,
+    replace_package_lock_json_version,
     replace_pattern_version,
     replace_version_in_file,
 )
@@ -1104,6 +1105,36 @@ def test_replace_mcpb_manifest_version_error_paths(text: str, message: str) -> N
     assert "manifest.json" in str(excinfo.value)
 
 
+def test_package_lock_target_writes_both_versions_of_the_root_package(tmp_path: Path) -> None:
+    """npm names the root package twice; versions of dependencies stay as they are."""
+    lock = tmp_path / "package-lock.json"
+    lock.write_text(
+        '{\n  "name": "site",\n  "version": "1.0.0",\n  "lockfileVersion": 3,\n'
+        '  "packages": {\n    "": {\n      "name": "site",\n      "version": "1.0.0"\n    },\n'
+        '    "node_modules/dep": {\n      "version": "1.0.0"\n    }\n  }\n}\n',
+        encoding="utf-8",
+    )
+    before = lock.read_text(encoding="utf-8")
+    target = VersionTarget(path=lock, kind="package_lock_json")
+    target.validate()
+    assert read_version_string(target) == "1.0.0"
+
+    replace_version_in_file(target, "1.1.0-rc.1", dry_run=False)
+
+    assert lock.read_text(encoding="utf-8") == before.replace("1.0.0", "1.1.0-rc.1", 2)
+
+
+@pytest.mark.parametrize(
+    "packages",
+    [None, [], {}, {"": 3}, {"": {"name": "site"}}],
+    ids=["lockfile-v1", "list", "no-root", "root-not-an-object", "root-without-version"],
+)
+def test_package_lock_without_a_root_version_gets_only_the_top_level_one(packages: object) -> None:
+    document = {"version": "1.0.0"} | ({} if packages is None else {"packages": packages})
+    updated = json.loads(replace_package_lock_json_version(json.dumps(document), "1.1.0"))
+    assert updated == document | {"version": "1.1.0"}
+
+
 def test_validate_mcp_server_json_kind() -> None:
     target = VersionTarget(path=Path("server.json"), kind="mcp_server_json")
     target.validate()
@@ -1117,7 +1148,12 @@ def test_regex_kinds_cover_all_regex_shaped_target_kinds() -> None:
     (``_JSON_KINDS``) and ``pattern`` (user-supplied, not in
     VALID_TARGET_KINDS).
     """
-    assert _JSON_KINDS == {"package_json", "mcp_server_json", "mcpb_manifest"}
+    assert _JSON_KINDS == {
+        "package_json",
+        "package_lock_json",
+        "mcp_server_json",
+        "mcpb_manifest",
+    }
     assert set(_REGEX_KINDS) == VALID_TARGET_KINDS - _JSON_KINDS
 
 

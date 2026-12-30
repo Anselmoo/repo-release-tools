@@ -110,7 +110,7 @@ _REGEX_KINDS: dict[str, _RegexVersionKind] = {
 
 
 # Kinds stored as a JSON document with a top-level "version".
-_JSON_KINDS = frozenset({"package_json", "mcp_server_json", "mcpb_manifest"})
+_JSON_KINDS = frozenset({"package_json", "package_lock_json", "mcp_server_json", "mcpb_manifest"})
 # Of these, the ones whose "version" is always written in its SemVer spelling.
 _SEMVER_KINDS = frozenset({"mcp_server_json", "mcpb_manifest"})
 # server.json packages[].registryType -> spelling of that package's version.
@@ -164,6 +164,8 @@ def _compute_updated_content(target: VersionTarget, text: str, new_version: str)
     """Compute the updated file content for a version target without writing to disk."""
     if target.kind == "package_json":
         return replace_package_json_version(text, new_version)
+    if target.kind == "package_lock_json":
+        return replace_package_lock_json_version(text, new_version)
     if target.kind == "mcp_server_json":
         return replace_mcp_server_json_version(text, new_version)
     if target.kind == "mcpb_manifest":
@@ -495,6 +497,21 @@ def replace_package_json_version(text: str, new_version: str) -> str:
     """Replace the top-level version field in a package.json document."""
     document, _ = _load_versioned_json(text, "package.json")
     document["version"] = new_version
+    return _dump_json_like(document, text)
+
+
+def replace_package_lock_json_version(text: str, new_version: str) -> str:
+    """Set the version of the root package in an npm ``package-lock.json``.
+
+    npm stores it at the top level and, since lock file version 2, once more under
+    ``packages[""]``. Entries of dependencies stay as they are.
+    """
+    document, _ = _load_versioned_json(text, "package-lock.json")
+    document["version"] = new_version
+    packages = document.get("packages")
+    root = packages.get("") if isinstance(packages, dict) else None
+    if isinstance(root, dict) and "version" in root:
+        root["version"] = new_version
     return _dump_json_like(document, text)
 
 
