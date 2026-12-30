@@ -96,17 +96,10 @@ def test_c3_publish_snapshot_with_confirm_pushes_single_commit_snapshot(
     assert branches.stdout.strip() == "", _out(branches)
 
 
-def test_c3_publish_snapshot_exclude_removes_tracked_file_on_orphan_branch(
+def test_c3_publish_snapshot_exclude_leaves_out_a_tracked_file(
     e2e_repo: Path, tmp_path: Path
 ) -> None:
-    """--exclude removes a tracked file even though the orphan branch has no HEAD (#165).
-
-    ``git checkout --orphan`` leaves no HEAD to compare against, so the
-    subsequent ``git rm`` on excluded paths needs ``-f``/``--force`` - without
-    it, git's "does this match HEAD?" safety check refuses removal of any
-    tracked file, even with ``--ignore-unmatch`` (which only suppresses the
-    separate "no pathspec match" error).
-    """
+    """--exclude keeps a tracked file off the mirror (#165)."""
     snap = _bare_repo(tmp_path / "snap.git")
     _add_origin(e2e_repo, _bare_repo(tmp_path / "origin.git"))
 

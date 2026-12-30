@@ -19,6 +19,14 @@ inputs:
   confirm:
     description: Set "true" to actually force-push (otherwise a dry-run preview only)
     default: "false"
+  expect-digest:
+    description: >-
+      Digest from the publish-review Action. The publish is refused when the result is
+      another one now. Needed for approvals on GitHub.
+    default: ""
+  github-token:
+    description: Token that reads the approvals of this workflow run (actions read)
+    default: ${{ github.token }}
 
 runs:
   using: composite
@@ -36,10 +44,18 @@ runs:
     - name: Publish snapshot
       shell: bash
       working-directory: ${{ inputs.working-directory }}
+      env:
+        TARGET: ${{ inputs.target }}
+        CONFIRM: ${{ inputs.confirm }}
+        EXPECT_DIGEST: ${{ inputs.expect-digest }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         set -euo pipefail
-        if [ "${{ inputs.confirm }}" = "true" ]; then
-          rrt git publish-snapshot "${{ inputs.target }}" --yes-i-know-this-overwrites-remote-history
-        else
-          rrt git publish-snapshot "${{ inputs.target }}" --dry-run
+        options=(--dry-run)
+        if [ "$CONFIRM" = "true" ]; then
+          options=(--yes-i-know-this-overwrites-remote-history)
         fi
+        if [ -n "$EXPECT_DIGEST" ]; then
+          options+=(--expect-digest "$EXPECT_DIGEST")
+        fi
+        rrt git publish-snapshot "${options[@]}" -- "$TARGET"

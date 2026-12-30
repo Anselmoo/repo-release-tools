@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import os
 import subprocess
 from pathlib import Path
@@ -668,50 +667,6 @@ def test_primary_remote_conflict_uses_configured_primary_remote(tmp_path: Path) 
     assert git.primary_remote_conflict(tmp_path, "gitlab", "gitlab") == (
         "--remote 'gitlab' resolves to the same URL as gitlab (https://gitlab.example.org/x.git)."
     )
-
-
-def test_unique_snapshot_branch_name_avoids_collision(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _init_repo(tmp_path)
-    monkeypatch.setattr(
-        git,
-        "branch_exists",
-        lambda cwd, branch: branch == "rrt-snapshot-tmp-20260705120000",
-    )
-    name = git.unique_snapshot_branch_name(
-        tmp_path,
-        now=lambda: dt.datetime(2026, 7, 5, 12, 0, 0, tzinfo=dt.UTC),
-    )
-    assert name == "rrt-snapshot-tmp-20260705120000-1"
-
-
-def test_unique_snapshot_branch_name_avoids_multiple_collisions(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _init_repo(tmp_path)
-    taken = {
-        "rrt-snapshot-tmp-20260705120000",
-        "rrt-snapshot-tmp-20260705120000-1",
-        "rrt-snapshot-tmp-20260705120000-2",
-    }
-    monkeypatch.setattr(git, "branch_exists", lambda cwd, branch: branch in taken)
-    name = git.unique_snapshot_branch_name(
-        tmp_path,
-        now=lambda: dt.datetime(2026, 7, 5, 12, 0, 0, tzinfo=dt.UTC),
-    )
-    assert name == "rrt-snapshot-tmp-20260705120000-3"
-
-
-def test_unique_snapshot_branch_name_default_prefix(tmp_path: Path) -> None:
-    _init_repo(tmp_path)
-    name = git.unique_snapshot_branch_name(
-        tmp_path,
-        now=lambda: dt.datetime(2026, 7, 5, 12, 0, 0, tzinfo=dt.UTC),
-    )
-    assert name == "rrt-snapshot-tmp-20260705120000"
 
 
 # ---------------------------------------------------------------------------

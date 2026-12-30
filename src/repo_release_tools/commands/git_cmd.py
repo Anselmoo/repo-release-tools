@@ -58,7 +58,11 @@ summary first, followed by the details needed to act on the result.
 ### Publish
 
 - `publish-snapshot` force-pushes a single-commit, no-history snapshot of tracked
-  content to a secondary remote (e.g. a public mirror).
+  content to a secondary remote (e.g. a public mirror). It checks nothing out, so
+  the work tree, the index and the branches stay as they are.
+- `publish-review` shows what that push would make public and writes a review page.
+  `--approve COMMIT` records the approval of a person as a Git note. Targets with
+  `require_approval = true` are only published with an approval.
 - `backport-from-target` is the read-only counterpart: it fetches a publish
   target and lists commits present there but not on the primary, along with the
   exact commands to cherry-pick them back manually.
@@ -85,6 +89,9 @@ $ rrt git sync --dry-run
 $ rrt git squash-local --base-ref origin/main "ship parser"
 $ rrt git rebootstrap --yes-i-know-this-destroys-history --dry-run
 $ rrt git purge-cache --dry-run
+$ rrt git publish-review mirror
+$ rrt git publish-review mirror --approve HEAD
+$ rrt git publish-snapshot mirror --dry-run
 $ rrt git backport-from-target demo
 $ rrt git land feat/parser --restore-generated --dry-run
 $ rrt git catch-up
@@ -104,6 +111,8 @@ $ rrt git generated --json
   configured remotes unless explicitly allowed.
 - `land` never pushes and never uses `--force`; `--restore-generated` only
   discards paths listed in `[tool.rrt.git].generated`.
+- `publish-review` exits 0 when nothing is left to decide and 1 when an approval is
+  missing or the review failed. It exits 3 when the mirror cannot be read.
 - `catch-up` refuses a dirty worktree and any conflict rrt cannot resolve. When a
   merge it started cannot finish, it aborts and restores the repository.
 """
@@ -119,6 +128,7 @@ from repo_release_tools.commands.git_commit import register_commit
 from repo_release_tools.commands.git_inspect import register_inspect
 from repo_release_tools.commands.git_land import register_land
 from repo_release_tools.commands.git_sync import register_sync
+from repo_release_tools.commands.publish_review import register_publish_review
 
 GIT_EPILOG = (
     "  $ rrt git status\n"
@@ -129,6 +139,7 @@ GIT_EPILOG = (
     "  $ rrt git land feat/parser --dry-run\n"
     "  $ rrt git commits-since v1.2.0 --exclude HANDOFF.md\n"
     "  $ rrt git publish-snapshot --remote mirror --dry-run\n"
+    "  $ rrt git publish-review mirror\n"
     "  $ rrt git backport-from-target demo"
 )
 
@@ -153,4 +164,5 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     register_sync(git_sub)
     register_land(git_sub)
     register_catch_up(git_sub)
+    register_publish_review(git_sub)
     register_backport(git_sub)

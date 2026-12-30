@@ -21,6 +21,9 @@ every PR. `publish-snapshot` is destructive and belongs on a different
 trigger. Use push-to-main, a schedule, or `workflow_dispatch`. Keeping it in
 its own composite action isolates that risk profile.
 
+A target with `require_approval = true` also needs the approval of a person.
+See the publish-review Action for the setup with a review job.
+
 ## Examples
 
 ```yaml
@@ -51,6 +54,8 @@ jobs:
 |---|---|---|
 | `target` | — (required) | Named `[tool.rrt.publish_targets.<name>]` entry to resolve remote/branch/message/exclude from |
 | `confirm` | `"false"` | Set `"true"` to actually force-push; otherwise this only previews with `--dry-run` |
+| `expect-digest` | `""` | Digest from the publish-review Action; another result now is refused |
+| `github-token` | `${{ github.token }}` | Reads the approvals of the run; needs `actions: read` |
 | `python-version` | `"3.12"` | Python version used to run repo-release-tools |
 | `working-directory` | `"."` | Repository path to install and run repo-release-tools from |
 
@@ -64,8 +69,13 @@ Clones or forks made before the force-push retain the old history locally,
 which is outside this tool's control. Always run with `confirm: "false"`
 (the default) first and inspect the dry-run output before flipping it on.
 
+The job needs a Git identity, for example through `GIT_AUTHOR_NAME`,
+`GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`.
+
 ## Related docs
 
+- [publish-review Action](/repo-release-tools/publish-review-action/) for the
+  review and the approval before a publish
 - [GitHub Action](/repo-release-tools/action/) for the read-only policy checks
   that run on every PR
 - [rrt CLI](/repo-release-tools/commands/rrt-cli/) for the underlying

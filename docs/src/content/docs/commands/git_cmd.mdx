@@ -32,6 +32,8 @@ summary first, followed by the details needed to act on the result.
   no-history snapshot of tracked content to a secondary remote (e.g. a public
   mirror); `--exclude` drops specific paths (secrets, internal docs) from
   that snapshot. It refuses to run while tracked files have uncommitted changes.
+  `rrt git publish-review` shows what the push would make public. A target with
+  `require_approval = true` is published only after a person approved that.
   `rrt git backport-from-target` is the read-only counterpart:
   it fetches a publish target and lists commits pending backport to the
   primary, along with the exact commands to cherry-pick them manually.
@@ -87,6 +89,8 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 - `rrt git land feat/parser --restore-generated`
 - `rrt git commits-since v1.2.0 --exclude HANDOFF.md --count`
 - `rrt git check-dirty-tree --ignore-generated`
+- `rrt git publish-review mirror`
+- `rrt git publish-review mirror --approve HEAD`
 - `rrt git catch-up`
 - `rrt git catch-up --dry-run`
 - `rrt git catch-up --apply`
@@ -106,6 +110,11 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 - The latest-tag lookup matches the prefix literally, not as a glob. With
   prefix `v`, a tag named `vnext` is ignored rather than breaking the range.
   Build metadata never decides precedence; equal versions fall back to tag name.
+- `publish-snapshot` takes the content from the last commit and runs no commit
+  hooks. The `pre-push` hook still runs.
+- An approval counts for one commit, one target and one result. See the
+  [publish-review Action](/repo-release-tools/publish-review-action/) for the
+  setup in CI and for what an approval does not protect against.
 - `land` is local only and never pushes. It deletes the branch with `-D` only
   after checking that `--onto` contains it, because `-d` checks against HEAD.
 - `catch-up` previews by default, and only `--apply` merges. `--dry-run` spells

@@ -217,6 +217,8 @@ version. The output is empty when no version target can be read.
 
 - [publish-snapshot Action](/repo-release-tools/publish-snapshot-action/) for
   publishing a snapshot to a mirror remote
+- [publish-review Action](/repo-release-tools/publish-review-action/) for
+  approving what such a snapshot makes public
 - [Hooks](/repo-release-tools/commands/hooks/) for running the same checks
   locally
 - [`rrt doctor`](/repo-release-tools/commands/doctor/) for the checks behind
@@ -243,6 +245,9 @@ That action is a set of read-only, idempotent policy checks meant to run on
 every PR. `publish-snapshot` is destructive and belongs on a different
 trigger. Use push-to-main, a schedule, or `workflow_dispatch`. Keeping it in
 its own composite action isolates that risk profile.
+
+A target with `require_approval = true` also needs the approval of a person.
+See the publish-review Action for the setup with a review job.
 
 ## Examples
 
@@ -274,6 +279,8 @@ jobs:
 |---|---|---|
 | `target` | — (required) | Named `[tool.rrt.publish_targets.<name>]` entry to resolve remote/branch/message/exclude from |
 | `confirm` | `"false"` | Set `"true"` to actually force-push; otherwise this only previews with `--dry-run` |
+| `expect-digest` | `""` | Digest from the publish-review Action; another result now is refused |
+| `github-token` | `${{ github.token }}` | Reads the approvals of the run; needs `actions: read` |
 | `python-version` | `"3.12"` | Python version used to run repo-release-tools |
 | `working-directory` | `"."` | Repository path to install and run repo-release-tools from |
 
@@ -287,16 +294,275 @@ Clones or forks made before the force-push retain the old history locally,
 which is outside this tool's control. Always run with `confirm: "false"`
 (the default) first and inspect the dry-run output before flipping it on.
 
+The job needs a Git identity, for example through `GIT_AUTHOR_NAME`,
+`GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`.
+
 ## Related docs
 
+- [publish-review Action](/repo-release-tools/publish-review-action/) for the
+  review and the approval before a publish
 - [GitHub Action](/repo-release-tools/action/) for the read-only policy checks
   that run on every PR
 - [rrt CLI](/repo-release-tools/commands/rrt-cli/) for the underlying
   `rrt git publish-snapshot` command
 """
 
+GITHUB_ACTION_PUBLISH_REVIEW_DOC = r"""# publish-review Action
+
+A composite Action for `rrt git publish-review`. It shows what a publish would
+make public, before `publish-snapshot` pushes it.
+
+## Overview
+
+A publish target with `require_approval = true` has a gate. New files, matches
+of a content rule and files no rule could read need the approval of a person.
+Changes to files that are public already pass without one.
+
+This Action compares the snapshot with the mirror and uploads a review page.
+It passes a digest to the publish job. The publish is refused when the result
+is another one by then. A missing approval does not fail the Action. An
+unreadable mirror or a broken configuration does.
+
+## Configure the target
+
+```toml
+[tool.rrt.publish_targets.mirror]
+remote = "https://github.com/acme/mirror"
+exclude = ["internal/**", "pyproject.toml"]
+require_approval = true
+approval_sources = ["note", "github"]
+
+[[tool.rrt.publish_targets.mirror.content_rules]]
+name = "internal-host"
+pattern = "corp\\.example"
+```
+
+Rules search text line by line. They also search file paths, the commit message
+and the commit identity. The review prints a ready `exceptions` block for each
+finding. Paste it into the configuration to accept that finding for good.
+
+`approval_sources` names what counts as an approval:
+
+| Source | Approval |
+|---|---|
+| `note` *(default)* | A person confirms the digest in a terminal; a Git note records it |
+| `github` | A person approves the environment named in `approval_environment` |
+| `gitlab` | A person starts a manual job on a protected branch |
+
+Once one target has the gate, `--remote` without a target is refused in this
+repository. So is a target without a gate that goes to the same mirror, whatever
+its branch. Give that target the gate as well.
+
+## Examples
+
+### Approve in a terminal
+
+```bash
+rrt git publish-review mirror                  # writes the page, exits 1
+rrt git publish-review mirror --approve HEAD   # asks for the digest
+rrt git publish-snapshot mirror --yes-i-know-this-overwrites-remote-history
+```
+
+The approval is a Git note on the commit. Share it to use it elsewhere, for
+example in CI:
+
+```bash
+git push origin refs/notes/rrt/publish-approvals
+git fetch origin refs/notes/rrt/publish-approvals:refs/notes/rrt/publish-approvals
+```
+
+### Approve on GitHub
+
+Create an environment named `publish`. Add required reviewers and restrict it to
+the default branch. Store the mirror token there as `MIRROR_TOKEN`.
+
+```yaml
+name: Refresh public mirror
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: publish-mirror
+
+env:
+  GIT_AUTHOR_NAME: Mirror Bot
+  GIT_AUTHOR_EMAIL: mirror@example.com
+  GIT_COMMITTER_NAME: Mirror Bot
+  GIT_COMMITTER_EMAIL: mirror@example.com
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.review.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: Anselmoo/repo-release-tools/actions/publish-review@v2.0.0
+        id: review
+        with:
+          target: mirror
+
+  publish:
+    needs: review
+    runs-on: ubuntu-latest
+    environment: publish
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Use the mirror token
+        env:
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+        run: |
+          git config --global \
+            url."https://x-access-token:${MIRROR_TOKEN}@github.com/acme/mirror".insteadOf \
+            "https://github.com/acme/mirror"
+      - uses: Anselmoo/repo-release-tools/actions/publish-snapshot@v2.0.0
+        with:
+          target: mirror
+          confirm: "true"
+          expect-digest: ${{ needs.review.outputs.digest }}
+```
+
+Read the page in the artifacts of the run, then approve the `publish` job. With
+this workflow a person approves every publish, also one with nothing new.
+
+To skip the question then, give the job another environment:
+
+```yaml
+    environment: ${{ needs.review.outputs.needs-approval == 'true' && 'publish' || 'publish-clean' }}
+```
+
+Hand `needs-approval` over as a second job output. `publish-clean` needs the
+token too, and it has no reviewers. Restrict it to the default branch.
+
+### Approve on GitLab
+
+Set `approval_sources = ["gitlab"]` and protect the default branch. Store
+`MIRROR_TOKEN` as a masked and protected variable.
+
+```yaml
+variables:
+  GIT_AUTHOR_NAME: Mirror Bot
+  GIT_AUTHOR_EMAIL: mirror@example.com
+  GIT_COMMITTER_NAME: Mirror Bot
+  GIT_COMMITTER_EMAIL: mirror@example.com
+
+publish-review:
+  stage: test
+  image: ghcr.io/astral-sh/uv:python3.12-bookworm
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - mkdir -p review && echo "/review/" >> .git/info/exclude
+    - status=0
+    - uvx --from repo-release-tools rrt git publish-review mirror --json
+      --output review/page.html > review/result.json || status=$?
+    - test "$status" -le 1
+    - python3 -c 'import json; print("REVIEW_DIGEST=" + json.load(open("review/result.json"))["digest"])'
+      > review/digest.env
+  artifacts:
+    access: developer
+    expire_in: 7 days
+    paths: [review/page.html]
+    reports:
+      dotenv: review/digest.env
+
+publish-mirror:
+  stage: deploy
+  image: ghcr.io/astral-sh/uv:python3.12-bookworm
+  needs: [publish-review]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+  script:
+    - git config --global
+      url."https://oauth2:${MIRROR_TOKEN}@gitlab.com/acme/mirror".insteadOf
+      "https://gitlab.com/acme/mirror"
+    - uvx --from repo-release-tools rrt git publish-snapshot mirror
+      --yes-i-know-this-overwrites-remote-history --expect-digest "$REVIEW_DIGEST"
+```
+
+The JSON has no matched text, but the page has. Keep the page out of job logs.
+
+## Inputs
+
+| Input | Default | Description |
+|---|---|---|
+| `target` | — (required) | Named `[tool.rrt.publish_targets.<name>]` entry to review |
+| `python-version` | `"3.12"` | Python version used to run repo-release-tools |
+| `working-directory` | `"."` | Repository path to run repo-release-tools in |
+
+## Outputs
+
+| Output | Description |
+|---|---|
+| `digest` | Digest of the result, for `expect-digest` of publish-snapshot |
+| `needs-approval` | `"true"` when a needed approval is missing |
+| `page` | Path of the review page on the runner |
+
+## Caveats
+
+What an approval covers:
+
+- It counts for one commit, one target and one result. A new commit, a moved
+  mirror or a changed rule needs a new review.
+- An approval on GitHub or GitLab belongs to the run, not to the digest. Only
+  `expect-digest` ties the two together, so without it no CI approval counts.
+- Notes count in CI only when `approval_sources` lists `note`.
+- It covers the commit identity, because that becomes public. Both CI jobs need
+  the same Git identity. So does a CI job that uses a note from your terminal.
+- A new commit message alone needs no approval. The rules do search it.
+- Binary files, submodules and git-lfs pointers count as not checked. A new or
+  changed one always needs approval.
+- Submodule content and git-lfs objects are not in the review.
+
+What it does not protect against:
+
+- The gate is as trustworthy as the source branch. Whoever can change the
+  configuration there can switch it off. Protect the branch.
+- Protect the workflow file as well. After the approval any job of that run
+  could publish.
+- A note is no proof against a program with a shell. An agent that can open a
+  terminal can also answer the question. Use `github` or `gitlab` against that.
+- The `gitlab` source trusts the variables of the runner. It sends no request.
+- On GitHub, administrators can bypass the reviewers unless the environment
+  forbids it.
+
+What the platforms need:
+
+- Required reviewers on GitHub Free, Pro and Team exist only for public
+  repositories. The `github` source works on github.com only.
+- Naming the persons who may start the GitLab job needs Premium.
+- Two targets with the `github` source need different values for
+  `approval_environment`.
+
+What becomes public by the way:
+
+- The configuration with its rules is part of the snapshot unless you exclude
+  its file.
+- The review page quotes findings. Artifacts of a public source repository can
+  be downloaded by everyone. The Action deletes the page after 7 days.
+
+## Related docs
+
+- [publish-snapshot Action](/repo-release-tools/publish-snapshot-action/) for
+  the publish itself
+- [`rrt git`](/repo-release-tools/commands/git_cmd/) for the commands behind
+  both Actions
+"""
+
 # Ordered source-owned topic docs for docs generation.
 SOURCE_OWNED_TOPIC_DOCS: tuple[tuple[str, str], ...] = (
     ("action", GITHUB_ACTION_DOC),
     ("publish-snapshot-action", GITHUB_ACTION_PUBLISH_SNAPSHOT_DOC),
+    ("publish-review-action", GITHUB_ACTION_PUBLISH_REVIEW_DOC),
 )

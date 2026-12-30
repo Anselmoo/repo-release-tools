@@ -186,6 +186,12 @@ CLI's two-signal requirement (`--yes-i-know-this-overwrites-remote-history`
 *and* not passing `--dry-run`) for the same destructive, history-rewriting
 operation (fixes D4/D6).
 
+Both surfaces of publish-snapshot call `publish/service.py`, so the approval gate is
+the same on each. `rrt_publish_review` (MCP) returns the `--json` object of
+`rrt git publish-review` without `page`, because it writes none. It adds `target`,
+`reasons` and `error`. The missing `--approve` is deliberate: only a person at a
+terminal or in CI can approve, never a tool call.
+
 `rrt_tree_board` (MCP) calls the same `run_board` as `rrt tree board`, the
 `rrt-tree-board` hook and the `check-tree-board` action input, and it never
 writes. Its `TreeBoardResult` is the CLI's `--json` object without `check` and
@@ -271,7 +277,7 @@ command that loads config checks it to:
 **Exit codes.** Every `cmd_*` function across `commands/*.py` returns `0` for
 success and `1` for failure — confirmed by spot-checking `commands/bump.py`,
 and consistent across the package (no `cmd_*` function returns any other
-integer, except `cmd_release_verify`, see below). `cli.py`'s `main()` return
+integer, except `cmd_release_verify` and `cmd_publish_review`, see below). `cli.py`'s `main()` return
 value is passed straight to
 `sys.exit(...)`. `workflow/hooks.py`'s `main()` follows the identical
 convention and is wired to the `rrt-hooks` console-script entry point in
@@ -280,12 +286,18 @@ itself: a malformed invocation (unknown flag, missing required subcommand)
 raises `SystemExit(2)` from argparse before any `cmd_*`/hook handler runs —
 this is Python's argparse default and is not overridden.
 
-**Verify exit codes.** `rrt release verify` is the only command with a third code. It
+**Verify exit codes.** `rrt release verify` has a third code. It
 exits 0 when the version is on the registry and 1 when it is not, or when the
 configuration or a flag is wrong. It exits 3 when the registry gave no usable
 answer. A release workflow can then tell a failed upload from an outage. 2 stays
 reserved for argparse. `rrt release preflight` keeps the 0 or 1 convention: a
 failed check exits 1, a warning or a skipped check does not.
+
+**Publish review exit codes.** `rrt git publish-review` is the other command with a
+third code. It exits 0 when nothing is left to decide. It exits 1 when an approval
+is missing, or when the review failed. Only the first of these prints the `--json`
+object, so CI reads the object to tell them apart. It exits 3 when the mirror gave
+no usable answer. `rrt git publish-snapshot` keeps the 0 or 1 convention.
 
 **Board exit codes.** `rrt tree board` keeps the 0 or 1 convention. Its cause
 is not an exit code but the `status` field of its `--json` object: `ok`,

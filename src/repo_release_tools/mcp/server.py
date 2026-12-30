@@ -124,6 +124,8 @@ def create_server(*, auth_token: str | None = None) -> FastMCP[Any]:
             "default dry_run=True first, show the user the "
             "preview, and pass dry_run=False only after the user confirms. "
             "rrt_publish_snapshot force-pushes and additionally requires confirm=True. "
+            "When rrt_publish_review reports a missing approval, ask the user to approve it "
+            "in their own terminal; never answer that question yourself. "
             "rrt_init_run also mutates but is the submit target of the rrt_init form, not a "
             "tool to call directly — if you are working from a shell, run `rrt init` "
             "instead."

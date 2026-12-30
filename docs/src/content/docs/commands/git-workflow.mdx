@@ -51,6 +51,7 @@ description: "Generated command reference for the Git Workflow command group."
   - [`rrt git publish-snapshot`](#rrt-git-publish-snapshot)
   - [`rrt git land`](#rrt-git-land)
   - [`rrt git catch-up`](#rrt-git-catch-up)
+  - [`rrt git publish-review`](#rrt-git-publish-review)
   - [`rrt git backport-from-target`](#rrt-git-backport-from-target)
 {/* rrt:auto:end:toc */}
 
@@ -302,6 +303,8 @@ summary first, followed by the details needed to act on the result.
   no-history snapshot of tracked content to a secondary remote (e.g. a public
   mirror); `--exclude` drops specific paths (secrets, internal docs) from
   that snapshot. It refuses to run while tracked files have uncommitted changes.
+  `rrt git publish-review` shows what the push would make public. A target with
+  `require_approval = true` is published only after a person approved that.
   `rrt git backport-from-target` is the read-only counterpart:
   it fetches a publish target and lists commits pending backport to the
   primary, along with the exact commands to cherry-pick them manually.
@@ -357,6 +360,8 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 - `rrt git land feat/parser --restore-generated`
 - `rrt git commits-since v1.2.0 --exclude HANDOFF.md --count`
 - `rrt git check-dirty-tree --ignore-generated`
+- `rrt git publish-review mirror`
+- `rrt git publish-review mirror --approve HEAD`
 - `rrt git catch-up`
 - `rrt git catch-up --dry-run`
 - `rrt git catch-up --apply`
@@ -376,6 +381,11 @@ Git does the matching on every surface, so a pattern means the same everywhere.
 - The latest-tag lookup matches the prefix literally, not as a glob. With
   prefix `v`, a tag named `vnext` is ignored rather than breaking the range.
   Build metadata never decides precedence; equal versions fall back to tag name.
+- `publish-snapshot` takes the content from the last commit and runs no commit
+  hooks. The `pre-push` hook still runs.
+- An approval counts for one commit, one target and one result. See the
+  [publish-review Action](/repo-release-tools/publish-review-action/) for the
+  setup in CI and for what an approval does not protect against.
 - `land` is local only and never pushes. It deletes the branch with `-D` only
   after checking that `--onto` contains it, because `-d` checks against HEAD.
 - `catch-up` previews by default, and only `--apply` merges. `--dry-run` spells
@@ -464,6 +474,7 @@ Arguments
   publish-snapshot      Force-push a single-commit snapshot of tracked content to a secondary remote.
   land                  Fast-forward a branch onto its target, remove its worktree and delete it.
   catch-up              Merge the default branch into this branch and regenerate rrt files (preview by default).
+  publish-review        Show what a publish would make public, and approve it.
   backport-from-target  List commits pending backport from a publish-snapshot target.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -482,6 +493,7 @@ Examples
   $ rrt git land feat/parser --dry-run
   $ rrt git commits-since v1.2.0 --exclude HANDOFF.md
   $ rrt git publish-snapshot --remote mirror --dry-run
+  $ rrt git publish-review mirror
   $ rrt git backport-from-target demo
 ```
 
@@ -907,7 +919,7 @@ Examples
 ```text
 Usage:  rrt git publish-snapshot [OPTIONS] <target>
 
-Create an orphan branch from tracked content, commit it once, and force-push it to a secondary remote. Refuses to run if --remote resolves to the same URL as the configured primary remote (tool.rrt.primary_remote, default: origin), and requires --yes-i-know-this-overwrites-remote-history to do anything beyond a preview. Safety notes: force-pushing does not immediately purge old objects on the remote host — they can remain fetchable by direct SHA until the host runs garbage collection. If secrets were ever committed, run git filter-repo or the BFG Repo-Cleaner first; this command only controls what is visible going forward. Clones or forks made before the force-push retain the old history locally, which is outside this tool's control.
+Commit the tracked content of HEAD once, without history, and force-push it to a secondary remote. The work tree, the index and the branches stay as they are. A target with require_approval = true needs an approval first, see publish-review. Refuses to run if --remote resolves to the same URL as the configured primary remote (tool.rrt.primary_remote, default: origin), and requires --yes-i-know-this-overwrites-remote-history to do anything beyond a preview. Safety notes: force-pushing does not immediately purge old objects on the remote host — they can remain fetchable by direct SHA until the host runs garbage collection. If secrets were ever committed, run git filter-repo or the BFG Repo-Cleaner first; this command only controls what is visible going forward. Clones or forks made before the force-push retain the old history locally, which is outside this tool's control.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Arguments
@@ -922,6 +934,7 @@ Options
   --branch                                     Remote branch to force-push to. Defaults to main.
   --message                                    Commit message for the snapshot commit.
   --exclude PATTERN                            Glob (fnmatch, repo-relative) to exclude from the snapshot. Repeatable; extends the resolved target's [tool.rrt.publish_targets.<name>].exclude list.
+  --expect-digest DIGEST                       Digest that publish-review --json printed in an earlier CI job. The publish is refused when the result is another one now. Needed for approvals on GitHub and GitLab.
   --yes-i-know-this-overwrites-remote-history  Required confirmation to actually force-push. Without it, behaves as --dry-run.
   --dry-run                                    Preview without changing git.
 
@@ -993,6 +1006,37 @@ Examples
   $ rrt git catch-up --apply
   $ rrt git catch-up --base origin/develop --no-fetch
   $ rrt git catch-up --json
+```
+
+### `rrt git publish-review`
+
+```text
+Usage:  rrt git publish-review [OPTIONS] <target>
+
+Compare the snapshot of a [tool.rrt.publish_targets.<name>] entry with its mirror and write a review page: new files, matches of the content rules and files no rule could read. Nothing is pushed. Exits 0 when nothing is left to decide, 1 when an approval is missing or the review failed, and 3 when the mirror cannot be read.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  <target>           Named [tool.rrt.publish_targets.<name>] entry to review.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help         Show this message and exit.
+  --branch           Branch on the mirror, as for publishing.
+  --message          Commit message, as for publishing.
+  --exclude PATTERN  Glob to leave out, as for publishing. Repeatable; adds to the target's list.
+  --output FILE      Where to write the review page. Defaults to a file in the Git directory. A path in the work tree must be ignored by git.
+  --json             Emit one JSON object with the result and the fix command (for agents and CI).
+  --approve COMMIT   Approve the result for COMMIT, which must be HEAD. Asks in the terminal.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Examples
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  $ rrt git publish-review mirror
+  $ rrt git publish-review mirror --approve HEAD
+  $ rrt git publish-review mirror --json --output /tmp/review.html
 ```
 
 ### `rrt git backport-from-target`

@@ -11,7 +11,8 @@
 - `publish-snapshot` force-pushes a single-commit snapshot of tracked content to a
   secondary remote. It refuses to run when `--remote` resolves to the same URL as
   `origin`, and requires `--yes-i-know-this-overwrites-remote-history` to do
-  anything beyond a preview. Force-pushing does not immediately purge the old
+  anything beyond a preview. A target with `require_approval` is published only after
+  the approval that `publish-review` asks for. Force-pushing does not immediately purge the old
   objects on the remote host — they can remain fetchable by direct SHA until the
   host runs garbage collection. If secrets were ever committed, run
   `git filter-repo` or the BFG Repo-Cleaner first; this command only controls
@@ -23,13 +24,13 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import os
+import shlex
 import shutil
 import sys
 from dataclasses import dataclass
-from fnmatch import fnmatch
 from pathlib import Path
 
-from repo_release_tools.commands._common import describe_config_load_error
 from repo_release_tools.commands._git_shared import (
     STATUS_MAX,
     add_dry_run_flag,
@@ -37,7 +38,15 @@ from repo_release_tools.commands._git_shared import (
     load_status_lines,
     summarize_status,
 )
-from repo_release_tools.config import load_or_autodetect_config, load_primary_remote
+from repo_release_tools.commands._publish_render import (
+    FAILURES,
+    print_decision,
+    print_failure,
+    print_review,
+)
+from repo_release_tools.publish import service
+from repo_release_tools.publish.models import PublishReviewError
+from repo_release_tools.publish.text import visible
 from repo_release_tools.ui import (
     DryRunPrinter,
     VerbosePrinter,
@@ -49,45 +58,6 @@ DEFAULT_REBOOTSTRAP_EMPTY_MESSAGE = "chore: bootstrap repository"
 DEFAULT_REBOOTSTRAP_MESSAGE = "chore: initial commit"
 MOVE_STASH_MESSAGE = "rrt git move auto-stash"
 SYNC_STASH_MESSAGE = "rrt git sync auto-stash"
-
-
-def resolve_excluded_paths(tracked_files: list[str], patterns: tuple[str, ...]) -> list[str]:
-    """Return tracked_files entries matching any exclude glob (fnmatch, repo-relative POSIX)."""
-    if not patterns:
-        return []
-    return [f for f in tracked_files if any(fnmatch(f, pat) for pat in patterns)]
-
-
-def snapshot_excluded_paths(root: Path, patterns: tuple[str, ...]) -> tuple[str, ...]:
-    """Return the tracked paths that *patterns* keep out of a snapshot, sorted.
-
-    Args:
-        root: Top level of the work tree; the patterns are relative to it.
-        patterns: Exclude globs of the publish target and the command line.
-
-    Raises:
-        RuntimeError: When git cannot list the tracked files. Without that list an
-            exclude would silently match nothing and the file would be published.
-    """
-    if not patterns:
-        return ()
-    tracked = git.tracked_paths(root)
-    if tracked is None:
-        raise RuntimeError("Cannot list the tracked files, so the excludes cannot be applied.")
-    return tuple(resolve_excluded_paths(sorted(tracked), patterns))
-
-
-def snapshot_dirty_reason(root: Path) -> str | None:
-    """Return why uncommitted changes to tracked files block a publish, or ``None``.
-
-    The snapshot is committed from the work tree. An uncommitted change would become
-    public, and it would be gone locally once the original branch is restored.
-    Untracked files are never part of the snapshot, so they do not count.
-    """
-    changes = git.status_porcelain(root, untracked_files="no")
-    if not changes:
-        return None
-    return f"{len(changes)} tracked file(s) have uncommitted changes. Commit or stash them first."
 
 
 def backup_path_for_git_dir(root: Path) -> Path:
@@ -631,10 +601,8 @@ def cmd_purge_cache(args: argparse.Namespace) -> int:
 class PublishSnapshotOptions:
     """Typed view of ``argparse.Namespace`` for ``rrt git publish-snapshot``.
 
-    Built once via :meth:`from_args` at the top of :func:`cmd_publish_snapshot`
-    so all flags it reads have typed read sites instead of
-    ``getattr(args, ..., default)`` / ``args.x`` calls throughout the
-    function body.
+    ``workflow/hooks.py`` builds its parser from the same
+    :func:`_add_publish_snapshot_arguments`, so every flag is always there.
     """
 
     verbose: int
@@ -643,172 +611,112 @@ class PublishSnapshotOptions:
     branch: str | None
     message: str | None
     exclude: tuple[str, ...]
+    expect_digest: str | None
     yes_i_know_this_overwrites_remote_history: bool
     dry_run: bool
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> PublishSnapshotOptions:
-        """Build a :class:`PublishSnapshotOptions` from a parsed ``argparse.Namespace``.
-
-        Both `workflow/hooks.py`'s "publish-snapshot" case and git_sync.py's
-        own register_sync() define an identical publish-snapshot flag set
-        (target, --remote, --branch, --message, --exclude,
-        --yes-i-know-this-overwrites-remote-history, --dry-run), verified by
-        diffing the two parsers field-for-field, so ``target``, ``remote``,
-        ``branch``, ``message``, ``yes_i_know_this_overwrites_remote_history``,
-        and ``dry_run`` are read directly with no fallback needed for either
-        caller. ``exclude`` still needs a getattr fallback: real argparse
-        (both hooks.py's and git_sync.py's parsers) defaults it to ``None``
-        via ``action="append", default=None``, and several tests in
-        tests/commands/test_git_sync.py (e.g.
-        test_publish_snapshot_aborts_when_remote_equals_origin) construct a
-        sparse argparse.Namespace that omits ``exclude`` entirely. ``verbose``
-        is set globally by cli.py's parser (and explicitly by hooks.py before
-        calling cmd_publish_snapshot), but every test in
-        tests/commands/test_git_sync.py that exercises cmd_publish_snapshot
-        never sets it, so the getattr fallback here absorbs that gap too.
-        """
+        """Build the options; only ``verbose`` belongs to the top-level parser."""
         return cls(
             verbose=getattr(args, "verbose", 0) or 0,
             target=args.target,
             remote=args.remote,
             branch=args.branch,
             message=args.message,
-            exclude=tuple(getattr(args, "exclude", None) or ()),
-            yes_i_know_this_overwrites_remote_history=bool(
-                args.yes_i_know_this_overwrites_remote_history,
-            ),
+            exclude=tuple(args.exclude or ()),
+            expect_digest=args.expect_digest,
+            yes_i_know_this_overwrites_remote_history=args.yes_i_know_this_overwrites_remote_history,
             dry_run=args.dry_run,
         )
 
 
-def cmd_publish_snapshot(args: argparse.Namespace) -> int:
-    """Force-push a single-commit snapshot of tracked content to a secondary remote."""
-    opts = PublishSnapshotOptions.from_args(args)
-    verbose = opts.verbose
-    root = Path.cwd()
-    if not git.is_git_repository(root):
-        p = VerbosePrinter(verbose=verbose)
-        p.line(f"{root} is not inside a Git work tree.", ok=False, stream=sys.stderr)
-        return 1
-    root = git.repository_root(root) or root
+def _push_preview(request: service.PublishRequest, decision: service.Decision | None) -> str:
+    """Return the push command that a real run would use, without credentials."""
+    ref = f"refs/heads/{request.branch}"
+    force, remote = "--force", request.shown_remote
+    if decision is not None:
+        force = f"--force-with-lease={ref}:{decision.review.published.commit or ''}"
+        remote = decision.review.spec.remote_url
+    return visible(f"git push {force} -- {remote} <snapshot>:{ref}")
 
-    remote = opts.remote
-    branch = opts.branch
-    message = opts.message
-    exclude_patterns = opts.exclude
-    if opts.target:
-        try:
-            config = load_or_autodetect_config(root)
-        except (FileNotFoundError, ValueError, RuntimeError) as exc:
-            err = describe_config_load_error(exc, root)
-            p = VerbosePrinter(verbose=verbose)
-            p.line(err.text, ok=False, stream=sys.stderr)
-            return 1
-        target = config.publish_targets.get(opts.target)
-        if target is None:
-            p = VerbosePrinter(verbose=verbose)
-            p.line(
-                f"No publish target named {opts.target!r} in [tool.rrt.publish_targets].",
-                ok=False,
-                stream=sys.stderr,
-            )
-            return 1
-        remote = remote or target.remote
-        branch = branch or target.branch
-        message = message or target.message
-        exclude_patterns = tuple(target.exclude) + exclude_patterns
-    branch = branch or "main"
-    message = message or "Initial commit"
 
-    if not remote:
-        p = VerbosePrinter(verbose=verbose)
-        p.line("No --remote given and no config target resolved one.", ok=False, stream=sys.stderr)
-        return 1
-
-    primary_remote = load_primary_remote(root)
-    conflict = git.primary_remote_conflict(root, remote, primary_remote)
-    if conflict is not None:
-        p = VerbosePrinter(verbose=verbose)
-        p.line(f"Refusing to publish: {conflict}", ok=False, stream=sys.stderr)
-        return 1
-
-    operation = git.in_progress_operation(root)
-    if operation is not None:
-        p = VerbosePrinter(verbose=verbose)
-        p.line(
-            f"Cannot publish while a {operation} is in progress. Resolve or abort it first.",
-            ok=False,
-            stream=sys.stderr,
-        )
-        return 1
-
+def _publish_snapshot(opts: PublishSnapshotOptions) -> int:
+    """Preview or publish a snapshot. Return the exit code."""
+    root = service.repository_top(Path.cwd())
+    request = service.resolve_request(
+        root,
+        target=opts.target,
+        remote=opts.remote,
+        branch=opts.branch,
+        message=opts.message,
+        exclude=opts.exclude,
+    )
+    dirty = service.check_repository(root, request)
     confirmed = opts.yes_i_know_this_overwrites_remote_history
     dry_run = opts.dry_run or not confirmed
-    try:
-        dirty = snapshot_dirty_reason(root)
-        if dirty is not None and not dry_run:
-            raise RuntimeError(dirty)
-        excluded = snapshot_excluded_paths(root, exclude_patterns)
-    except RuntimeError as exc:
-        p = VerbosePrinter(verbose=verbose)
-        p.line(f"Refusing to publish: {exc}", ok=False, stream=sys.stderr)
-        return 1
-    original_branch = git.current_branch(root) or "main"
-    tmp_branch = git.unique_snapshot_branch_name(root)
+    if dirty is not None and not dry_run:
+        raise PublishReviewError(f"Refusing to publish: {dirty}")
+    excluded = service.excluded_paths(root, request.exclude)
+    decision = service.decide(root, request, environ=os.environ, expected_digest=opts.expect_digest)
 
-    p = DryRunPrinter(dry_run, verbose=verbose)
+    where = f"{request.shown_remote}:{request.branch}"
+    p = DryRunPrinter(dry_run, verbose=opts.verbose)
     p.blank_line()
-    p.header("Publish snapshot", Remote=remote, Branch=branch, Message=message)
+    p.header(
+        "Publish snapshot",
+        Remote=visible(request.shown_remote),
+        Branch=visible(request.branch),
+        Message=visible(request.message),
+    )
     if not confirmed:
         p.warn(
             "Refusing to push without --yes-i-know-this-overwrites-remote-history. Showing a preview instead.",
         )
     if dirty is not None:
         p.warn(f"A real run would refuse: {dirty}")
-    p.section("Git")
-    try:
-        git.run(
-            ["git", "checkout", "--orphan", tmp_branch],
-            root,
-            dry_run=dry_run,
-            label="git checkout --orphan",
-        )
-        if excluded:
-            git.run(
-                ["git", "--literal-pathspecs", "rm", "-f", "-r", "--", *excluded],
-                root,
-                dry_run=dry_run,
-                label="git rm",
-            )
-        git.run(["git", "add", "-u"], root, dry_run=dry_run, label="git add -u")
-        git.run(["git", "commit", "-m", message], root, dry_run=dry_run, label="git commit")
-        git.run(
-            ["git", "push", "--force", "--", remote, f"{tmp_branch}:{branch}"],
-            root,
-            dry_run=dry_run,
-            label="git push --force",
-        )
-    finally:
-        try:
-            git.run(
-                ["git", "checkout", original_branch], root, dry_run=dry_run, label="git checkout"
-            )
-        except RuntimeError as exc:
-            p.warn(f"Cleanup: failed to restore branch {original_branch!r}: {exc}")
-        try:
-            git.run(
-                ["git", "branch", "-D", tmp_branch], root, dry_run=dry_run, label="git branch -D"
-            )
-        except RuntimeError as exc:
-            p.warn(f"Cleanup: failed to delete temp branch {tmp_branch!r}: {exc}")
-
-    p.blank_line()
+    if decision is not None:
+        p.section("Review")
+        print_review(p, decision.review)
+        print_decision(p, request, decision)
     if dry_run:
-        p.footer(f"Done. Preview complete — nothing was pushed to {remote}:{branch}.")
-    else:
-        p.footer(f"Done. Pushed a single-commit snapshot to {remote}:{branch}.")
+        p.section("Git")
+        for path in excluded:
+            p.would(f"Would leave out {visible(path)}")
+        p.would_run(_push_preview(request, decision))
+        p.blank_line()
+        p.footer(f"Done. Preview complete — nothing was pushed to {visible(where)}.")
+        return 0
+    if decision is not None and not decision.allowed:
+        review_command = ["rrt", "git", "publish-review", request.target]
+        for flag, value in (("--branch", opts.branch), ("--message", opts.message)):
+            if value:
+                review_command += [flag, value]
+        for pattern in opts.exclude:
+            review_command += ["--exclude", pattern]
+        p.line(
+            "Refusing to publish: this result is not approved. Review it with: "
+            + visible(shlex.join(review_command)),
+            ok=False,
+            stream=sys.stderr,
+        )
+        return 1
+    p.section("Git")
+    commit = service.publish(root, request, decision)
+    p.action(f"Pushed {commit}")
+    p.blank_line()
+    p.footer(f"Done. Pushed a single-commit snapshot to {visible(where)}.")
     return 0
+
+
+def cmd_publish_snapshot(args: argparse.Namespace) -> int:
+    """Force-push a single-commit snapshot of tracked content to a secondary remote."""
+    opts = PublishSnapshotOptions.from_args(args)
+    try:
+        return _publish_snapshot(opts)
+    except FAILURES as exc:
+        print_failure(exc, Path.cwd(), verbose=opts.verbose)
+        return 1
 
 
 GIT_SYNC_EXAMPLES = "  $ rrt git sync\n  $ rrt git sync --merge\n  $ rrt git sync --dry-run"
@@ -844,10 +752,7 @@ def _add_publish_snapshot_arguments(parser: argparse.ArgumentParser) -> None:
     Single source of truth for this command's flags. Consumed by both the
     real ``rrt git publish-snapshot`` parser built in :func:`register_sync`
     and by ``workflow/hooks.py``'s ``publish-snapshot`` subparser, so the two
-    surfaces can no longer drift out of sync (previously a copy-pasted
-    ``add_argument`` block lived in each file — see
-    ``PublishSnapshotOptions.from_args`` for the historical note on that
-    duplication).
+    surfaces can no longer drift out of sync.
     """
     parser.add_argument(
         "target",
@@ -867,6 +772,13 @@ def _add_publish_snapshot_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="PATTERN",
         help="Glob (fnmatch, repo-relative) to exclude from the snapshot. Repeatable; extends "
         "the resolved target's [tool.rrt.publish_targets.<name>].exclude list.",
+    )
+    parser.add_argument(
+        "--expect-digest",
+        default=None,
+        metavar="DIGEST",
+        help="Digest that publish-review --json printed in an earlier CI job. The publish is "
+        "refused when the result is another one now. Needed for approvals on GitHub and GitLab.",
     )
     parser.add_argument(
         "--yes-i-know-this-overwrites-remote-history",
@@ -986,8 +898,10 @@ def register_sync(git_sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
         "publish-snapshot",
         help="Force-push a single-commit snapshot of tracked content to a secondary remote.",
         description=(
-            "Create an orphan branch from tracked content, commit it once, and force-push "
-            "it to a secondary remote. Refuses to run if --remote resolves to the same URL "
+            "Commit the tracked content of HEAD once, without history, and force-push "
+            "it to a secondary remote. The work tree, the index and the branches stay as "
+            "they are. A target with require_approval = true needs an approval first, see "
+            "publish-review. Refuses to run if --remote resolves to the same URL "
             "as the configured primary remote (tool.rrt.primary_remote, default: origin), "
             "and requires --yes-i-know-this-overwrites-remote-history to do "
             "anything beyond a preview. Safety notes: force-pushing does not immediately "

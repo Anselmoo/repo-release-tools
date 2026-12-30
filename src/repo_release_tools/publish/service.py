@@ -1,0 +1,423 @@
+"""Review, authorize and publish a snapshot. Shared by the CLI and the MCP server.
+
+Nothing is printed here. A refusal is a :class:`PublishReviewError` whose text is meant for
+a person. A broken configuration raises what the config loader raises.
+
+The order of the steps is :func:`repository_top`, :func:`resolve_request`,
+:func:`check_repository`, :func:`decide`, then :func:`publish`. The last step refuses a
+gated request without a decision that allows it, so no caller can leave a step out.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from repo_release_tools.config import (
+    PublishTarget,
+    load_or_autodetect_config,
+    load_primary_remote,
+    load_publish_targets,
+)
+from repo_release_tools.publish.approval import find_approval
+from repo_release_tools.publish.evaluate import evaluate, policy_hash
+from repo_release_tools.publish.models import Approval, PublishReviewError, Review
+from repo_release_tools.publish.snapshot import (
+    BlobReader,
+    build_snapshot,
+    commit_snapshot,
+    push_snapshot,
+    push_urls,
+    read_published,
+    redact,
+    resolve_excluded_paths,
+    resolve_push_url,
+    strip_credentials,
+)
+from repo_release_tools.workflow import git
+
+_BRANCH_PREFIX = "refs/heads/"
+
+
+@dataclass(frozen=True)
+class PublishRequest:
+    """What one publish was asked to do, with the configuration applied.
+
+    Attributes:
+        remote: Remote name or URL.
+        branch: Branch on the mirror.
+        message: Message of the snapshot commit.
+        target: Name of the publish target; empty without one.
+        settings: Configuration of the target; ``None`` without one.
+        extra_exclude: Excludes that add to those of the target.
+    """
+
+    remote: str
+    branch: str
+    message: str
+    target: str = ""
+    settings: PublishTarget | None = None
+    extra_exclude: tuple[str, ...] = ()
+
+    @property
+    def gated(self) -> bool:
+        """Whether a person has to approve what this publish makes public."""
+        return self.settings is not None and self.settings.require_approval
+
+    @property
+    def exclude(self) -> tuple[str, ...]:
+        """All excludes, those of the target first."""
+        return (*(self.settings.exclude if self.settings else ()), *self.extra_exclude)
+
+    @property
+    def shown_remote(self) -> str:
+        """The remote without credentials, for everything a person sees."""
+        return strip_credentials(self.remote)
+
+
+@dataclass(frozen=True)
+class Decision:
+    """Whether a reviewed snapshot may be published.
+
+    Attributes:
+        review: The review.
+        allowed: Whether it may be published.
+        approval: The approval that counts; ``None`` when none was found or needed.
+        reasons: Why no approval counts, one entry per source.
+    """
+
+    review: Review
+    allowed: bool
+    approval: Approval | None = None
+    reasons: tuple[str, ...] = field(default=())
+
+
+def repository_top(cwd: Path) -> Path:
+    """Return the top of the work tree that *cwd* is in.
+
+    Raises:
+        PublishReviewError: When *cwd* is not in a work tree.
+    """
+    if not git.is_git_repository(cwd):
+        raise PublishReviewError(f"{cwd} is not inside a Git work tree.")
+    return git.repository_root(cwd) or cwd
+
+
+def _short_branch(branch: str) -> str:
+    """Return *branch* without ``refs/heads/`` and refuse any other full ref name."""
+    short = branch.removeprefix(_BRANCH_PREFIX)
+    if short.startswith("refs/"):
+        raise PublishReviewError(f"{branch!r} is not a branch.")
+    return short
+
+
+def _destinations(root: Path, remote: str) -> set[str]:
+    """Return the push URLs of *remote* in a form that can be compared.
+
+    Forges ignore the case of owner and repository, so the comparison does too.
+    """
+    return {
+        git.normalize_remote_url(strip_credentials(url)).casefold()
+        for url in push_urls(root, remote)
+    }
+
+
+def _refuse_a_way_around(
+    root: Path, request: PublishRequest, remote: str | None, targets: Mapping[str, PublishTarget]
+) -> None:
+    """Refuse an ungated *request* that could reach a mirror which needs an approval.
+
+    Args:
+        root: Top of the work tree.
+        request: The resolved request.
+        remote: Remote given by the caller instead of the one in the configuration.
+        targets: All configured publish targets.
+
+    Raises:
+        PublishReviewError: When a gated target exists and the caller names no target or
+            another remote, or when the target goes to the repository of a gated one. The
+            branch does not matter: every branch of a public repository is public.
+    """
+    gated = {name: target for name, target in targets.items() if target.require_approval}
+    if not gated:
+        return
+    names = ", ".join(sorted(gated))
+    if not request.target:
+        raise PublishReviewError(
+            f"Name a publish target: publishing to {names} needs an approval, so a remote alone "
+            "is not accepted in this repository."
+        )
+    if remote:
+        raise PublishReviewError(
+            f"The remote of target {request.target!r} cannot be replaced: publishing to {names} "
+            "needs an approval."
+        )
+    here = _destinations(root, request.remote)
+    for name, target in gated.items():
+        if here & _destinations(root, target.remote):
+            raise PublishReviewError(
+                f"Target {request.target!r} goes to the same repository as {name!r}, which needs "
+                f"an approval. Set require_approval = true for {request.target!r} as well."
+            )
+
+
+def resolve_request(
+    root: Path,
+    *,
+    target: str | None = None,
+    remote: str | None = None,
+    branch: str | None = None,
+    message: str | None = None,
+    exclude: Sequence[str] = (),
+) -> PublishRequest:
+    """Combine the arguments of a caller with the configuration.
+
+    Args:
+        root: Top of the work tree.
+        target: Name of a publish target.
+        remote: Remote name or URL; replaces the one of the target.
+        branch: Branch; replaces the one of the target.
+        message: Commit message; replaces the one of the target.
+        exclude: Globs that add to those of the target.
+
+    Raises:
+        PublishReviewError: When the target is unknown, no remote is known, or the request
+            would go around the approval of a target.
+        FileNotFoundError: When a target is named and there is no configuration.
+        ValueError: When the configuration cannot be loaded. Whether it asks for an
+            approval is unknown then, so this also stops a publish without a target.
+    """
+    settings = None
+    if target:
+        targets = load_or_autodetect_config(root).publish_targets
+        settings = targets.get(target)
+        if settings is None:
+            raise PublishReviewError(
+                f"No publish target named {target!r} in [tool.rrt.publish_targets]."
+            )
+    else:
+        targets = load_publish_targets(root)
+    chosen = remote or (settings.remote if settings else "")
+    if not chosen:
+        raise PublishReviewError("No --remote given and no config target resolved one.")
+    request = PublishRequest(
+        remote=chosen,
+        branch=_short_branch(branch or (settings.branch if settings else "main")),
+        message=message or (settings.message if settings else "Initial commit"),
+        target=target or "",
+        settings=settings,
+        extra_exclude=tuple(exclude),
+    )
+    if not request.gated:
+        _refuse_a_way_around(root, request, remote, targets)
+    elif remote:
+        raise PublishReviewError(
+            f"The remote of target {target!r} cannot be replaced, because it needs an approval."
+        )
+    return request
+
+
+def check_repository(root: Path, request: PublishRequest) -> str | None:
+    """Refuse a publish that the state of the repository does not allow.
+
+    Args:
+        root: Top of the work tree.
+        request: The resolved request.
+
+    Returns:
+        Why uncommitted changes block a publish, or ``None``. A preview only warns about
+        them; :func:`publish` refuses.
+
+    Raises:
+        PublishReviewError: When the remote is the primary one, or a merge or rebase is in
+            progress.
+        ValueError: When the configuration cannot be loaded.
+    """
+    primary = load_primary_remote(root)
+    remotes = [request.remote]
+    if request.gated:
+        remotes.append(resolve_push_url(root, request.remote))
+    for remote in remotes:
+        conflict = git.primary_remote_conflict(root, remote, primary)
+        if conflict is not None:
+            raise PublishReviewError(f"Refusing to publish: {redact(conflict, remote)}")
+    operation = git.in_progress_operation(root)
+    if operation is not None:
+        raise PublishReviewError(
+            f"Cannot publish while a {operation} is in progress. Resolve or abort it first."
+        )
+    changes = git.status_porcelain(root, untracked_files="no")
+    if not changes:
+        return None
+    return f"{len(changes)} tracked file(s) have uncommitted changes. Commit or stash them first."
+
+
+def excluded_paths(root: Path, patterns: tuple[str, ...]) -> tuple[str, ...]:
+    """Return the tracked paths that *patterns* keep out of a snapshot, sorted.
+
+    Args:
+        root: Top of the work tree; the patterns are relative to it.
+        patterns: Exclude globs of the publish target and the caller.
+
+    Raises:
+        PublishReviewError: When git cannot list the tracked files. Without that list an
+            exclude would silently match nothing.
+    """
+    if not patterns:
+        return ()
+    tracked = git.tracked_paths(root)
+    if tracked is None:
+        raise PublishReviewError(
+            "Refusing to publish: Cannot list the tracked files, so the excludes cannot be applied."
+        )
+    return tuple(resolve_excluded_paths(sorted(tracked), patterns))
+
+
+def review_request(root: Path, request: PublishRequest) -> Review:
+    """Compare the snapshot of a named target with its mirror.
+
+    Args:
+        root: Top of the work tree.
+        request: A request with a target.
+
+    Raises:
+        MirrorUnreadableError: When the mirror gives no answer.
+        PublishReviewError: When the snapshot cannot be built or a rule is invalid.
+    """
+    settings = request.settings
+    if settings is None:
+        raise PublishReviewError("A review needs a publish target.")
+    push_url = resolve_push_url(root, request.remote)
+    spec = build_snapshot(
+        root,
+        target=request.target,
+        push_url=push_url,
+        branch=request.branch,
+        message=request.message,
+        exclude=request.exclude,
+    )
+    published = read_published(root, push_url, request.branch, request.target)
+    with BlobReader(root) as read_blob:
+        return evaluate(
+            read_blob,
+            spec,
+            published,
+            rules=settings.content_rules,
+            exceptions=settings.exceptions,
+            policy_hash=policy_hash(settings, extra_exclude=request.extra_exclude),
+        )
+
+
+def authorize(
+    root: Path,
+    request: PublishRequest,
+    review: Review,
+    *,
+    environ: Mapping[str, str],
+    expected_digest: str | None = None,
+) -> Decision:
+    """Decide whether *review* may be published, looking for an approval if it needs one.
+
+    Args:
+        root: Top of the work tree.
+        request: The request of the review.
+        review: Result of :func:`review_request`.
+        environ: Environment variables, for the CI sources.
+        expected_digest: Digest of the review a person saw. Any other result is refused,
+            even one that needs no approval.
+
+    Raises:
+        PublishReviewError: When a source gives no answer.
+    """
+    if expected_digest and expected_digest != review.digest:
+        reason = "the result differs from the reviewed one (--expect-digest); review it again"
+        return Decision(review, allowed=False, reasons=(reason,))
+    if not (request.gated and request.settings and review.needs_approval):
+        return Decision(review, allowed=True)
+    reasons: list[str] = []
+    approval = find_approval(
+        root,
+        review,
+        sources=request.settings.approval_sources,
+        environment=request.settings.approval_environment,
+        environ=environ,
+        expected_digest=expected_digest,
+        on_reason=reasons.append,
+    )
+    return Decision(review, approval is not None, approval, tuple(reasons))
+
+
+def decide(
+    root: Path,
+    request: PublishRequest,
+    *,
+    environ: Mapping[str, str],
+    expected_digest: str | None = None,
+) -> Decision | None:
+    """Review a gated request and look for its approval; return ``None`` without a gate.
+
+    Args:
+        root: Top of the work tree.
+        request: The resolved request.
+        environ: Environment variables, for the CI sources.
+        expected_digest: Digest of the review a person saw.
+
+    Raises:
+        MirrorUnreadableError: When the mirror gives no answer.
+        PublishReviewError: When the review fails, or a digest is expected although
+            nothing is reviewed.
+    """
+    if not request.gated:
+        if expected_digest:
+            raise PublishReviewError(
+                "--expect-digest needs a publish target with require_approval = true."
+            )
+        return None
+    review = review_request(root, request)
+    return authorize(root, request, review, environ=environ, expected_digest=expected_digest)
+
+
+def publish(root: Path, request: PublishRequest, decision: Decision | None = None) -> str:
+    """Push the snapshot and return the id of its commit.
+
+    A gated publish pushes exactly the reviewed tree to the reviewed URL, and only while
+    the mirror still holds the reviewed state. The work tree, the index and the branches
+    stay as they are.
+
+    Args:
+        root: Top of the work tree.
+        request: The resolved request.
+        decision: Result of :func:`decide`; needed for a gated request.
+
+    Raises:
+        PublishReviewError: When the repository has uncommitted changes, a gated request is
+            not allowed, or git fails.
+    """
+    dirty = check_repository(root, request)
+    if dirty is not None:
+        raise PublishReviewError(f"Refusing to publish: {dirty}")
+    if not request.gated:
+        spec = build_snapshot(
+            root,
+            target=request.target,
+            push_url=request.remote,
+            branch=request.branch,
+            message=request.message,
+            exclude=request.exclude,
+        )
+        commit = commit_snapshot(root, spec)
+        push_snapshot(root, request.remote, commit, spec.branch, lease=None, pinned=False)
+        return commit
+    if decision is None or not decision.allowed:
+        raise PublishReviewError("Refusing to publish: this result is not approved.")
+    review = decision.review
+    push_url = resolve_push_url(root, request.remote)
+    if (
+        strip_credentials(push_url) != review.spec.remote_url
+        or request.target != review.spec.target
+    ):
+        raise PublishReviewError("Refusing to publish: the review is for another mirror.")
+    commit = commit_snapshot(root, review.spec)
+    push_snapshot(root, push_url, commit, review.spec.branch, lease=review.published, pinned=True)
+    return commit

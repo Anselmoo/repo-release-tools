@@ -108,6 +108,15 @@ Fields:
   ready to paste into `rrt git commit`
 - `error` — set when branch creation failed (e.g. branch already exists)
 
+### `PublishFinding` / `PublishReviewResult`
+Result of `rrt_publish_review`: the object of `rrt git publish-review --json` without
+`page`, plus `target`, `reasons` (why no approval counts) and `error`. A `PublishFinding`
+names rule, place and fingerprint, never the matched text.
+
+### `PublishSnapshotResult`
+Result of `rrt_publish_snapshot`. `review` is a `PublishReviewResult` when the target
+requires an approval, otherwise empty.
+
 ### `EolCheckEntry` / `EolResponse`
 Result of `rrt_eol`: one entry per host-runtime/project-minimum check, aggregated into
 `EolResponse.checks` with an overall `all_ok` flag.
@@ -299,6 +308,33 @@ class BranchResult(BaseModel):
     error: str | None = None
 
 
+class PublishFinding(BaseModel):
+    """One match of a content rule, without the matched text."""
+
+    rule: str
+    path: str
+    line: int
+    fingerprint: str
+    reason: str | None = None
+
+
+class PublishReviewResult(BaseModel):
+    """What a publish would make public, as in `rrt git publish-review --json`."""
+
+    target: str
+    digest: str | None = None
+    needs_approval: bool = False
+    approved: bool = False
+    new: list[str] = Field(default_factory=list)
+    changed: list[str] = Field(default_factory=list)
+    removed: list[str] = Field(default_factory=list)
+    unchecked: list[str] = Field(default_factory=list)
+    findings: list[PublishFinding] = Field(default_factory=list)
+    excepted: list[PublishFinding] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
 class PublishSnapshotResult(BaseModel):
     """Result of a publish-snapshot preview or force-push."""
 
@@ -308,6 +344,7 @@ class PublishSnapshotResult(BaseModel):
     dry_run: bool
     error: str | None = None
     excluded_paths: tuple[str, ...] = ()
+    review: PublishReviewResult | None = None
 
 
 class EolCheckEntry(BaseModel):

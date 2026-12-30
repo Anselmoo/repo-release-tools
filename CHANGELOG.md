@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Added
+- **publish**: require a person's approval before a snapshot becomes public
 - **pins**: report a pin target that matches nothing at all
 - **version**: add an mcpb_manifest version target
 - **config**: add the release table for registry, package and watched workflows
@@ -21,6 +22,9 @@
 - **bump**: announce when a changelog section is generated
 - **mcp**: survive a process that exits at the rrt_init_run timeout
 - **pins**: replace the full pinned version including its suffix
+
+### Changed
+- **publish**: build snapshots without a checkout, so commit hooks no longer run on them
 
 ## [2.0.0] - 2026-12-11
 ### Breaking Changes

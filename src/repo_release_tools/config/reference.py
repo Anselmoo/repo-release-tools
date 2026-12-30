@@ -175,7 +175,7 @@ def _render_property(
         # [tool.rrt.<name>] sub-table
         qualified = f"{parent}.{name}"
         lines.append(f"[{qualified}]")
-        sub_props = prop.get("properties", {})
+        sub_props = prop.get("properties", {}) or _example_entry(prop)
         sub_names = sorted(sub_props)
         sub_ordered = [n for n in sub_names if not _is_table(sub_props[n])] + [
             n for n in sub_names if _is_table(sub_props[n])
@@ -189,6 +189,22 @@ def _render_property(
         lines.append(f"{name} = {_placeholder(prop)}")
 
     return lines
+
+
+def _example_entry(prop: dict[str, Any]) -> dict[str, Any]:
+    """Return one ``example`` property for a table whose keys the user chooses.
+
+    Args:
+        prop: A JSON Schema ``object`` without ``properties``.
+
+    Returns:
+        The schema of the entries under the key ``example``, or an empty dict when the
+        entries are not tables themselves.
+    """
+    entry = prop.get("additionalProperties")
+    if isinstance(entry, dict) and entry.get("type") == "object":
+        return {"example": entry}
+    return {}
 
 
 def _placeholder(prop: dict[str, Any]) -> str:
