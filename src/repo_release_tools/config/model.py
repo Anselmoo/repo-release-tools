@@ -427,7 +427,7 @@ class FieldTarget:
 
 @dataclass(frozen=True)
 class PublishTarget:
-    """A named publish-snapshot destination: remote, branch, and commit message."""
+    """A named publish-snapshot destination: remote, branch, commit message and excludes."""
 
     remote: str
     branch: str = "main"

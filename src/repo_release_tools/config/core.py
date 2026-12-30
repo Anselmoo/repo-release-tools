@@ -1476,12 +1476,18 @@ def _load_publish_targets(raw_targets: object) -> dict[str, PublishTarget]:
                     f"publish_targets.{name} must have a non-empty 'message'",
                     default="Initial commit",
                 ),
+                _str_list_field(
+                    "exclude",
+                    f"publish_targets.{name}.exclude must be a list of non-empty strings",
+                    default=[],
+                ),
             ],
         )
         target = PublishTarget(
             remote=cast("str", fields["remote"]),
             branch=cast("str", fields["branch"]),
             message=cast("str", fields["message"]),
+            exclude=tuple(cast("list[str]", fields["exclude"])),
         )
         target.validate()
         targets[name] = target
