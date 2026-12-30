@@ -58,6 +58,38 @@ def resolve_excluded_paths(tracked_files: list[str], patterns: tuple[str, ...]) 
     return [f for f in tracked_files if any(fnmatch(f, pat) for pat in patterns)]
 
 
+def snapshot_excluded_paths(root: Path, patterns: tuple[str, ...]) -> tuple[str, ...]:
+    """Return the tracked paths that *patterns* keep out of a snapshot, sorted.
+
+    Args:
+        root: Top level of the work tree; the patterns are relative to it.
+        patterns: Exclude globs of the publish target and the command line.
+
+    Raises:
+        RuntimeError: When git cannot list the tracked files. Without that list an
+            exclude would silently match nothing and the file would be published.
+    """
+    if not patterns:
+        return ()
+    tracked = git.tracked_paths(root)
+    if tracked is None:
+        raise RuntimeError("Cannot list the tracked files, so the excludes cannot be applied.")
+    return tuple(resolve_excluded_paths(sorted(tracked), patterns))
+
+
+def snapshot_dirty_reason(root: Path) -> str | None:
+    """Return why uncommitted changes to tracked files block a publish, or ``None``.
+
+    The snapshot is committed from the work tree. An uncommitted change would become
+    public, and it would be gone locally once the original branch is restored.
+    Untracked files are never part of the snapshot, so they do not count.
+    """
+    changes = git.status_porcelain(root, untracked_files="no")
+    if not changes:
+        return None
+    return f"{len(changes)} tracked file(s) have uncommitted changes. Commit or stash them first."
+
+
 def backup_path_for_git_dir(root: Path) -> Path:
     """Return an external backup path for the current .git directory."""
     stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%d%H%M%S")
@@ -659,6 +691,7 @@ def cmd_publish_snapshot(args: argparse.Namespace) -> int:
         p = VerbosePrinter(verbose=verbose)
         p.line(f"{root} is not inside a Git work tree.", ok=False, stream=sys.stderr)
         return 1
+    root = git.repository_root(root) or root
 
     remote = opts.remote
     branch = opts.branch
@@ -712,6 +745,15 @@ def cmd_publish_snapshot(args: argparse.Namespace) -> int:
 
     confirmed = opts.yes_i_know_this_overwrites_remote_history
     dry_run = opts.dry_run or not confirmed
+    try:
+        dirty = snapshot_dirty_reason(root)
+        if dirty is not None and not dry_run:
+            raise RuntimeError(dirty)
+        excluded = snapshot_excluded_paths(root, exclude_patterns)
+    except RuntimeError as exc:
+        p = VerbosePrinter(verbose=verbose)
+        p.line(f"Refusing to publish: {exc}", ok=False, stream=sys.stderr)
+        return 1
     original_branch = git.current_branch(root) or "main"
     tmp_branch = git.unique_snapshot_branch_name(root)
 
@@ -722,6 +764,8 @@ def cmd_publish_snapshot(args: argparse.Namespace) -> int:
         p.warn(
             "Refusing to push without --yes-i-know-this-overwrites-remote-history. Showing a preview instead.",
         )
+    if dirty is not None:
+        p.warn(f"A real run would refuse: {dirty}")
     p.section("Git")
     try:
         git.run(
@@ -730,16 +774,13 @@ def cmd_publish_snapshot(args: argparse.Namespace) -> int:
             dry_run=dry_run,
             label="git checkout --orphan",
         )
-        if exclude_patterns:
-            tracked = git.capture(["git", "ls-files"], root).splitlines()
-            to_remove = resolve_excluded_paths(tracked, exclude_patterns)
-            if to_remove:
-                git.run(
-                    ["git", "rm", "-f", "-r", "--ignore-unmatch", "--", *to_remove],
-                    root,
-                    dry_run=dry_run,
-                    label="git rm",
-                )
+        if excluded:
+            git.run(
+                ["git", "--literal-pathspecs", "rm", "-f", "-r", "--", *excluded],
+                root,
+                dry_run=dry_run,
+                label="git rm",
+            )
         git.run(["git", "add", "-u"], root, dry_run=dry_run, label="git add -u")
         git.run(["git", "commit", "-m", message], root, dry_run=dry_run, label="git commit")
         git.run(

@@ -1372,6 +1372,7 @@ def test_rrt_publish_snapshot_dry_run_previews(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(publish_tools.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(publish_tools.git, "status_porcelain", lambda root, **kwargs: [])
     tools = _publish_tools(tmp_path)
     ctx = _ctx(tmp_path)
 
@@ -1396,6 +1397,7 @@ def test_rrt_publish_snapshot_allows_when_origin_not_configured(
         lambda root, name: {"origin": None, "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(publish_tools.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(publish_tools.git, "status_porcelain", lambda root, **kwargs: [])
     tools = _publish_tools(tmp_path)
     ctx = _ctx(tmp_path)
 
@@ -1454,6 +1456,7 @@ kind = "package_json"
         }.get(name),
     )
     monkeypatch.setattr(publish_tools.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(publish_tools.git, "status_porcelain", lambda root, **kwargs: [])
     tools = _publish_tools(tmp_path)
     ctx = _ctx(tmp_path)
 
@@ -1494,6 +1497,7 @@ kind = "package_json"
         }.get(name),
     )
     monkeypatch.setattr(publish_tools.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(publish_tools.git, "status_porcelain", lambda root, **kwargs: [])
     tools = _publish_tools(tmp_path)
     ctx = _ctx(tmp_path)
 
@@ -1551,6 +1555,7 @@ def test_rrt_publish_snapshot_dry_run_false_without_confirm_fails_safe(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(publish_tools.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(publish_tools.git, "status_porcelain", lambda root, **kwargs: [])
     run_calls: list[list[str]] = []
 
     def _fake_run(cmd: list[str], root: Path, *, dry_run: bool, label: str) -> str:
@@ -1588,6 +1593,7 @@ def test_rrt_publish_snapshot_confirm_true_without_dry_run_false_still_previews(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(publish_tools.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(publish_tools.git, "status_porcelain", lambda root, **kwargs: [])
     run_calls: list[list[str]] = []
 
     def _fake_run(cmd: list[str], root: Path, *, dry_run: bool, label: str) -> str:
@@ -1621,6 +1627,7 @@ def test_rrt_publish_snapshot_dry_run_false_and_confirm_true_publishes(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(publish_tools.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(publish_tools.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(publish_tools.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         publish_tools.git, "unique_snapshot_branch_name", lambda root: "snapshot-tmp"
@@ -1656,6 +1663,7 @@ def test_rrt_publish_snapshot_apply_success(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(publish_tools.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(publish_tools.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(publish_tools.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         publish_tools.git, "unique_snapshot_branch_name", lambda root: "snapshot-tmp"
@@ -1694,12 +1702,15 @@ def test_rrt_publish_snapshot_excludes_matching_paths(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(publish_tools.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(publish_tools.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(publish_tools.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         publish_tools.git, "unique_snapshot_branch_name", lambda root: "snapshot-tmp"
     )
     monkeypatch.setattr(
-        publish_tools.git, "capture", lambda cmd, root: "README.md\ndocs/superpowers/plans/x.md"
+        publish_tools.git,
+        "tracked_paths",
+        lambda root: {"README.md", "docs/superpowers/plans/x.md"},
     )
     run_calls: list[list[str]] = []
 
@@ -1727,13 +1738,57 @@ def test_rrt_publish_snapshot_excludes_matching_paths(
     assert result.excluded_paths == ("docs/superpowers/plans/x.md",)
     assert [
         "git",
+        "--literal-pathspecs",
         "rm",
         "-f",
         "-r",
-        "--ignore-unmatch",
         "--",
         "docs/superpowers/plans/x.md",
     ] in run_calls
+
+
+@pytest.mark.parametrize(
+    ("status", "tracked", "dry_run", "error"),
+    [
+        ([" M a.py"], {"a.py"}, False, "uncommitted changes"),
+        ([" M a.py"], {"a.py"}, True, None),
+        ([], None, False, "Cannot list the tracked files"),
+        ([], None, True, "Cannot list the tracked files"),
+    ],
+)
+def test_rrt_publish_snapshot_refuses_what_it_cannot_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: list[str],
+    tracked: set[str] | None,
+    dry_run: bool,
+    error: str | None,
+) -> None:
+    """Uncommitted changes and an unreadable file list stop the push, as in the CLI."""
+    fake = {
+        "is_git_repository": lambda root: True,
+        "remote_url": lambda root, name: "https://x/a.git" if name == "origin" else None,
+        "in_progress_operation": lambda root: None,
+        "status_porcelain": lambda root, untracked_files=None: status,
+        "tracked_paths": lambda root: tracked,
+        "run": lambda *args, **kwargs: pytest.fail("git must not run"),
+    }
+    for name, replacement in fake.items():
+        monkeypatch.setattr(publish_tools.git, name, replacement)
+    tools = _publish_tools(tmp_path)
+    ctx = _ctx(tmp_path)
+
+    async def _run() -> PublishSnapshotResult:
+        return await tools["rrt_publish_snapshot"](
+            ctx, remote="mirror", exclude=["internal/*"], dry_run=dry_run, confirm=True
+        )
+
+    result = asyncio.run(_run())
+    assert result.published is False
+    if error is None:
+        assert result.error is None
+    else:
+        assert result.error is not None and error in result.error
 
 
 def test_rrt_publish_snapshot_apply_push_fails(
@@ -1746,6 +1801,7 @@ def test_rrt_publish_snapshot_apply_push_fails(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(publish_tools.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(publish_tools.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(publish_tools.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         publish_tools.git, "unique_snapshot_branch_name", lambda root: "snapshot-tmp"
@@ -1787,6 +1843,7 @@ def test_rrt_publish_snapshot_cleanup_failure_does_not_mask_push_failure(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(publish_tools.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(publish_tools.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(publish_tools.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         publish_tools.git, "unique_snapshot_branch_name", lambda root: "snapshot-tmp"
@@ -1830,6 +1887,7 @@ def test_rrt_publish_snapshot_cleanup_failure_after_success_still_published(
         lambda root, name: {"origin": "https://x/a.git", "mirror": "https://x/b.git"}.get(name),
     )
     monkeypatch.setattr(publish_tools.git, "in_progress_operation", lambda root: None)
+    monkeypatch.setattr(publish_tools.git, "status_porcelain", lambda root, **kwargs: [])
     monkeypatch.setattr(publish_tools.git, "current_branch", lambda root: "main")
     monkeypatch.setattr(
         publish_tools.git, "unique_snapshot_branch_name", lambda root: "snapshot-tmp"

@@ -11,6 +11,8 @@
 - **pins**: add the pin_policy config key
 
 ### Fixed
+- **publish**: apply excludes to non-ASCII file names and from subdirectories
+- **publish**: refuse to publish uncommitted changes
 - **publish**: honor the exclude list of a publish target
 - **bump**: check the files of the base branch before the bump
 - **version**: render each server.json field in its own format
