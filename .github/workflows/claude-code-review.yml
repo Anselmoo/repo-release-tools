@@ -41,6 +41,7 @@ jobs:
       queue: max  # so that no command gets lost
     permissions:
       contents: read
+      id-token: write  # to sign in to Claude without a stored key
       issues: write
       pull-requests: write
       statuses: write
@@ -53,6 +54,9 @@ jobs:
           persist-credentials: false
 
       - name: Review the pull request
-        uses: Anselmoo/pr-review-gate@b4d2b6351a6710b7fe1c38303e666e068309f3ea  # v1.0.0
+        uses: Anselmoo/pr-review-gate@5820b4d8d103d5c958155b92b5fcc74e660eb4bb  # v1.1.0
         with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Identifiers, not secrets: the rule accepts only runs of this repository.
+          anthropic_federation_rule_id: fdrl_01PMF2vmpveWUkbBZjXJzQzd
+          anthropic_organization_id: 7e451d98-7330-446d-b7f7-775e4d786c28
+          anthropic_workspace_id: wrkspc_01NFcKNRA3vdyVNSTLHTeD92
