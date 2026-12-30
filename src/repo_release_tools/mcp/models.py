@@ -338,9 +338,13 @@ class PublishReviewResult(BaseModel):
     """What a publish would make public, as in `rrt git publish-review --json`."""
 
     target: str
+    kind: str = "snapshot"
+    commit: str | None = None
     digest: str | None = None
     needs_approval: bool = False
     approved: bool = False
+    approved_files: list[str] = Field(default_factory=list)
+    open_files: list[str] = Field(default_factory=list)
     new: list[str] = Field(default_factory=list)
     changed: list[str] = Field(default_factory=list)
     removed: list[str] = Field(default_factory=list)

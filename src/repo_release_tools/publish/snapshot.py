@@ -19,7 +19,9 @@ from pathlib import Path
 from types import TracebackType
 
 from repo_release_tools.publish.models import (
+    COMMIT,
     SOURCE_TRAILER,
+    TREE,
     MirrorUnreadableError,
     PublishedState,
     PublishReviewError,
@@ -310,7 +312,9 @@ def commits_after_snapshot(root: Path, head: str) -> list[str]:
         PublishReviewError: When git fails.
     """
     form = f"--format=%H %(trailers:key={SOURCE_TRAILER},valueonly,separator=%x2C)"
-    for line in os.fsdecode(_git(root, "log", "--no-show-signature", form, head, "--")).splitlines():
+    for line in os.fsdecode(
+        _git(root, "log", "--no-show-signature", form, head, "--")
+    ).splitlines():
         commit, _, source = line.partition(" ")
         if source:
             options = ("--no-merges", "--no-show-signature", "--format=%h %s")
@@ -368,6 +372,111 @@ def build_snapshot(
         tree=tree,
         files=files,
     )
+
+
+def _object_id(root: Path, name: str, kind: str) -> str | None:
+    """Return the id of the *kind* of object that *name* leads to, or ``None``."""
+    # In two steps, because git would read "HEAD:docs^{tree}" as a path named "docs^{tree}".
+    for suffix in ("", f"^{{{kind}}}"):
+        options = ("--verify", "--quiet", "--end-of-options")
+        output = _git(root, "rev-parse", *options, name + suffix, accept=(0, 1, 128))
+        name = os.fsdecode(output).strip()
+        if not name:
+            return None
+    return name
+
+
+def _commit_texts(root: Path, commit: str) -> tuple[str, str]:
+    """Return the message and the author and committer lines of *commit*."""
+    form = "--format=author %an <%ae>%ncommitter %cn <%ce>%n%B"
+    shown = os.fsdecode(_git(root, "show", "-s", "--no-show-signature", form, commit))
+    author, committer, message = shown.split("\n", 2)
+    return message.rstrip("\n"), f"{author}\n{committer}"
+
+
+def describe_tree(
+    root: Path, *, target: str, push_url: str, branch: str, name: str, message: str, default: str
+) -> SnapshotSpec:
+    """Return what a push of a finished tree would make public.
+
+    Nothing is left out of the tree. The source commit is ``HEAD``, because the approval is
+    noted there and a CI job runs for it.
+
+    Args:
+        root: Directory inside the repository.
+        target: Name of the publish target.
+        push_url: Where the tree goes. Its credentials are not kept.
+        branch: Branch on the mirror.
+        name: A tree, or a commit whose message and identity become public with it.
+        message: Commit message; empty for the one of the commit.
+        default: Message for a tree without a commit.
+
+    Raises:
+        PublishReviewError: When *name* is no tree, the tree is empty or git fails.
+    """
+    root = _top_level(root)
+    tree = _object_id(root, name, "tree")
+    if tree is None:
+        raise PublishReviewError(f"{name!r} is not a tree or commit in this repository.")
+    commit = _object_id(root, name, "commit")
+    text, identity = _commit_texts(root, commit) if commit else (default, _identity(root))
+    files = _read_tree(root, tree)
+    if not files:
+        raise PublishReviewError(f"There is nothing to publish: {name!r} holds no file.")
+    return SnapshotSpec(
+        target=target,
+        remote_url=strip_credentials(push_url),
+        branch=branch,
+        message=message or text,
+        identity=identity,
+        commit=_git_line(root, "rev-parse", "--verify", "HEAD^{commit}"),
+        tree=tree,
+        files=files,
+        kind=TREE,
+    )
+
+
+def describe_commit(
+    root: Path, *, target: str, push_url: str, branch: str, name: str
+) -> tuple[SnapshotSpec, PublishedState]:
+    """Return what one commit makes public, and the state of its first parent.
+
+    The mirror is not asked. Everything the first parent holds counts as public.
+
+    Args:
+        root: Directory inside the repository.
+        target: Name of the publish target.
+        push_url: Where the commit goes. Its credentials are not kept.
+        branch: Branch on the mirror.
+        name: The commit.
+
+    Raises:
+        PublishReviewError: When *name* is no commit or git fails.
+    """
+    root = _top_level(root)
+    commit = _object_id(root, name, "commit")
+    if commit is None:
+        raise PublishReviewError(f"{name!r} is not a commit in this repository.")
+    message, identity = _commit_texts(root, commit)
+    spec = SnapshotSpec(
+        target=target,
+        remote_url=strip_credentials(push_url),
+        branch=branch,
+        message=message,
+        identity=identity,
+        commit=commit,
+        tree=_git_line(root, "rev-parse", "--verify", f"{commit}^{{tree}}"),
+        files=_read_tree(root, commit),
+        kind=COMMIT,
+    )
+    parent = _object_id(root, f"{commit}^1", "commit")
+    if parent is None:
+        if _git_line(root, "rev-parse", "--is-shallow-repository") == "true":
+            raise PublishReviewError(
+                f"The parent of {commit} is not known, because the clone is shallow. Fetch it first."
+            )
+        return spec, PublishedState()
+    return spec, PublishedState(commit=parent, files=_read_tree(root, parent))
 
 
 def commit_snapshot(root: Path, spec: SnapshotSpec, *, parent: str | None = None) -> str:

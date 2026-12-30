@@ -1691,9 +1691,7 @@ def _load_publish_target(name: str, raw_entry: object) -> PublishTarget:
     if not isinstance(raw_entry, dict):
         raise ValueError(f"{where} must be a table")
     entry = cast("dict[str, object]", raw_entry)
-    fields = _walk_fields(
-        entry, _publish_target_fields(where, entry.get("history", "replace"))
-    )
+    fields = _walk_fields(entry, _publish_target_fields(where, entry.get("history", "replace")))
     if fields["require_approval"] or any(
         _is_about_approval(key) or _is_about_scope(key) for key in entry
     ):

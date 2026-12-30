@@ -2,7 +2,8 @@
 
 The evaluation is pure: Git objects come in through an injected reader. The rules see the
 commit message, the commit identity, every path and every line of every text file, whether
-the file changed or not, so a new rule also finds what is public already.
+the file changed or not, so a new rule also finds what is public already. They also see the
+text inside archives, notebooks and the metadata of images and PDF files.
 """
 
 from __future__ import annotations
@@ -12,9 +13,10 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, replace
 
 from repo_release_tools.config.model import ContentException, ContentRule, PublishTarget
+from repo_release_tools.publish.extract import decode, extract
 from repo_release_tools.publish.models import (
     IDENTITY_PATH,
     MESSAGE_PATH,
@@ -76,16 +78,6 @@ def policy_hash(target: PublishTarget, *, extra_exclude: Iterable[str] = ()) -> 
     )
 
 
-def _decode(content: bytes) -> str | None:
-    """Return *content* as text, or ``None`` when it is binary or not UTF-8."""
-    if b"\0" in content:
-        return None
-    try:
-        return content.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return None
-
-
 @dataclass(frozen=True)
 class _Content:
     """What the rules can read of one file.
@@ -93,18 +85,22 @@ class _Content:
     Attributes:
         text: The text; ``None`` for a binary file, another encoding or a submodule.
         checked: Whether *text* is the real content. It is not for an LFS pointer.
+        raw: The content; empty for a submodule.
     """
 
     text: str | None
     checked: bool
+    raw: bytes = b""
 
 
 def _load(read_blob: ReadBlob, entry: TreeEntry) -> _Content:
     """Read *entry*. A submodule has no content in this repository."""
     if entry.mode == SUBMODULE_MODE:
         return _Content(None, checked=False)
-    text = _decode(read_blob(entry.blob))
-    return _Content(text, checked=text is not None and not text.startswith(_LFS_PREFIXES))
+    raw = read_blob(entry.blob)
+    text = decode(raw)
+    checked = text is not None and not text.startswith(_LFS_PREFIXES)
+    return _Content(text, checked, raw)
 
 
 def _lines(text: str) -> list[str]:
@@ -138,6 +134,31 @@ class _Scanner:
                     mark = fingerprint(rule, text)
                     reason = self._reasons.get((rule, path, mark))
                     yield Finding(rule, path, number, text, mark, reason)
+
+    def scan_file(self, path: str, content: _Content) -> list[Finding]:
+        """Return the findings in the name, the lines and the inner parts of a file.
+
+        A notebook is read twice, as the JSON it is stored in and as the text of its cells.
+        A match that both show counts once, with the line of the file.
+        """
+        findings = list(self.scan(path, [(0, path), *enumerate(_lines(content.text or ""), 1)]))
+        if not self._rules:
+            return findings
+        stored = [(finding.rule, finding.text) for finding in findings]
+        for name, text in extract(path, content.raw):
+            lines = enumerate(_lines(text), 1) if text else [(0, name)]
+            findings += (
+                replace(finding, container=path)
+                for finding in self.scan(f"{path}!/{name}", lines)
+                if not _stored(finding, stored)
+            )
+        return findings
+
+
+def _stored(finding: Finding, lines: Iterable[tuple[str, str]]) -> bool:
+    """Return whether one of the ``(rule, text)`` *lines* is *finding* as a JSON string."""
+    forms = {json.dumps(finding.text, ensure_ascii=ascii)[1:-1] for ascii in (True, False)}
+    return any(rule == finding.rule and form in text for rule, text in lines for form in forms)
 
 
 def _diff_lines(text: str) -> list[str]:
@@ -191,6 +212,7 @@ def _digest(
     return _hash(
         {
             "version": DIGEST_VERSION,
+            "kind": spec.kind,
             "target": spec.target,
             "remote": normalize_remote_url(spec.remote_url),
             "branch": spec.branch,
@@ -203,6 +225,30 @@ def _digest(
             "policy": policy,
         }
     )
+
+
+def _pending(
+    spec: SnapshotSpec, undecided: Iterable[str], findings: Iterable[Finding]
+) -> dict[str, str]:
+    """Return the digest of everything a person has to decide on, by path.
+
+    The digest leaves out the source commit and all other files, so an approval of one file
+    outlives a new commit that does not touch it.
+    """
+    marks: dict[str, list[tuple[str, str, str]]] = {path: [] for path in undecided}
+    for finding in findings:
+        mark = (finding.rule, finding.path, finding.fingerprint)
+        marks.setdefault(finding.file, []).append(mark)
+    entries = {
+        **{path: astuple(entry) for path, entry in spec.files.items()},
+        MESSAGE_PATH: ("", spec.message),
+        IDENTITY_PATH: ("", spec.identity),
+    }
+    mirror = [spec.target, normalize_remote_url(spec.remote_url), spec.branch]
+    return {
+        path: _hash([DIGEST_VERSION, "file", *mirror, path, entries[path], sorted(found)])
+        for path, found in sorted(marks.items())
+    }
 
 
 def evaluate(
@@ -237,7 +283,7 @@ def evaluate(
     unchecked: list[str] = []
     for path, entry in sorted(spec.files.items()):
         content = _load(read_blob, entry)
-        findings += scanner.scan(path, [(0, path), *enumerate(_lines(content.text or ""), 1)])
+        findings += scanner.scan_file(path, content)
         old = published.files.get(path)
         if entry == old:
             continue
@@ -259,4 +305,5 @@ def evaluate(
         findings=open_findings,
         excepted=tuple(f for f in findings if f.reason is not None),
         digest=_digest(spec, published, open_findings, policy_hash),
+        pending=_pending(spec, [*(change.path for change in new), *unchecked], open_findings),
     )

@@ -20,7 +20,7 @@ from repo_release_tools.config import (
     load_primary_remote,
     load_publish_targets,
 )
-from repo_release_tools.publish.approval import find_approval
+from repo_release_tools.publish.approval import file_approvals, find_approval
 from repo_release_tools.publish.evaluate import evaluate, policy_hash
 from repo_release_tools.publish.models import (
     Approval,
@@ -34,6 +34,8 @@ from repo_release_tools.publish.snapshot import (
     build_snapshot,
     commit_snapshot,
     commits_after_snapshot,
+    describe_commit,
+    describe_tree,
     push_snapshot,
     push_urls,
     read_published,
@@ -58,6 +60,8 @@ class PublishRequest:
         target: Name of the publish target; empty without one.
         settings: Configuration of the target; ``None`` without one.
         extra_exclude: Excludes that add to those of the target.
+        tree: Finished tree to review instead of a snapshot; such a request is not published.
+        commit: Single commit to review instead of a snapshot; not published either.
     """
 
     remote: str
@@ -66,6 +70,8 @@ class PublishRequest:
     target: str = ""
     settings: PublishTarget | None = None
     extra_exclude: tuple[str, ...] = ()
+    tree: str = ""
+    commit: str = ""
 
     @property
     def gated(self) -> bool:
@@ -102,12 +108,21 @@ class Decision:
         allowed: Whether it may be published.
         approval: The approval that counts; ``None`` when none was found or needed.
         reasons: Why no approval counts, one entry per source.
+        approved_files: Path to approver for what was approved file by file.
     """
 
     review: Review
     allowed: bool
     approval: Approval | None = None
     reasons: tuple[str, ...] = field(default=())
+    approved_files: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def open_files(self) -> tuple[str, ...]:
+        """What still waits for an approval, sorted."""
+        if self.allowed:
+            return ()
+        return tuple(path for path in self.review.pending if path not in self.approved_files)
 
 
 def repository_top(cwd: Path) -> Path:
@@ -187,6 +202,8 @@ def resolve_request(
     branch: str | None = None,
     message: str | None = None,
     exclude: Sequence[str] = (),
+    tree: str | None = None,
+    commit: str | None = None,
 ) -> PublishRequest:
     """Combine the arguments of a caller with the configuration.
 
@@ -197,14 +214,22 @@ def resolve_request(
         branch: Branch; replaces the one of the target.
         message: Commit message; replaces the one of the target.
         exclude: Globs that add to those of the target.
+        tree: Finished tree to review; a commit brings its own message.
+        commit: Single commit to review; it brings its own message.
 
     Raises:
-        PublishReviewError: When the target is unknown, no remote is known, or the request
+        PublishReviewError: When arguments exclude each other, the target is unknown, no remote is known, or the request
             would go around the approval of a target.
         FileNotFoundError: When a target is named and there is no configuration.
         ValueError: When the configuration cannot be loaded. Whether it asks for an
             approval is unknown then, so this also stops a publish without a target.
     """
+    if tree and commit:
+        raise PublishReviewError("Review either a tree or a commit, not both.")
+    if exclude and (tree or commit):
+        raise PublishReviewError("A finished tree or commit is reviewed whole, without excludes.")
+    if message and commit:
+        raise PublishReviewError("A commit has a message already.")
     settings = None
     if target:
         targets = load_or_autodetect_config(root).publish_targets
@@ -221,10 +246,12 @@ def resolve_request(
     request = PublishRequest(
         remote=chosen,
         branch=_short_branch(branch or (settings.branch if settings else "main")),
-        message=message or (settings.message if settings else "Initial commit"),
+        message=message or ("" if tree else settings.message if settings else "Initial commit"),
         target=target or "",
         settings=settings,
         extra_exclude=tuple(exclude),
+        tree=tree or "",
+        commit=commit or "",
     )
     if not request.gated:
         _refuse_a_way_around(root, request, remote, targets)
@@ -335,7 +362,9 @@ def mirror_only_commits(
 
 
 def review_request(root: Path, request: PublishRequest) -> Review:
-    """Compare the snapshot of a named target with its mirror.
+    """Compare what a named target would publish with its mirror.
+
+    A single commit is compared with its first parent instead, and the mirror is not asked.
 
     Args:
         root: Top of the work tree.
@@ -349,8 +378,16 @@ def review_request(root: Path, request: PublishRequest) -> Review:
     if settings is None:
         raise PublishReviewError("A review needs a publish target.")
     push_url = resolve_push_url(root, request.remote)
-    spec = _build(root, request, push_url)
-    published = read_published(root, push_url, request.branch, request.target)
+    place = {"target": request.target, "push_url": push_url, "branch": request.branch}
+    if request.commit:
+        spec, published = describe_commit(root, **place, name=request.commit)
+    else:
+        if request.tree:
+            text = {"message": request.message, "default": settings.message}
+            spec = describe_tree(root, **place, name=request.tree, **text)
+        else:
+            spec = _build(root, request, push_url)
+        published = read_published(root, push_url, request.branch, request.target)
     with BlobReader(root) as read_blob:
         return evaluate(
             read_blob,
@@ -398,7 +435,13 @@ def authorize(
         expected_digest=expected_digest,
         on_reason=reasons.append,
     )
-    return Decision(review, approval is not None, approval, tuple(reasons))
+    if approval is not None:
+        return Decision(review, allowed=True, approval=approval)
+    approved = {}
+    if "note" in request.settings.approval_sources:
+        approved = file_approvals(root, review)
+    allowed = approved.keys() == review.pending.keys()
+    return Decision(review, allowed, None, () if allowed else tuple(reasons), approved)
 
 
 def decide(
@@ -460,6 +503,8 @@ def publish(root: Path, request: PublishRequest, decision: Decision | None = Non
         PublishReviewError: When the repository has uncommitted changes, a gated request is
             not allowed, or git fails.
     """
+    if request.tree or request.commit:
+        raise PublishReviewError("A finished tree or commit can only be reviewed here.")
     dirty = check_repository(root, request)
     if dirty is not None:
         raise PublishReviewError(f"Refusing to publish: {dirty}")

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
+import zipfile
 from dataclasses import replace
 from typing import Any
 
@@ -294,6 +297,66 @@ def test_mode_change_alone_is_a_change_with_a_diff() -> None:
     assert review.changed[0].diff == "old mode 100644\nnew mode 100755"
 
 
+# --- inner parts -----------------------------------------------------------
+
+
+def _zipped(files: dict[str, str]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def test_an_archive_is_searched_and_still_counts_as_unchecked() -> None:
+    wheel = _zipped({"internal.example/x": "", "a/METADATA": "one\nHome: internal.example"})
+    review = _review({"a.whl": wheel}, {"a.whl": b"\0"})
+    assert [(f.path, f.line, f.file) for f in review.findings] == [
+        ("a.whl!/internal.example/x", 0, "a.whl"),
+        ("a.whl!/a/METADATA", 2, "a.whl"),
+    ]
+    assert review.unchecked == ("a.whl",)
+    assert list(review.pending) == ["a.whl"]
+    accepted = _exception(
+        path="a.whl!/a/METADATA", finding=fingerprint("host", "Home: internal.example")
+    )
+    left = _review({"a.whl": wheel}, {"a.whl": wheel}, exceptions=(accepted,))
+    assert [f.path for f in left.findings] == ["a.whl!/internal.example/x"]
+
+
+def test_a_notebook_match_counts_once() -> None:
+    def notebook(*source: str) -> str:
+        return json.dumps({"cells": [{"source": source}]}, indent=1)
+
+    whole = _review({"n.ipynb": notebook('see "internal.example"\n', "ü internal.example")})
+    assert [(f.path, f.line) for f in whole.findings] == [("n.ipynb", 5), ("n.ipynb", 6)]
+    split = _review({"n.ipynb": notebook("see internal", ".example")})
+    assert [(f.path, f.line, f.file) for f in split.findings] == [("n.ipynb!/cell 1", 1, "n.ipynb")]
+
+
+# --- pending files -----------------------------------------------------------
+
+
+def test_pending_names_every_decision_and_outlives_other_changes() -> None:
+    files: dict[str, bytes | str | TreeEntry] = {
+        "bad": "internal.example",
+        "bin": b"\0",
+        "new": "clean",
+        "old": "changed",
+    }
+    published: dict[str, bytes | str | TreeEntry] = {"bad": "x", "bin": b"\0\0", "old": "x"}
+    review = _review(files, published, message="at internal.example")
+    assert list(review.pending) == [MESSAGE_PATH, "bad", "bin", "new"]
+    assert (IDENTITY_PATH in _review({}, {}, identity="internal.example").pending) is True
+    later = _review(files | {"old": "again"}, published, message="other", commit="e" * 40)
+    assert later.pending == {k: v for k, v in review.pending.items() if k != MESSAGE_PATH}
+    for change in ({"target": "x"}, {"branch": "x"}, {"remote_url": "https://example.com/x"}):
+        assert _review(files, published, **change).pending["new"] != review.pending["new"]
+    assert _review(files | {"new": "2"}, published).pending["new"] != review.pending["new"]
+    strict = _review(files, published, rules=(HOST, ContentRule("c", "clean")))
+    assert strict.pending["new"] != review.pending["new"]
+
+
 # --- digest ----------------------------------------------------------------
 
 
@@ -301,7 +364,7 @@ def test_digest_is_stable() -> None:
     """The format version has to change whenever this value does."""
     assert (
         _review({"f": "internal.example"}).digest
-        == "fb087de614ec338651ec24d6617eaf6828f2ebd362233c250899b3097754b169"
+        == "52ccb98b2e36b1903a2317fbe57bf29af9868ee4668066b4886d0534f690799e"
     )
 
 
@@ -309,6 +372,7 @@ def test_digest_is_stable() -> None:
     "changes",
     [
         {"target": "other"},
+        {"kind": "tree"},
         {"remote_url": "https://example.com/o/other.git"},
         {"branch": "other"},
         {"message": "other"},
@@ -375,6 +439,8 @@ _TARGET = PublishTarget(
     "changes",
     [
         {"exclude": ("a",)},
+        {"include": ("a",)},
+        {"history": "keep"},
         {"approval_sources": ("note",)},
         {"approval_environment": "other"},
         {"content_rules": (HOST,)},

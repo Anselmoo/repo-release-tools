@@ -32,6 +32,14 @@ class TreeEntry:
     blob: str
 
 
+SNAPSHOT = "snapshot"
+"""Kind of a review: the snapshot of a target that rrt would publish."""
+TREE = "tree"
+"""Kind of a review: a finished tree that somebody else publishes."""
+COMMIT = "commit"
+"""Kind of a review: one commit, compared with its first parent."""
+
+
 @dataclass(frozen=True)
 class SnapshotSpec:
     """Everything one publish would make public.
@@ -45,6 +53,7 @@ class SnapshotSpec:
         commit: Source commit the snapshot is taken from.
         tree: Object id of the snapshot tree, excludes already removed.
         files: Path to entry for every file of ``tree``.
+        kind: :data:`SNAPSHOT`, :data:`TREE` or :data:`COMMIT`.
     """
 
     target: str
@@ -55,6 +64,7 @@ class SnapshotSpec:
     commit: str
     tree: str
     files: dict[str, TreeEntry]
+    kind: str = SNAPSHOT
 
 
 @dataclass(frozen=True)
@@ -81,6 +91,8 @@ class Finding:
         text: The matched line.
         fingerprint: First 16 hex digits of the hash of rule and matched line.
         reason: Reason of the matching exception; ``None`` when none applies.
+        container: File that holds the match when *path* names a part of it, such as
+            ``dist/a.whl!/a/METADATA``; empty otherwise.
     """
 
     rule: str
@@ -89,6 +101,12 @@ class Finding:
     text: str
     fingerprint: str
     reason: str | None = None
+    container: str = ""
+
+    @property
+    def file(self) -> str:
+        """The file a person decides on."""
+        return self.container or self.path
 
 
 @dataclass(frozen=True)
@@ -118,6 +136,9 @@ class Review:
         findings: Matches without an exception.
         excepted: Matches with an exception.
         digest: Hash that an approval is bound to.
+        pending: Path to digest for everything that needs a decision. Unlike *digest*, the
+            digest of a path stays the same while its content, its findings and the mirror
+            do. Includes :data:`MESSAGE_PATH` and :data:`IDENTITY_PATH` with a finding.
     """
 
     spec: SnapshotSpec
@@ -129,6 +150,7 @@ class Review:
     findings: tuple[Finding, ...]
     excepted: tuple[Finding, ...]
     digest: str
+    pending: dict[str, str] = field(default_factory=dict)
 
     @property
     def needs_approval(self) -> bool:
@@ -155,3 +177,22 @@ class Approval:
     approver: str
     source: str
     at: str = ""
+
+
+@dataclass(frozen=True)
+class FileApproval:
+    """A person's approval of one file, valid until the file or a finding in it changes.
+
+    Attributes:
+        digest: Digest of the file from :attr:`Review.pending`.
+        path: File path, :data:`MESSAGE_PATH` or :data:`IDENTITY_PATH`.
+        target: Publish target name.
+        approver: Who approved.
+        at: ISO 8601 time.
+    """
+
+    digest: str
+    path: str
+    target: str
+    approver: str
+    at: str

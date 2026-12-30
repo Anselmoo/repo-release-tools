@@ -84,12 +84,20 @@ def print_decision(
     if decision.approval is not None:
         who = f"{decision.approval.approver} ({decision.approval.source})"
         printer.line(f"Approved by {visible(who)}", ok=True, stream=stream)
+    elif decision.allowed and decision.approved_files:
+        names = ", ".join(sorted(set(decision.approved_files.values())))
+        printer.line(f"Approved file by file by {visible(names)}", ok=True, stream=stream)
     elif decision.allowed and request.gated:
         printer.line("No approval needed", ok=True, stream=stream)
     elif decision.allowed:
         printer.line("This target requires no approval", stream=stream)
     else:
         printer.warn("Not approved", stream=stream)
+        if decision.approved_files:
+            printer.action(f"Still open ({len(decision.open_files)})", stream=stream)
+            for path in decision.open_files:
+                printer.list_item(visible(path), stream=stream)
+            printer.action("Reasons", stream=stream)
         for reason in decision.reasons:
             printer.list_item(visible(reason), stream=stream)
 
@@ -137,9 +145,14 @@ def review_data(request: PublishRequest, decision: Decision) -> dict[str, Any]:
     """Return the review as plain data without any file content."""
     review = decision.review
     return {
+        "kind": review.spec.kind,
+        "commit": review.spec.commit,
         "digest": review.digest,
         "needs_approval": request.gated and review.needs_approval,
-        "approved": decision.approval is not None,
+        "approved": decision.approval is not None
+        or (decision.allowed and bool(decision.approved_files)),
+        "approved_files": list(decision.approved_files),
+        "open_files": list(decision.open_files),
         "new": [change.path for change in review.new],
         "changed": [change.path for change in review.changed],
         "removed": list(review.removed),

@@ -77,7 +77,8 @@ def _review(run: Run, repo: PublishRepo, *argv: str) -> dict[str, Any]:
 def _approve(run: Run, repo: PublishRepo, *argv: str, answer: str | None = None) -> tuple[int, str]:
     """Approve HEAD as a person at a terminal would. Return exit code and what was shown."""
     if answer is None:
-        answer = _review(run, repo, *argv)["digest"][:8]
+        subject = argv[: argv.index("--file")] if "--file" in argv else argv
+        answer = _review(run, repo, *subject)["digest"][:8]
     shown = Tty()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr("sys.stdin", Tty(f"{answer}\n"))
@@ -972,3 +973,141 @@ def test_a_mirror_that_rrt_never_published_has_no_boundary(tmp_path: Path, run: 
     repo.git("push", "-q", str(repo.mirror), "HEAD:refs/heads/main")
     result = run(repo.root, "publish-snapshot", "mirror")
     assert "made on the mirror" not in result.out
+
+
+# --- approval per file --------------------------------------------------------
+
+
+def test_files_are_approved_one_by_one_and_stay_approved(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE, more=RULE)
+    page = tmp_path / "page.html"
+    code, shown = _approve(run, repo, "--file", "sub/open.txt")
+    assert code == 1
+    assert "You approve only these files (1)" in shown
+    assert "1 still open" in shown
+    assert "pyproject.toml" in shown.partition("still open")[2]
+
+    refused = _publish(run, repo)
+    assert refused.code == 1
+    assert "Still open (1)" in refused.out
+
+    # The approval outlives a commit that leaves the file alone.
+    repo.commit({"internal/plain.txt": "other\n"})
+    review = _review(run, repo, "--output", str(page))
+    assert review["approved_files"] == ["sub/open.txt"]
+    assert review["open_files"] == ["pyproject.toml"]
+    assert "1 of 2 files approved" in page.read_text()
+
+    code, shown = _approve(run, repo, "--file", "pyproject.toml")
+    assert code == 0
+    assert "publish-snapshot mirror" in shown
+    review = _review(run, repo)
+    assert (review["approved"], review["open_files"]) == (True, [])
+    done = _publish(run, repo)
+    assert done.code == 0
+    assert "Approved file by file by" in done.out
+
+    repo.commit({"sub/open.txt": SECRET, "more.txt": "x"})
+    assert _review(run, repo)["open_files"] == ["more.txt", "sub/open.txt"]
+
+
+def test_file_approval_needs_an_open_file_and_a_note(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    result = run(repo.root, "publish-review", "mirror", "--file", "x")
+    assert (result.code, "--file needs --approve" in result.err) == (1, True)
+    result = run(repo.root, "publish-review", "mirror", "--approve", "HEAD", "--file", "nope")
+    assert (result.code, "Nothing to approve in: nope" in result.err) == (1, True)
+    assert _approve(run, repo, "--file", "pyproject.toml", "--file", "sub/open.txt")[0] == 0
+    repo.configure(GATE + '\napproval_sources = ["gitlab"]')
+    repo.commit()
+    assert _review(run, repo)["approved_files"] == []
+
+
+# --- a finished tree or a single commit ----------------------------------------
+
+
+def test_review_of_a_finished_tree(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE, more=RULE)
+    _published_once(run, repo)
+    source = repo.git("rev-parse", "HEAD")
+    tree = repo.git("rev-parse", "HEAD:internal")
+    review = _review(run, repo, "--tree", tree)
+    assert (review["kind"], review["commit"]) == ("tree", source)
+    assert review["new"] == ["geheim-ä.txt", "plain.txt"]
+    assert review["removed"] == ["pyproject.toml", "sub/open.txt"]
+
+    # A commit brings its message and identity along; the excludes do not apply.
+    made = repo.git("commit-tree", "HEAD^{tree}", "-m", "at internal.example.com")
+    found = _review(run, repo, "--tree", made)
+    assert [(f["path"], f["line"]) for f in found["findings"]] == [("<message>", 1)]
+    assert "internal/plain.txt" in found["new"]
+    assert _review(run, repo, "--tree", made, "--message", "clean")["findings"] == []
+
+    code, shown = _approve(run, repo, "--tree", tree)
+    assert code == 0
+    assert "publish-snapshot" not in shown
+    assert _review(run, repo, "--tree", tree)["approved"] is True
+    assert "--tree" in run(repo.root, "publish-review", "mirror", "--tree", made).out
+
+
+def test_review_of_one_commit_does_not_read_the_mirror(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE, more=RULE)
+    first = repo.git("rev-parse", "HEAD")
+    second = repo.commit({"new.txt": "x", "sub/open.txt": "changed\n"})
+    repo.commit({"later.txt": "x"})
+    repo.mirror.rename(tmp_path / "gone")
+    review = _review(run, repo, "--commit", second)
+    assert (review["kind"], review["commit"]) == ("commit", second)
+    assert (review["new"], review["changed"]) == (["new.txt"], ["sub/open.txt"])
+    assert len(_review(run, repo, "--commit", first)["new"]) == 4
+    shown = run(repo.root, "publish-review", "mirror", "--commit", second)
+    assert (shown.code, "its first parent" in shown.out) == (1, True)
+    digest = review["digest"]
+    wrong = run(repo.root, "publish-review", "mirror", "--commit", second, "--approve", "HEAD")
+    assert "is not the commit" in wrong.err
+    stale = run(repo.root, "publish-review", "mirror", "--commit", first, "--expect-digest", digest)
+    assert (stale.code, "--expect-digest" in stale.out) == (1, True)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (("--tree", "nope"), "is not a tree or commit"),
+        (("--tree", "--bad"), ""),
+        (("--tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"), "holds no file"),
+        (("--commit", "nope"), "is not a commit"),
+        (("--commit", "HEAD", "--message", "x"), "has a message already"),
+        (("--tree", "HEAD", "--exclude", "x"), "without excludes"),
+    ],
+)
+def test_an_unusable_tree_or_commit_is_refused(
+    tmp_path: Path, run: Run, arguments: tuple[str, ...], message: str
+) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    repo.git("hash-object", "-w", "-t", "tree", "/dev/null")
+    if not message:
+        with pytest.raises(SystemExit):
+            run(repo.root, "publish-review", "mirror", *arguments)
+        return
+    result = run(repo.root, "publish-review", "mirror", *arguments)
+    assert (result.code, message in result.err) == (1, True), result.err
+
+
+def test_the_first_commit_of_a_shallow_clone_has_an_unknown_parent(
+    tmp_path: Path, run: Run
+) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    repo.commit({"x": "x"})
+    clone = tmp_path / "clone"
+    run_git(tmp_path, "clone", "-q", "--depth=1", f"file://{repo.root}", str(clone))
+    result = run(clone, "publish-review", "mirror", "--commit", "HEAD")
+    assert (result.code, "clone is shallow" in result.err) == (1, True)
+
+
+def test_a_tree_or_commit_request_is_never_published(tmp_path: Path) -> None:
+    repo = PublishRepo(tmp_path)
+    with pytest.raises(PublishReviewError, match="not both"):
+        service.resolve_request(repo.root, target="mirror", tree="HEAD", commit="HEAD")
+    request = service.resolve_request(repo.root, target="mirror", tree="HEAD")
+    with pytest.raises(PublishReviewError, match="only be reviewed"):
+        service.publish(repo.root, request)

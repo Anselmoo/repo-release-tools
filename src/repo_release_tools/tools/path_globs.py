@@ -10,7 +10,9 @@ import re
 from collections.abc import Iterable
 from functools import lru_cache
 
-_TOKEN_RE = re.compile(r"/\*\*$|\*\*/|\*\*|\*|\?|\[(?P<negate>!?)(?P<set>\]?[^\]/]*)\]|.", re.DOTALL)
+_TOKEN_RE = re.compile(
+    r"/\*\*$|\*\*/|\*\*|\*|\?|\[(?P<negate>!?)(?P<set>\]?[^\]/]*)\]|.", re.DOTALL
+)
 
 
 def _token(match: re.Match[str]) -> str:

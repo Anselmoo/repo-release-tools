@@ -32,7 +32,7 @@ def _review_result(
     :func:`~repo_release_tools.publish.text.visible` here.
     """
     data = review_data(request, decision)
-    for key in ("new", "changed", "removed", "unchecked"):
+    for key in ("new", "changed", "removed", "unchecked", "approved_files", "open_files"):
         data[key] = [visible(path) for path in data[key]]
     for key in ("findings", "excepted"):
         data[key] = [{**finding, "path": visible(finding["path"])} for finding in data[key]]
@@ -57,20 +57,33 @@ def register(mcp: FastMCP) -> None:
         branch: str | None = None,
         message: str | None = None,
         exclude: list[str] | None = None,
+        tree: str | None = None,
+        commit: str | None = None,
     ) -> PublishReviewResult:
         """Compare the snapshot of a publish target with its mirror before publishing.
 
         Lists files that become public for the first time, matches of the target's content
         rules (without the matched text) and files no rule could read. It cannot approve:
         when needs_approval is true and approved is false, ask the user to run
-        `rrt git publish-review <target> --approve HEAD` in their own terminal.
-        Read-only. Requires access to the mirror.
+        `rrt git publish-review <target> --approve HEAD` in their own terminal, where
+        `--file PATH` approves single files. open_files lists what is still undecided.
+
+        ``tree`` reviews a finished tree or commit as it is, without the includes and
+        excludes of the target. ``commit`` reviews what one commit adds to its first
+        parent, without reading the mirror. Read-only. Otherwise requires access to the
+        mirror.
         """
         root: Path = ctx.lifespan_context.get("root", Path.cwd())
         try:
             root = service.repository_top(root)
             request = service.resolve_request(
-                root, target=target, branch=branch, message=message, exclude=exclude or ()
+                root,
+                target=target,
+                branch=branch,
+                message=message,
+                exclude=exclude or (),
+                tree=tree,
+                commit=commit,
             )
             service.check_repository(root, request)
             review = service.review_request(root, request)
@@ -146,8 +159,7 @@ def register(mcp: FastMCP) -> None:
             if decision is not None:
                 result.review = _review_result(request, decision)
             result.mirror_only_commits = [
-                visible(entry)
-                for entry in service.mirror_only_commits(root, request, decision)
+                visible(entry) for entry in service.mirror_only_commits(root, request, decision)
             ]
             await ctx.info(f"Publish target: {result.remote}:{result.branch}")
             if dry_run:

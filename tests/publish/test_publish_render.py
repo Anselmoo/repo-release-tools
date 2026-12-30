@@ -272,3 +272,20 @@ def test_the_default_template_can_be_copied_as_a_custom_one() -> None:
     review = make_review()
     copied = render_review(review, template=default_template())
     assert copied == render_review(review, template=None)
+
+
+def test_approved_files_are_marked_and_folded() -> None:
+    review = make_review(
+        new=(FileChange("a", "+a"), FileChange("b", None)),
+        unchecked=("b",),
+        pending={"a": "1", "b": "2"},
+    )
+    page = render_review(review, template=None)
+    assert "<strong>Approval needed</strong>" in page
+    page = render_review(review, template=None, approved={"b": "Ann <a@x>"})
+    assert "Approval needed, 1 of 2 files approved" in page
+    assert "<details open><summary><code>a</code></summary>" in page
+    assert "<details><summary><code>b</code> (approved by Ann &lt;a@x&gt;)</summary>" in page
+    assert "<li><code>b</code> (approved by Ann &lt;a@x&gt;)</li>" in page
+    page = render_review(review, template=None, approved={"a": "Ann", "b": "Ann"})
+    assert "Approved file by file" in page
