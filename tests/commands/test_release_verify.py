@@ -460,7 +460,10 @@ def test_local_files_match_the_index(tmp_path: Path, monkeypatch: pytest.MonkeyP
     _answers(monkeypatch, _with_hashes({**hashes, "other.whl": "ab"}))
     result = verify_release(_repo(tmp_path), dist=tmp_path / "dist")
     assert result.status == "found"
-    assert result.message == "demo 1.4.0rc1 is on PyPI, and 2 local files match"
+    assert (
+        result.message
+        == "demo 1.4.0rc1 is on PyPI, and 2 local files match; only on the index: other.whl"
+    )
     assert [(file.name, file.status) for file in result.files] == [
         (WHEEL, "same"),
         (SDIST, "same"),
@@ -512,3 +515,14 @@ def test_dist_from_the_command_line(
     _answers(monkeypatch, _with_hashes({WHEEL: ""}))
     assert _run(["release", "verify", "--dist", "dist", "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["files"][0]["status"] == "differs"
+
+
+def test_files_only_on_the_index_are_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hashes = _dist(tmp_path, WHEEL)
+    _repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    _answers(monkeypatch, _with_hashes({**hashes, SDIST: "ab"}))
+    assert _run(["release", "verify", "--dist", "dist"]) == 0
+    assert f"only on the index: {SDIST}" in " ".join(capsys.readouterr().out.split())

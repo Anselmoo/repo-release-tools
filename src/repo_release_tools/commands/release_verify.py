@@ -370,6 +370,8 @@ def _judge_files(
         return replace(found, status="not-found", message=message, files=files)
     count = sum(file.status == "same" for file in files)
     message = f"{found.message}, and {count} local file{'s' if count != 1 else ''} match"
+    if names := named("only-on-index"):
+        message += f"; only on the index: {names}"
     return replace(found, message=message, files=files)
 
 

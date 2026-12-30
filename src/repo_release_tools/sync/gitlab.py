@@ -82,17 +82,18 @@ class GitLabClient:
         return branch
 
     def upcoming_tags(self) -> list[str]:
-        """Return the tag names of releases with a date in the future, latest date first.
+        """Return the tag names of releases with a date in the future, the next one first.
 
         Raises:
             FetchError: Without a usable answer.
         """
-        data = self._get("/releases", job_token=True, per_page="100")
+        order = {"order_by": "released_at", "sort": "desc"}
+        data = self._get("/releases", job_token=True, per_page="100", **order)
         if not isinstance(data, list):
             raise FetchError("unexpected answer without a list of releases")
         found = [item for item in data if isinstance(item, dict)]
         tags = [item.get("tag_name") for item in found if item.get("upcoming_release") is True]
-        return [tag for tag in tags if isinstance(tag, str)]
+        return [tag for tag in reversed(tags) if isinstance(tag, str)]
 
     def pipeline_conclusions(self, branch: str, *, limit: int = 5) -> list[str]:
         """Return the conclusions of the latest finished pipelines, newest first.

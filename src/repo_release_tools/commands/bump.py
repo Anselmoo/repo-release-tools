@@ -147,6 +147,7 @@ import argparse
 import contextlib
 import dataclasses
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -334,6 +335,17 @@ def spell_pep440(version: Version | CalVersion | str) -> CalVersion | str:
         RuntimeError: When there is no such spelling.
     """
     return render_pep440(str(version)) if isinstance(version, Version) else version
+
+
+def spell_for_group(group: VersionGroup, version: Version) -> str:
+    """Return *version* as a bump of *group* writes it.
+
+    A label without a PEP 440 form, such as ``-nightly``, keeps its SemVer spelling.
+    """
+    if group.version_scheme == "pep440":
+        with suppress(RuntimeError):
+            return str(spell_pep440(version))
+    return str(version)
 
 
 def try_resolve_bump(config: RrtConfig, opts: Options) -> BumpTarget | str:

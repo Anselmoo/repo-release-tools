@@ -184,7 +184,7 @@ def _validate_pep440_target(target: VersionTarget, new_version: str) -> None:
 
 def _compute_updated_content(target: VersionTarget, text: str, new_version: str) -> str:
     """Compute the updated file content for a version target without writing to disk."""
-    new_version = _written_version(target, new_version)
+    new_version = written_version(target, new_version)
     if target.kind == "package_json":
         return replace_package_json_version(text, new_version)
     if target.kind == "package_lock_json":
@@ -212,7 +212,7 @@ def _compute_updated_content(target: VersionTarget, text: str, new_version: str)
     )
 
 
-def _written_version(target: VersionTarget, new_version: str) -> str:
+def written_version(target: VersionTarget, new_version: str) -> str:
     """Return *new_version* as *target* stores it.
 
     MCP manifests always hold the SemVer spelling. So do npm and Cargo manifests, because
@@ -251,7 +251,7 @@ def render_version_updates(
     for target in targets:
         _validate_pep440_target(target, new_version)
         text = read_text(target.path)
-        if parse_version_string(target, text) == _written_version(target, new_version):
+        if parse_version_string(target, text) == written_version(target, new_version):
             raise RuntimeError(f"{target.path} version replacement had no effect")
         updates.append((target.path, text, _compute_updated_content(target, text, new_version)))
     return updates
@@ -294,7 +294,7 @@ def replace_version_in_file(
     if not dry_run:
         path.write_text(updated, encoding="utf-8")
     return VersionWriteEvent(
-        path=path, new_version=_written_version(target, new_version), dry_run=dry_run
+        path=path, new_version=written_version(target, new_version), dry_run=dry_run
     )
 
 
@@ -317,7 +317,7 @@ def replace_all_versions_atomic(
     pending = render_version_updates(targets, new_version)
     events = [
         VersionWriteEvent(
-            path=target.path, new_version=_written_version(target, new_version), dry_run=dry_run
+            path=target.path, new_version=written_version(target, new_version), dry_run=dry_run
         )
         for target in targets
     ]

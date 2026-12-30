@@ -104,12 +104,15 @@ def test_job_token_goes_to_the_releases_only(monkeypatch: pytest.MonkeyPatch) ->
 def test_upcoming_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     releases = [
         {"tag_name": "v2.0.0", "upcoming_release": True},
+        {"tag_name": "v1.1.0", "upcoming_release": True},
         {"tag_name": "v1.0.0", "upcoming_release": False},
         {"tag_name": None, "upcoming_release": True},
         "odd",
     ]
-    _answer(monkeypatch, releases)
-    assert GitLabClient(_API, "o/r").upcoming_tags() == ["v2.0.0"]
+    requests = _answer(monkeypatch, releases)
+    # GitLab lists the latest date first; the next release is the one to compare with.
+    assert GitLabClient(_API, "o/r").upcoming_tags() == ["v1.1.0", "v2.0.0"]
+    assert "order_by=released_at&sort=desc" in requests[0].full_url
 
 
 def test_pipeline_conclusions(monkeypatch: pytest.MonkeyPatch) -> None:

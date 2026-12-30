@@ -24,12 +24,13 @@ from pathlib import Path
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._common import describe_config_load_error
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
-from repo_release_tools.commands.bump import apply_version
+from repo_release_tools.commands.bump import apply_version, spell_for_group
 from repo_release_tools.commands.tag import cmd_tag_create
 from repo_release_tools.config import load_or_autodetect_config
 from repo_release_tools.config.model import RrtConfig, VersionGroup
 from repo_release_tools.sync.providers import fetch_versions
 from repo_release_tools.ui import DryRunPrinter, VerbosePrinter
+from repo_release_tools.version.render import render_tag_version
 from repo_release_tools.version.semver import Version, newer_versions
 from repo_release_tools.version.targets import read_group_current_version
 from repo_release_tools.workflow import git
@@ -110,14 +111,16 @@ def _render_sync_bump_plan(
     else:
         for v in fresh:
             # Compute changed paths without writing (dry_run=True)
-            changed = apply_version(group, str(v), cfg, dry_run=True)
+            version = spell_for_group(group, v)
+            changed = apply_version(group, version, cfg, dry_run=True)
             file_names = ", ".join(p.name for p in dict.fromkeys(changed))
-            printer.would(f"Would bump → {v} (files: {file_names})")
+            printer.would(f"Would bump → {version} (files: {file_names})")
             if do_commit:
-                msg = _render_commit_message(tmpl, str(v))
+                msg = _render_commit_message(tmpl, version)
                 printer.would(f'Would commit: "{msg}"')
             if do_tag:
-                printer.would(f"Would tag: v{v}")
+                spelled = render_tag_version(version, group.effective_tag_spelling)
+                printer.would(f"Would tag: v{spelled}")
 
     printer.footer("Done.")
 
@@ -141,11 +144,12 @@ def _apply_sync_bump_live(
     """
     for v in fresh:
         # 1. Apply version targets + pin targets.
-        changed = apply_version(group, str(v), cfg, dry_run=False)
+        version = spell_for_group(group, v)
+        changed = apply_version(group, version, cfg, dry_run=False)
 
         # 2. Optional commit.
         if do_commit:
-            msg = _render_commit_message(tmpl, str(v))
+            msg = _render_commit_message(tmpl, version)
             _stage_and_commit(root, changed, msg, dry_run=False)
 
         # 3. Optional tag (after commit so it lands on the right SHA).

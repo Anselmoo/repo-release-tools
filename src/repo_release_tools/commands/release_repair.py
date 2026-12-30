@@ -63,6 +63,7 @@ from repo_release_tools.commands._version_render import (
     render_kept_pins,
     render_version_write_events,
 )
+from repo_release_tools.commands.bump import spell_for_group
 from repo_release_tools.config import (
     PinTarget,
     RrtConfig,
@@ -86,6 +87,7 @@ from repo_release_tools.version.targets import (
     render_version_updates,
     replace_all_versions_atomic,
     replace_pin_in_file,
+    written_version,
 )
 from repo_release_tools.workflow import git
 
@@ -174,7 +176,7 @@ def cmd_release_repair(args: argparse.Namespace) -> int:
         )
         return 1
 
-    declared_version = str(read_group_current_version(group))
+    declared_version = spell_for_group(group, read_group_current_version(group))
     changelog_path = group.changelog_file
     fmt = detect_changelog_format(changelog_path.name)
     existing_changelog = (
@@ -458,8 +460,9 @@ def _collect_drifts(
         except (RuntimeError, ValueError):
             drifts.append(Drift("version_target", relative, declared_version, "<unreadable>"))
             continue
-        if actual != declared_version:
-            drifts.append(Drift("version_target", relative, declared_version, actual))
+        expected = written_version(target, declared_version)
+        if actual != expected:
+            drifts.append(Drift("version_target", relative, expected, actual))
 
     for pin in _unique_pins(group, config):
         relative = str(pin.path.relative_to(root))
@@ -621,7 +624,8 @@ def _check_rewrite_at_ref(
     }
     for target in group.version_targets:
         text = contents[target.path]
-        if text is not None and parse_version_string(target, text) != declared_version:
+        expected = written_version(target, declared_version)
+        if text is not None and parse_version_string(target, text) != expected:
             render_version_updates([target], declared_version, read_text=lambda _, t=text: t)
 
 
@@ -644,7 +648,7 @@ def _targets_needing_rewrite(
         except (RuntimeError, ValueError):
             drifted.append(target)
             continue
-        if current != declared_version:
+        if current != written_version(target, declared_version):
             drifted.append(target)
     return drifted
 

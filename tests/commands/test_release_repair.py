@@ -1114,3 +1114,32 @@ def test_files_to_stage_deduplicates_overlapping_paths(tmp_path: Path) -> None:
     )
     files = release_repair._files_to_stage(group, tmp_path, [overlap_pin])
     assert files.count("pyproject.toml") == 1
+
+
+@pytest.mark.parametrize(("base", "code"), [(None, 0), ("main", 1)])
+def test_repair_reads_the_pep440_spelling_that_a_bump_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    base: str | None,
+    code: int,
+) -> None:
+    """package.json keeps the SemVer spelling, and neither file counts as drift."""
+    changelog = _CHANGELOG.replace("[1.9.0]", "[1.9.0rc1]")
+    _seed_repo(tmp_path, pyproject_version="1.9.0rc1", changelog=changelog)
+    (tmp_path / ".rrt.toml").write_text(
+        '[tool.rrt]\nversion_scheme = "pep440"\nlock_command = []\n'
+        '[[tool.rrt.version_targets]]\npath = "pyproject.toml"\nkind = "pep621"\n'
+        '[[tool.rrt.version_targets]]\npath = "package.json"\nkind = "package_json"\n'
+    )
+    (tmp_path / "package.json").write_text('{"version": "1.9.0-rc.1"}')
+    monkeypatch.chdir(tmp_path)
+    _patch_git(monkeypatch)
+    monkeypatch.setattr(
+        release_repair.git, "read_file_at", lambda root, ref, path: (tmp_path / path).read_text()
+    )
+    assert release_repair.cmd_release_repair(_args(from_ref=base)) == code
+    out = capsys.readouterr()
+    assert "refused" not in out.err
+    if base:
+        assert "Version to restore: 1.9.0rc1" in out.out
