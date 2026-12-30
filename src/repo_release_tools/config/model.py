@@ -18,7 +18,7 @@ DEFAULT_RELEASE_BRANCH = "release/v{version}"
 DEFAULT_CHANGELOG = "CHANGELOG.md"
 DEFAULT_CHANGELOG_WORKFLOW = "incremental"
 DEFAULT_TAG_PREFIX = "v"
-DEFAULT_LOCK_COMMAND = ["uv", "lock", "-U"]
+DEFAULT_LOCK_COMMAND = ["uv", "lock"]
 DEFAULT_GENERIC_LOCK_COMMAND: list[str] = []
 VALID_CHANGELOG_WORKFLOWS = frozenset({"incremental", "squash"})
 # Decision D-1: which core a pre-release channel targets when started from a FINAL

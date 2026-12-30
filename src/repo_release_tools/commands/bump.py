@@ -1514,6 +1514,19 @@ kind = "package_lock_json"
 Give the target the same `ci_format` as its `package.json`, if that one has any.
 Otherwise `rrt ci-version apply` changes only one of the two files.
 
+### `lock_command`
+
+With a `pyproject.toml`, a bump runs `uv lock`. That records the new version and leaves
+every dependency at its locked version. Up to 2.1 the default was `uv lock -U`, which also
+upgraded them. To keep that, ask for it:
+
+```toml
+[tool.rrt]
+lock_command = ["uv", "lock", "-U"]
+```
+
+`rrt init` wrote the old command into new configs. Remove the `-U` there by hand.
+
 ### Citation files
 
 `citation_cff`, `codemeta_json` and `zenodo_json` change the version and the release date

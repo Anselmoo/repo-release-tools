@@ -330,7 +330,7 @@ def register_prompts(mcp: FastMCP) -> None:
             "- `version_targets` — files to update on `rrt bump`; kinds: `pep621`, `package_json`, `package_lock_json`, `mcp_server_json`, `mcpb_manifest`, `citation_cff`, `codemeta_json`, `zenodo_json`, `go_version`, `python_version`, or custom `pattern`\n"
             "- `pin_targets` — extra files kept in sync (e.g. CI action version pins)\n"
             "- `extra_branch_types` — add custom branch prefixes beyond the built-in set\n"
-            "- `lock_command` — run after bump (e.g. `['uv', 'lock', '-U']`)\n\n"
+            "- `lock_command` — run after bump (e.g. `['uv', 'lock']`; add `'-U'` to upgrade dependencies too)\n\n"
             "**4. View the full JSON Schema for all options:**\n"
             "```bash\nrrt config --schema\n```\n"
             "Or read the `rrt://schema/config` MCP resource.\n\n"

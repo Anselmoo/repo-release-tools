@@ -27,7 +27,7 @@ def test_recommend_init_config_for_pep621_repo(tmp_path: Path) -> None:
 
     assert "[tool.rrt]" in rendered
     assert 'changelog_file = "CHANGELOG.md"' in rendered
-    assert 'lock_command = ["uv", "lock", "-U"]' in rendered
+    assert 'lock_command = ["uv", "lock"]' in rendered
     assert 'generated_files = ["uv.lock"]' in rendered
     assert 'path = "pyproject.toml"' in rendered
     assert 'kind = "pep621"' in rendered

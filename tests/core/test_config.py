@@ -740,7 +740,7 @@ def test_auto_detect_pep621_project(tmp_path: Path) -> None:
     assert len(config.version_groups) == 1
     group = config.resolve_group()
     assert group.version_targets[0].kind == "pep621"
-    assert group.lock_command == ["uv", "lock", "-U"]
+    assert group.lock_command == ["uv", "lock"]
     assert group.generated_files == [tmp_path / "uv.lock"]
 
 

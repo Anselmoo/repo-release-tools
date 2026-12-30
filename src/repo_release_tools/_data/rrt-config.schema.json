@@ -81,7 +81,7 @@
       "items": {
         "type": "string"
       },
-      "description": "Command to regenerate lockfiles after a version bump (e.g. ['uv', 'lock', '-U'])."
+      "description": "Command to regenerate lockfiles after a version bump. Defaults to ['uv', 'lock'] with a pyproject.toml. Set ['uv', 'lock', '-U'] to upgrade every dependency as well."
     },
     "generated_files": {
       "type": "array",
