@@ -1,4 +1,6 @@
 ## [Unreleased]
+
+## [2.2.0] - 2026-12-30
 ### Added
 - **publish**: add `include` to a publish target, so that a new file stays private until it is named
 - **publish**: add `history = "keep"`, which adds a commit to the mirror instead of replacing its history and names the source commit in a trailer
