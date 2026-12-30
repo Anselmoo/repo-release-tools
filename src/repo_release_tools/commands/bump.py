@@ -1466,6 +1466,10 @@ digest (`@sha256:...`) is an error, because rrt could not move it.
 That error comes before the first write, also with `--dry-run`. With several groups,
 no group is bumped until the files of all of them can be updated.
 
+Without an rrt configuration, `server.json` is bumped only when it follows the MCP
+Registry schema and already holds the current version in every field. Otherwise the
+notice says why it was left out.
+
 ### `kind='mcpb_manifest'` targets
 
 Keeps the top-level `version` of an `.mcpb` bundle's `manifest.json` in step with the

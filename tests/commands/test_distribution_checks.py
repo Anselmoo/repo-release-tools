@@ -15,6 +15,7 @@ from repo_release_tools.config import load_or_autodetect_config
 from repo_release_tools.mcp.tools.config_tools import register as register_config
 from repo_release_tools.mcp.tools.release_tools import register as register_release
 from repo_release_tools.state import build_health_lock, health_lock_is_current, write_lock
+from repo_release_tools.version.targets import replace_mcp_server_json_version
 
 SCHEMA = "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
 
@@ -213,3 +214,155 @@ def test_health_lock_accepts_a_new_check_without_a_problem(
     write_lock(lock, build_health_lock([{"name": "a", "status": "ok"}]))
     checks = [{"name": "a", "status": "ok"}, {"name": "b", "status": status}]
     assert health_lock_is_current(lock, checks)[0] is current
+
+
+# ── autodetection ────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def plain(repo: Path) -> Path:
+    """Return the repository without any [tool.rrt] section and with a clean commit."""
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "1.2.0"\n', encoding="utf-8"
+    )
+    return repo
+
+
+def _commit(root: Path) -> None:
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "chore: state"], check=True)
+
+
+def _rc_bump(root: Path, number: int, capsys: pytest.CaptureFixture[str]) -> None:
+    """Bump to ``1.2.1-rc.<number>`` and check every field of server.json."""
+    code = run("bump", "rc", "--no-commit", "--no-changelog", "--no-update")
+    assert code == 0, capsys.readouterr().err
+    document = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    assert document["version"] == f"1.2.1-rc.{number}"
+    assert document["packages"][0]["version"] == f"1.2.1rc{number}"
+    assert document["packages"][1]["identifier"].endswith(f":1.2.1-rc.{number}")
+    assert run("release", "check") == 0
+    _commit(root)
+
+
+def test_two_rc_bumps_in_a_row(plain: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """An autodetected repository goes from final to rc.1 to rc.2 (F3)."""
+    (plain / "package.json").write_text('{"name": "demo", "version": "1.2.0"}\n', encoding="utf-8")
+    _commit(plain)
+    _rc_bump(plain, 1, capsys)
+    _rc_bump(plain, 2, capsys)
+
+
+def test_rc_bump_from_the_pep440_spelling(plain: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """``1.2.1rc1`` in pyproject.toml agrees with ``1.2.1-rc.1`` in server.json (F3)."""
+    (plain / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "1.2.1rc1"\n', encoding="utf-8"
+    )
+    text = (plain / "server.json").read_text(encoding="utf-8")
+    (plain / "server.json").write_text(
+        replace_mcp_server_json_version(text, "1.2.1rc1"), encoding="utf-8"
+    )
+    _commit(plain)
+    _rc_bump(plain, 2, capsys)
+
+
+def test_autodetect_keeps_the_settings_of_the_manifest(plain: Path) -> None:
+    """server.json is added last and never becomes the version source."""
+    config = load_or_autodetect_config(plain)
+    group = config.resolve_group()
+    assert [target.path.name for target in group.version_targets] == [
+        "pyproject.toml",
+        "server.json",
+    ]
+    assert group.primary_target().path.name == "pyproject.toml"
+    assert config.autodetected
+    (plain / "server.json").unlink()
+    without = load_or_autodetect_config(plain)
+    assert config.config_file == without.config_file
+    assert group.lock_command == without.resolve_group().lock_command
+    assert group.generated_files == without.resolve_group().generated_files
+
+
+def test_ci_version_on_an_autodetected_repository(
+    plain: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """After the CI version is applied, server.json is left out and nothing fails (F3, F5)."""
+    assert run("ci-version", "apply", "1.2.0.dev4") == 0
+    capsys.readouterr()
+    assert run("release", "check") == 0
+    assert run("ci-version", "compute", "--ref", "refs/heads/feature") == 0
+
+
+@pytest.mark.parametrize(
+    ("version", "tag", "reason"),
+    [
+        ("0.9.0", None, "holds '0.9.0'"),
+        ("1.2.0", "latest", "cannot move the OCI identifier"),
+        ("1.2.0", "1.0.0", "cannot move the OCI identifier"),
+    ],
+)
+def test_autodetect_leaves_a_server_json_out_that_it_cannot_bump(
+    plain: Path,
+    capsys: pytest.CaptureFixture[str],
+    version: str,
+    tag: str | None,
+    reason: str,
+) -> None:
+    """The bump works as before, and the notice says why server.json is not part of it (F3)."""
+    write_server(plain, version, tag=tag)
+    before = (plain / "server.json").read_bytes()
+    _commit(plain)
+    assert run("release", "check") == 0
+    err = capsys.readouterr().err
+    assert "server.json was left out: " in err
+    assert reason in err
+    assert run("bump", "patch", "--no-commit", "--no-changelog", "--no-update") == 0
+    assert (plain / "server.json").read_bytes() == before
+    assert 'version = "1.2.1"' in (plain / "pyproject.toml").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        '{"version": "1.2.0", "port": 80}',
+        '{"$schema": "https://example.com/modelcontextprotocol.io", "version": "1.2.0"}',
+        '{"$schema": "https://modelcontextprotocol.io.example.com/x", "version": "1.2.0"}',
+        '{"$schema": "https://[", "version": "1.2.0"}',
+        '{"$schema": 1, "version": "1.2.0"}',
+        json.dumps({"$schema": SCHEMA}),
+        json.dumps({"$schema": SCHEMA, "version": 1}),
+        "[]",
+        "{",
+    ],
+)
+def test_autodetect_ignores_other_server_json_files(plain: Path, document: str) -> None:
+    """A server.json is a common name; only the MCP Registry document counts."""
+    (plain / "server.json").write_text(document, encoding="utf-8")
+    config = load_or_autodetect_config(plain)
+    assert len(config.resolve_group().version_targets) == 1
+    assert config.autodetect_notes == ()
+
+
+def test_autodetect_ignores_a_binary_server_json(plain: Path) -> None:
+    (plain / "server.json").write_bytes(b"\xff\xfe")
+    assert len(load_or_autodetect_config(plain).resolve_group().version_targets) == 1
+
+
+def test_autodetect_needs_another_manifest(plain: Path) -> None:
+    """server.json alone does not turn a directory into a release repository."""
+    (plain / "pyproject.toml").unlink()
+    with pytest.raises(FileNotFoundError):
+        load_or_autodetect_config(plain)
+
+
+def test_autodetect_with_an_unreadable_manifest(plain: Path) -> None:
+    """A package.json without a version gives nothing to compare server.json with."""
+    (plain / "pyproject.toml").unlink()
+    (plain / "package.json").write_text('{"name": "demo"}', encoding="utf-8")
+    config = load_or_autodetect_config(plain)
+    assert [target.path.name for target in config.resolve_group().version_targets] == [
+        "package.json"
+    ]
+    [note] = config.autodetect_notes
+    assert note == "server.json was left out: the version in package.json could not be read"
