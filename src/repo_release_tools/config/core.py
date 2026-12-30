@@ -620,7 +620,7 @@ def _describe_version_target(target: VersionTarget, *, root: Path) -> str:
     match target.kind:
         case "pep621":
             return f"{relative} ([project].version)"
-        case "package_json" | "mcp_server_json" | "mcpb_manifest":
+        case "package_json" | "package_lock_json" | "mcp_server_json" | "mcpb_manifest":
             return f"{relative} (version)"
         case "python_version":
             return f"{relative} (__version__)"

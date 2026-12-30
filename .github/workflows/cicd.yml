@@ -313,14 +313,18 @@ jobs:
         with:
           name: python-package-distributions
           path: dist/
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - name: Build .mcpb bundle
-        uses: Anselmoo/mcp2mcpb@162b8c56d000073f7765381f6259d57fd3cfbc28
-        with:
-          package: repo-release-tools
-          registry: pypi
-          mode: reference
-          from-dist: dist/
-          attach-to-release: 'false'
+        # The mcp2mcpb action has no way to pin the version together with a local
+        # build, and an unpinned bundle starts the newest final release instead.
+        run: |
+          WHEEL="$(basename dist/*.whl)"
+          VERSION="$(echo "$WHEEL" | cut -d- -f2)"
+          uvx --from mcp2mcpb==1.0.0 mcp2mcpb repo-release-tools \
+            --registry pypi --mode reference \
+            --from-dist dist --output dist --pin "$VERSION" \
+            --entry-script rrt-mcp --extra mcp --transport none --no-probe
       - name: Compare the bundle with the tag
         if: startsWith(github.ref, 'refs/tags/v')
         env:

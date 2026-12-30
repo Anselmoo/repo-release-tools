@@ -1481,6 +1481,21 @@ path = "manifest.json"
 kind = "mcpb_manifest"
 ```
 
+### `kind='package_lock_json'` targets
+
+Keeps an npm `package-lock.json` in step with the `package.json` next to it. Both
+places that name the root package change, and the dependencies stay as they are. npm
+does not have to be installed.
+
+```toml
+[[tool.rrt.version_targets]]
+path = "docs/package-lock.json"
+kind = "package_lock_json"
+```
+
+Give the target the same `ci_format` as its `package.json`, if that one has any.
+Otherwise `rrt ci-version apply` changes only one of the two files.
+
 ### `pin_target_missing`
 
 Controls what happens when a `[[tool.rrt.pin_targets]]` entry pattern

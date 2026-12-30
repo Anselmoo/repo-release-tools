@@ -75,6 +75,7 @@ VALID_TARGET_KINDS = frozenset(
     {
         "pep621",
         "package_json",
+        "package_lock_json",
         "mcp_server_json",
         "mcpb_manifest",
         "python_version",
