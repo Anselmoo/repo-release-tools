@@ -13,7 +13,9 @@
   `origin`, and requires `--yes-i-know-this-overwrites-remote-history` to do
   anything beyond a preview. A target with `require_approval` is published only after
   the approval that `publish-review` asks for. A target with `history = "keep"` gets
-  one commit on top of its own history instead. Force-pushing does not immediately purge the old
+  one commit on top of its own history instead. `--tree` publishes a finished
+  tree that was reviewed with `publish-review --tree`, without a change.
+  Force-pushing does not immediately purge the old
   objects on the remote host — they can remain fetchable by direct SHA until the
   host runs garbage collection. If secrets were ever committed, run
   `git filter-repo` or the BFG Repo-Cleaner first; this command only controls
@@ -612,6 +614,7 @@ class PublishSnapshotOptions:
     branch: str | None
     message: str | None
     exclude: tuple[str, ...]
+    tree: str | None
     expect_digest: str | None
     yes_i_know_this_overwrites_remote_history: bool
     yes: bool
@@ -627,6 +630,7 @@ class PublishSnapshotOptions:
             branch=args.branch,
             message=args.message,
             exclude=tuple(args.exclude or ()),
+            tree=args.tree,
             expect_digest=args.expect_digest,
             yes_i_know_this_overwrites_remote_history=args.yes_i_know_this_overwrites_remote_history,
             yes=args.yes,
@@ -656,6 +660,7 @@ def _publish_snapshot(opts: PublishSnapshotOptions) -> int:
         branch=opts.branch,
         message=opts.message,
         exclude=opts.exclude,
+        tree=opts.tree,
     )
     dirty = service.check_repository(root, request)
     confirmed = opts.yes_i_know_this_overwrites_remote_history or (
@@ -674,7 +679,8 @@ def _publish_snapshot(opts: PublishSnapshotOptions) -> int:
         "Publish snapshot",
         Remote=visible(request.shown_remote),
         Branch=visible(request.branch),
-        Message=visible(request.message),
+        Message=visible(request.message if decision is None else decision.review.spec.message),
+        **({"Tree": visible(request.tree)} if request.tree else {}),
     )
     if not confirmed:
         flag = "--yes" if request.keeps_history else "--yes-i-know-this-overwrites-remote-history"
@@ -704,7 +710,11 @@ def _publish_snapshot(opts: PublishSnapshotOptions) -> int:
         return 0
     if decision is not None and not decision.allowed:
         review_command = ["rrt", "git", "publish-review", request.target]
-        for flag, value in (("--branch", opts.branch), ("--message", opts.message)):
+        for flag, value in (
+            ("--branch", opts.branch),
+            ("--message", opts.message),
+            ("--tree", opts.tree),
+        ):
             if value:
                 review_command += [flag, value]
         for pattern in opts.exclude:
@@ -759,6 +769,7 @@ GIT_PURGE_CACHE_EXAMPLES = "  $ rrt git purge-cache\n  $ rrt git purge-cache --d
 GIT_PUBLISH_SNAPSHOT_EXAMPLES = (
     "  $ rrt git publish-snapshot --remote mirror --dry-run\n"
     "  $ rrt git publish-snapshot demo --yes-i-know-this-overwrites-remote-history\n"
+    "  $ rrt git publish-snapshot demo --tree build/mirror --dry-run\n"
     '  $ rrt git publish-snapshot --remote mirror --branch main --message "Initial commit" '
     "--yes-i-know-this-overwrites-remote-history\n"
     "  $ rrt git publish-snapshot --remote mirror --exclude 'docs/internal/*' --dry-run"
@@ -791,6 +802,14 @@ def _add_publish_snapshot_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="PATTERN",
         help="Glob (fnmatch, repo-relative) to exclude from the snapshot. Repeatable; extends "
         "the resolved target's [tool.rrt.publish_targets.<name>].exclude list.",
+    )
+    parser.add_argument(
+        "--tree",
+        default=None,
+        metavar="TREE",
+        help="Publish this finished tree or commit as it is, instead of a snapshot of HEAD. "
+        "Needs a target with require_approval, reviewed with publish-review --tree. The "
+        "includes and excludes of the target do not apply.",
     )
     parser.add_argument(
         "--expect-digest",

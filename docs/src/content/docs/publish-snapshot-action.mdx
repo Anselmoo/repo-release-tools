@@ -78,6 +78,7 @@ jobs:
 |---|---|---|
 | `target` | — (required) | Named `[tool.rrt.publish_targets.<name>]` entry with the remote, branch, message, path lists and history mode |
 | `confirm` | `"false"` | Set `"true"` to actually force-push; otherwise this only previews with `--dry-run` |
+| `tree` | `""` | Finished tree or commit to publish instead of a snapshot of `HEAD`; needs `require_approval = true` |
 | `expect-digest` | `""` | Digest from the publish-review Action; another result now is refused |
 | `github-token` | `${{ github.token }}` | Reads the approvals of the run; needs `actions: read` |
 | `python-version` | `"3.12"` | Python version used to run repo-release-tools |

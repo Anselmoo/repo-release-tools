@@ -110,6 +110,7 @@ def register(mcp: FastMCP) -> None:
         confirm: bool = False,
         target: str | None = None,
         expect_digest: str | None = None,
+        tree: str | None = None,
     ) -> PublishSnapshotResult:
         """Force-push a single-commit snapshot of tracked content to a secondary remote.
 
@@ -131,6 +132,10 @@ def register(mcp: FastMCP) -> None:
         instead of a force-push. ``mirror_only_commits`` then lists commits made on the
         mirror that this publish undoes, and ``up_to_date`` says that nothing was pushed
         because the mirror holds the content already.
+
+        ``tree`` publishes a finished tree or commit as it is, without the includes and
+        excludes of the target. It needs a target with an approval, reviewed with the same
+        ``tree`` in rrt_publish_review.
         """
         cwd: Path = ctx.lifespan_context.get("root", Path.cwd())
         dry_run = dry_run or not confirm
@@ -149,6 +154,7 @@ def register(mcp: FastMCP) -> None:
                 branch=branch,
                 message=message,
                 exclude=exclude or (),
+                tree=tree,
             )
             result.remote, result.branch = request.shown_remote, request.branch
             dirty = service.check_repository(root, request)

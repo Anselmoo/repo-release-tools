@@ -6,8 +6,10 @@ import io
 import json
 import re
 import stat
+import subprocess
 import tomllib
 from collections.abc import Callable
+from dataclasses import replace
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -1070,7 +1072,7 @@ def test_review_of_a_finished_tree(tmp_path: Path, run: Run) -> None:
 
     code, shown = _approve(run, repo, "--tree", tree)
     assert code == 0
-    assert "publish-snapshot" not in shown
+    assert f"publish-snapshot mirror --tree {tree}" in shown
     assert _review(run, repo, "--tree", tree)["approved"] is True
     assert "--tree" in run(repo.root, "publish-review", "mirror", "--tree", made).out
 
@@ -1129,10 +1131,118 @@ def test_the_first_commit_of_a_shallow_clone_has_an_unknown_parent(
     assert (result.code, "clone is shallow" in result.err) == (1, True)
 
 
-def test_a_tree_or_commit_request_is_never_published(tmp_path: Path) -> None:
+def _finished_tree(repo: PublishRepo, *, author: str = "Mirror Bot") -> str:
+    """Return a commit by *author* that holds only ``built.txt``, on no branch of ``main``."""
+    repo.write({"../built.txt": "built\n"})
+    blob = repo.git("hash-object", "-w", str(repo.root.parent / "built.txt"))
+    listing = f"100644 blob {blob}\tbuilt.txt\n"
+    made = subprocess.run(
+        ["git", "mktree"], cwd=repo.root, input=listing.encode(), capture_output=True, check=True
+    )
+    who = ("-c", f"user.name={author}", "-c", "user.email=bot@example.com")
+    return repo.git(*who, "commit-tree", made.stdout.decode().strip(), "-m", "Finished build")
+
+
+def _mirror_commit(repo: PublishRepo, form: str) -> str:
+    return run_git(repo.mirror, "log", "-1", f"--format={form}", "main")
+
+
+def test_a_reviewed_tree_is_published_as_it_is(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    made = _finished_tree(repo)
+    before = repo.state()
+    refused = _publish(run, repo, "--tree", made)
+    assert refused.code == 1
+    assert f"publish-review mirror --tree {made}" in refused.err
+    assert repo.published() == []
+
+    assert _approve(run, repo, "--tree", made)[0] == 0
+    preview = run(repo.root, "publish-snapshot", "mirror", "--tree", made, "--dry-run")
+    assert "Finished build" in preview.out
+    assert "leave out" not in preview.out
+    assert _publish(run, repo, "--tree", made).code == 0
+    assert run_git(repo.mirror, "rev-parse", "main^{tree}") == repo.git(
+        "rev-parse", f"{made}^{{tree}}"
+    )
+    # The reviewed message and identity become public, not those of the person who publishes.
+    assert _mirror_commit(repo, "%s|%an|%ae|%cn|%ce|%P") == (
+        "Finished build|Mirror Bot|bot@example.com|Mirror Bot|bot@example.com|"
+    )
+    assert repo.state() == before
+
+
+def test_the_approval_of_a_tree_covers_no_other_tree_and_no_snapshot(
+    tmp_path: Path, run: Run
+) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    made = _finished_tree(repo)
+    assert _approve(run, repo, "--tree", made)[0] == 0
+    other = _finished_tree(repo, author="Somebody Else")
+    assert _publish(run, repo, "--tree", other).code == 1
+    assert _publish(run, repo, "--tree", "HEAD^{tree}").code == 1
+    assert _publish(run, repo).code == 1
+    assert repo.published() == []
+
+
+def test_a_tree_is_not_published_under_uncommitted_rules(tmp_path: Path, run: Run) -> None:
+    """The tree holds no uncommitted change, but the rules that let it pass could be one."""
+    repo = PublishRepo(tmp_path, gate=GATE)
+    tree = repo.git("rev-parse", "HEAD:internal")
+    config = (repo.root / "pyproject.toml").read_text(encoding="utf-8")
+    repo.write({"pyproject.toml": config + "\n# not committed\n"})
+    assert "uncommitted changes" in run(repo.root, "publish-review", "mirror", "--tree", tree).err
+    assert _approve(run, repo, "--tree", tree)[0] == 0
+    result = _publish(run, repo, "--tree", tree)
+    assert (result.code, repo.published()) == (1, [])
+    assert "uncommitted changes" in result.err
+
+
+def test_a_tree_joins_the_kept_history_and_names_its_source(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE + '\nhistory = "keep"')
+    _published_once(run, repo)
+    first = run_git(repo.mirror, "rev-parse", "main")
+    made = _finished_tree(repo)
+    assert _approve(run, repo, "--tree", made)[0] == 0
+    assert _publish(run, repo, "--tree", made).code == 0
+    assert _mirror_commit(repo, "%P") == first
+    source = repo.git("rev-parse", "HEAD")
+    assert _mirror_commit(repo, "%(trailers:key=Rrt-Source-Commit,valueonly)") == source
+    # The next publish does not take it for a commit that somebody made on the mirror.
+    after = run(repo.root, "publish-snapshot", "mirror", "--dry-run")
+    assert "made on the mirror" not in after.out
+    again = _publish(run, repo, "--tree", made)
+    assert (again.code, "holds this content already" in again.out) == (0, True)
+
+
+def test_a_tree_is_only_published_when_it_was_reviewed(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path)
+    for flags in ((CONFIRM,), ("--dry-run",)):
+        result = run(repo.root, "publish-snapshot", "mirror", "--tree", "HEAD", *flags)
+        assert (result.code, "require_approval = true" in result.err) == (1, True)
+    result = run(repo.root, "publish-snapshot", "--remote", "x", "--tree", "HEAD", CONFIRM)
+    assert (result.code, "require_approval = true" in result.err) == (1, True)
+    assert repo.published() == []
+
+
+def test_a_tree_or_commit_request_goes_past_no_check(tmp_path: Path) -> None:
     repo = PublishRepo(tmp_path)
     with pytest.raises(PublishReviewError, match="not both"):
         service.resolve_request(repo.root, target="mirror", tree="HEAD", commit="HEAD")
     request = service.resolve_request(repo.root, target="mirror", tree="HEAD")
+    with pytest.raises(PublishReviewError, match="require_approval = true"):
+        service.publish(repo.root, request)
+    request = service.resolve_request(repo.root, target="mirror", commit="HEAD")
     with pytest.raises(PublishReviewError, match="only be reviewed"):
         service.publish(repo.root, request)
+
+
+def test_a_commit_that_git_would_write_with_another_name_is_refused(tmp_path: Path) -> None:
+    """Git removes some characters from a name, so the result is compared with the review."""
+    repo = PublishRepo(tmp_path)
+    tree = repo.git("rev-parse", "HEAD^{tree}")
+    spec = snapshot.describe_tree(
+        repo.root, target="m", push_url="x", branch="main", name=tree, message="", default="x"
+    )
+    spec = replace(spec, identity="author Bot, <b@example.com>\ncommitter Bot <b@example.com>")
+    with pytest.raises(PublishReviewError, match="identity"):
+        snapshot.commit_snapshot(repo.root, spec)

@@ -934,6 +934,7 @@ Options
   --branch                                     Remote branch to force-push to. Defaults to main.
   --message                                    Commit message for the snapshot commit.
   --exclude PATTERN                            Glob (fnmatch, repo-relative) to exclude from the snapshot. Repeatable; extends the resolved target's [tool.rrt.publish_targets.<name>].exclude list.
+  --tree TREE                                  Publish this finished tree or commit as it is, instead of a snapshot of HEAD. Needs a target with require_approval, reviewed with publish-review --tree. The includes and excludes of the target do not apply.
   --expect-digest DIGEST                       Digest that publish-review --json printed in an earlier CI job. The publish is refused when the result is another one now. Needed for approvals on GitHub and GitLab.
   --yes-i-know-this-overwrites-remote-history  Required confirmation to actually force-push. Without it, behaves as --dry-run.
   --yes                                        Enough to publish to a target with history = "keep", which overwrites nothing. Has no effect for any other target.
@@ -944,6 +945,7 @@ Examples
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   $ rrt git publish-snapshot --remote mirror --dry-run
   $ rrt git publish-snapshot demo --yes-i-know-this-overwrites-remote-history
+  $ rrt git publish-snapshot demo --tree build/mirror --dry-run
   $ rrt git publish-snapshot --remote mirror --branch main --message "Initial commit" --yes-i-know-this-overwrites-remote-history
   $ rrt git publish-snapshot --remote mirror --exclude 'docs/internal/*' --dry-run
 ```
@@ -1014,7 +1016,7 @@ Examples
 ```text
 Usage:  rrt git publish-review [OPTIONS] <target>
 
-Compare the snapshot of a [tool.rrt.publish_targets.<name>] entry with its mirror and write a review page: new files, matches of the content rules and files no rule could read. Nothing is pushed. Exits 0 when nothing is left to decide, 1 when an approval is missing or the review failed, and 3 when the mirror cannot be read. --tree and --commit review what other tools push.
+Compare the snapshot of a [tool.rrt.publish_targets.<name>] entry with its mirror and write a review page: new files, matches of the content rules and files no rule could read. Nothing is pushed. Exits 0 when nothing is left to decide, 1 when an approval is missing or the review failed, and 3 when the mirror cannot be read. --tree reviews a finished tree for publish-snapshot --tree, --commit what another tool pushes.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Arguments

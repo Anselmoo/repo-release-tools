@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Added
+- **publish**: publish a finished tree that was reviewed with publish-snapshot --tree
 - **publish**: ask for approval of every changed file with require_approval_for_changes
 
 ## [2.2.0] - 2026-12-30

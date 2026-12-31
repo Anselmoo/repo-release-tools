@@ -114,6 +114,17 @@ def test_review_and_publish_share_the_gate_and_cannot_approve(tmp_path: Path, ca
     assert repo.published() == review.new
 
 
+def test_a_reviewed_tree_is_published_as_it_is(tmp_path: Path, call: Caller) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    tree = repo.git("rev-parse", "HEAD:internal")
+    refused = call.publish(repo, target="mirror", tree=tree, **PUBLISH)
+    assert "not approved" in str(refused.error)
+    _approve(repo, call.review(repo, tree=tree).digest)
+    done = call.publish(repo, target="mirror", tree=tree, **PUBLISH)
+    assert (done.published, done.error, done.excluded_paths) == (True, None, ())
+    assert run_git(repo.mirror, "rev-parse", "main^{tree}") == tree
+
+
 @pytest.mark.parametrize("arguments", [{}, {"target": "mirror"}])
 def test_a_remote_cannot_replace_a_gated_target(
     tmp_path: Path, call: Caller, arguments: dict[str, str]

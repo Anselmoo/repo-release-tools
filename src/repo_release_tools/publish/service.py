@@ -60,8 +60,8 @@ class PublishRequest:
         target: Name of the publish target; empty without one.
         settings: Configuration of the target; ``None`` without one.
         extra_exclude: Excludes that add to those of the target.
-        tree: Finished tree to review instead of a snapshot; such a request is not published.
-        commit: Single commit to review instead of a snapshot; not published either.
+        tree: Finished tree to review and publish instead of a snapshot of ``HEAD``.
+        commit: Single commit to review instead of a snapshot; it is not published.
     """
 
     remote: str
@@ -214,7 +214,7 @@ def resolve_request(
         branch: Branch; replaces the one of the target.
         message: Commit message; replaces the one of the target.
         exclude: Globs that add to those of the target.
-        tree: Finished tree to review; a commit brings its own message.
+        tree: Finished tree instead of a snapshot; a commit brings its own message.
         commit: Single commit to review; it brings its own message.
 
     Raises:
@@ -227,7 +227,7 @@ def resolve_request(
     if tree and commit:
         raise PublishReviewError("Review either a tree or a commit, not both.")
     if exclude and (tree or commit):
-        raise PublishReviewError("A finished tree or commit is reviewed whole, without excludes.")
+        raise PublishReviewError("A finished tree or commit is taken whole, without excludes.")
     if message and commit:
         raise PublishReviewError("A commit has a message already.")
     settings = None
@@ -271,7 +271,8 @@ def check_repository(root: Path, request: PublishRequest) -> str | None:
 
     Returns:
         Why uncommitted changes block a publish, or ``None``. A preview only warns about
-        them; :func:`publish` refuses.
+        them; :func:`publish` refuses. That holds for a finished tree as well,
+        because the rules come from the work tree.
 
     Raises:
         PublishReviewError: When the remote is the primary one, or a merge or rebase is in
@@ -300,6 +301,8 @@ def check_repository(root: Path, request: PublishRequest) -> str | None:
 def excluded_paths(root: Path, request: PublishRequest) -> tuple[str, ...]:
     """Return the tracked paths that *request* keeps out of a snapshot, sorted.
 
+    Nothing is kept out of a finished tree.
+
     Args:
         root: Top of the work tree; the patterns are relative to it.
         request: The resolved request.
@@ -308,7 +311,7 @@ def excluded_paths(root: Path, request: PublishRequest) -> tuple[str, ...]:
         PublishReviewError: When git cannot list the tracked files. Without that list an
             exclude would silently match nothing.
     """
-    if not request.exclude and request.include is None:
+    if request.tree or (not request.exclude and request.include is None):
         return ()
     tracked = git.tracked_paths(root)
     if tracked is None:
@@ -384,7 +387,9 @@ def review_request(root: Path, request: PublishRequest) -> Review:
     else:
         if request.tree:
             text = {"message": request.message, "default": settings.message}
-            spec = describe_tree(root, **place, name=request.tree, **text)
+            spec = describe_tree(
+                root, **place, name=request.tree, **text, name_source=request.keeps_history
+            )
         else:
             spec = _build(root, request, push_url)
         published = read_published(root, push_url, request.branch, request.target)
@@ -445,6 +450,21 @@ def authorize(
     return Decision(review, allowed, None, () if allowed else tuple(reasons), approved)
 
 
+def _refuse_unreviewed(request: PublishRequest) -> None:
+    """Refuse to publish a single commit, or a finished tree that nobody has to review.
+
+    Raises:
+        PublishReviewError: With the reason.
+    """
+    if request.commit:
+        raise PublishReviewError("A single commit can only be reviewed here.")
+    if request.tree and not request.gated:
+        raise PublishReviewError(
+            "A finished tree is only published after a review. Name a publish target with "
+            "require_approval = true."
+        )
+
+
 def decide(
     root: Path,
     request: PublishRequest,
@@ -462,9 +482,10 @@ def decide(
 
     Raises:
         MirrorUnreadableError: When the mirror gives no answer.
-        PublishReviewError: When the review fails, or a digest is expected although
-            nothing is reviewed.
+        PublishReviewError: When the review fails, a finished tree goes to a target
+            without a gate, or a digest is expected although nothing is reviewed.
     """
+    _refuse_unreviewed(request)
     if not request.gated:
         if expected_digest:
             raise PublishReviewError(
@@ -504,8 +525,7 @@ def publish(root: Path, request: PublishRequest, decision: Decision | None = Non
         PublishReviewError: When the repository has uncommitted changes, a gated request is
             not allowed, or git fails.
     """
-    if request.tree or request.commit:
-        raise PublishReviewError("A finished tree or commit can only be reviewed here.")
+    _refuse_unreviewed(request)
     dirty = check_repository(root, request)
     if dirty is not None:
         raise PublishReviewError(f"Refusing to publish: {dirty}")

@@ -63,11 +63,12 @@ summary first, followed by the details needed to act on the result.
   With `history = "keep"` the target gets one commit on top of its own history. The
   trailer `Rrt-Source-Commit` names the source commit.
   With `include` only the named paths are published, so a new file stays private.
+  `--tree` publishes a finished tree that was reviewed, without a change.
 - `publish-review` shows what that push would make public and writes a review page.
   `--approve COMMIT` records the approval of a person as a Git note. Targets with
   `require_approval = true` are only published with an approval.
-  `--file PATH` approves single files. `--tree` and `--commit` review what another tool
-  pushes.
+  `--file PATH` approves single files. `--tree` reviews a finished tree, and `--commit`
+  reviews one commit that another tool pushes.
 - `backport-from-target` is the read-only counterpart: it fetches a publish
   target and lists commits present there but not on the primary, along with the
   exact commands to cherry-pick them back manually. It leaves out the commits that
@@ -100,6 +101,7 @@ $ rrt git publish-review mirror --approve HEAD
 $ rrt git publish-review mirror --approve HEAD --file docs/new.md
 $ rrt git publish-review mirror --tree build/mirror --json
 $ rrt git publish-snapshot mirror --dry-run
+$ rrt git publish-snapshot mirror --tree build/mirror --dry-run
 $ rrt git backport-from-target demo
 $ rrt git land feat/parser --restore-generated --dry-run
 $ rrt git catch-up
