@@ -20,6 +20,7 @@ from publish_fixtures import CONFIRM, PublishRepo, isolate, run_git
 
 from repo_release_tools import cli
 from repo_release_tools.commands import _publish_render, publish_review
+from repo_release_tools.config import load_config
 from repo_release_tools.publish import approval, service, snapshot
 from repo_release_tools.publish.models import Finding, PublishReviewError
 from repo_release_tools.sync import github
@@ -1246,3 +1247,91 @@ def test_a_commit_that_git_would_write_with_another_name_is_refused(tmp_path: Pa
     spec = replace(spec, identity="author Bot, <b@example.com>\ncommitter Bot <b@example.com>")
     with pytest.raises(PublishReviewError, match="identity"):
         snapshot.commit_snapshot(repo.root, spec)
+
+
+RULES_FILE = "private/rules.toml"
+RULES = """exclude = ["internal/*"]
+
+[[content_rules]]
+name = "host"
+pattern = 'internal\\.example\\.com'
+"""
+
+
+def _private_repo(tmp_path: Path, rules: str = RULES) -> PublishRepo:
+    """Return a repository whose target takes its file list and rules from a private file."""
+    repo = PublishRepo(tmp_path)
+    config = repo.root / "pyproject.toml"
+    old = 'exclude = ["internal/*"]\n'
+    text = config.read_text(encoding="utf-8")
+    assert old in text
+    text = text.replace(old, f'{GATE}\nrules_file = "{RULES_FILE}"\n')
+    repo.commit({"pyproject.toml": text, RULES_FILE: rules})
+    return repo
+
+
+def test_a_private_rules_file_applies_and_is_not_published(tmp_path: Path, run: Run) -> None:
+    repo = _private_repo(tmp_path)
+    repo.commit({"sub/open.txt": SECRET})
+    data = _review(run, repo)
+    assert [finding["rule"] for finding in data["findings"]] == ["host"]
+    text = run(repo.root, "publish-review", "mirror").out
+    assert "[[exceptions]]" in text
+    assert "publish_targets.mirror.exceptions" not in text
+    assert RULES_FILE in text
+    assert _approve(run, repo)[0] == 0
+    result = _publish(run, repo)
+    assert result.code == 0, result.err
+    assert repo.published() == ["pyproject.toml", "sub/open.txt"]
+
+
+def test_a_changed_private_rule_ends_the_approval(tmp_path: Path, run: Run) -> None:
+    repo = _private_repo(tmp_path)
+    before = _review(run, repo)["digest"]
+    repo.commit({RULES_FILE: RULES.replace("example", "corp")})
+    after = _review(run, repo)
+    request = service.resolve_request(repo.root, target="mirror")
+    assert request.settings is not None
+    assert "corp" in request.settings.content_rules[0].pattern
+    assert after["digest"] != before
+
+
+def test_only_a_committed_rules_file_counts(tmp_path: Path, run: Run) -> None:
+    repo = _private_repo(tmp_path)
+    repo.git("rm", "-q", "--cached", RULES_FILE)
+    result = run(repo.root, "publish-review", "mirror")
+    assert result.code == 1
+    assert "is not tracked by git" in result.err
+    (repo.root / RULES_FILE).unlink()
+    for command in (("publish-review", "mirror"), ("publish-snapshot", "mirror", CONFIRM)):
+        assert run(repo.root, *command).code == 1
+    assert repo.published() == []
+
+
+def test_a_rules_file_behind_a_symlink_is_refused(tmp_path: Path, run: Run) -> None:
+    """The link would stay private, but the file it leads to would be published."""
+    repo = _private_repo(tmp_path)
+    repo.write({"other.toml": RULES})
+    (repo.root / RULES_FILE).unlink()
+    (repo.root / RULES_FILE).symlink_to("../other.toml")
+    repo.commit()
+    result = run(repo.root, "publish-review", "mirror")
+    assert (result.code, "symbolic link" in result.err) == (1, True)
+
+
+def test_a_tree_or_commit_with_the_rules_file_is_refused(tmp_path: Path, run: Run) -> None:
+    repo = _private_repo(tmp_path)
+    for option in ("--tree", "--commit"):
+        result = run(repo.root, "publish-review", "mirror", option, "HEAD")
+        assert (result.code, "would publish the rules file" in result.err) == (1, True)
+    # A commit that does not touch the file makes nothing of it public.
+    repo.commit({"sub/open.txt": "changed\n"})
+    assert run(repo.root, "publish-review", "mirror", "--commit", "HEAD").code == 0
+    tree = repo.git("rev-parse", "HEAD:sub")
+    assert _approve(run, repo, "--tree", tree)[0] == 0
+
+
+def test_other_commands_work_without_the_private_file(tmp_path: Path) -> None:
+    repo = _private_repo(tmp_path)
+    (repo.root / RULES_FILE).unlink()
+    assert load_config(repo.root).publish_targets["mirror"].rules_file == RULES_FILE

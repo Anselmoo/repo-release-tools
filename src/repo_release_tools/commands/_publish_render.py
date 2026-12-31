@@ -110,17 +110,21 @@ def _toml_string(text: str) -> str:
     return f'"{escaped}"'
 
 
-def exception_blocks(target: str, findings: Sequence[Finding]) -> str:
+def exception_blocks(
+    target: str, findings: Sequence[Finding], *, rules_file: str | None = None
+) -> str:
     """Return the TOML that would accept *findings*, one table per distinct finding.
 
-    A path that is not valid UTF-8 cannot be written in TOML and is left out.
+    A path that is not valid UTF-8 cannot be written in TOML and is left out. With a
+    *rules_file* the tables are written for that file, where they stand at the top level.
     """
     key = target if _BARE_KEY_RE.fullmatch(target) else _toml_string(target)
+    table = "exceptions" if rules_file else f"tool.rrt.publish_targets.{key}.exceptions"
     distinct = dict.fromkeys(
         (f.rule, f.path, f.fingerprint) for f in findings if not _SURROGATE_RE.search(f.path)
     )
     return "\n\n".join(
-        f"[[tool.rrt.publish_targets.{key}.exceptions]]\n"
+        f"[[{table}]]\n"
         f"rule = {_toml_string(rule)}\n"
         f"path = {_toml_string(path)}\n"
         f'finding = "{mark}"\n'

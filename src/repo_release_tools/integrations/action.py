@@ -451,6 +451,35 @@ review page shows its difference to the mirror. With `--file` the approval count
 for that difference only. It ends when the file on either side changes. A removed
 file needs no approval, because nothing becomes public with it.
 
+### Keep the rules private
+
+The names in an exclude list or a rule can tell something themselves. Move them to a
+file of their own when `pyproject.toml` is public:
+
+```toml
+[tool.rrt.publish_targets.mirror]
+remote = "https://github.com/acme/mirror"
+require_approval = true
+rules_file = "private/publish-rules.toml"
+```
+
+```toml
+# private/publish-rules.toml
+exclude = ["internal/**"]
+
+[[content_rules]]
+name = "internal-host"
+pattern = "corp\\.example"
+```
+
+The file takes `include`, `exclude`, `content_rules` and `exceptions`. None of them may
+stay in the public table then. rrt never publishes the file, so it needs no exclude.
+Only its path stays visible in the public configuration.
+
+Commit the file in the private repository. A missing, untracked or broken file stops
+the publish. A changed file ends the approval of the whole result. Other commands do
+not read the file, so they also work in a clone of the mirror.
+
 ## Examples
 
 ### Approve in a terminal
@@ -687,7 +716,7 @@ What the platforms need:
 What becomes public by the way:
 
 - The configuration with its rules is part of the snapshot unless you exclude
-  its file.
+  its file or use `rules_file`.
 - The review page quotes findings. Artifacts of a public source repository can
   be downloaded by everyone. The Action deletes the page after 7 days.
 

@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Added
+- **publish**: keep the file list and search rules in a private rules_file
 - **publish**: publish a finished tree that was reviewed with publish-snapshot --tree
 - **publish**: ask for approval of every changed file with require_approval_for_changes
 

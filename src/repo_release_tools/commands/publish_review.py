@@ -269,9 +269,11 @@ def _print_text(
         return
     printer.action("Approve it after reading the page:")
     printer.list_item(opts.command("publish-review", "--approve", review.spec.commit))
-    blocks = exception_blocks(request.target, review.findings)
+    rules_file = request.settings.rules_file if request.settings else None
+    blocks = exception_blocks(request.target, review.findings, rules_file=rules_file)
     if blocks:
-        printer.action("Or accept a finding for good in the rrt configuration:")
+        place = visible(rules_file) if rules_file else "the rrt configuration"
+        printer.action(f"Or accept a finding for good in {place}:")
         sys.stdout.write(f"\n{blocks}\n\n")
 
 

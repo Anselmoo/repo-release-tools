@@ -12,17 +12,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from repo_release_tools.config import (
     PublishTarget,
     load_or_autodetect_config,
     load_primary_remote,
+    load_publish_rules,
     load_publish_targets,
 )
 from repo_release_tools.publish.approval import file_approvals, find_approval
 from repo_release_tools.publish.evaluate import evaluate, policy_hash
 from repo_release_tools.publish.models import (
+    COMMIT,
     Approval,
     PublishedState,
     PublishReviewError,
@@ -194,6 +196,49 @@ def _refuse_a_way_around(
             )
 
 
+def _with_private_rules(root: Path, name: str, settings: PublishTarget) -> PublishTarget:
+    """Return *settings* with the content of their ``rules_file``.
+
+    Raises:
+        PublishReviewError: When git does not track the file under exactly this name, or a
+            symbolic link leads to it. In both cases another file than the excluded one
+            holds the rules, and that one could become public.
+        ValueError: When the file cannot be read or is invalid.
+    """
+    if settings.rules_file is None:
+        return settings
+    path = PurePosixPath(settings.rules_file)
+    if path.as_posix() not in (git.tracked_paths(root) or ()):
+        raise PublishReviewError(
+            f"The rules_file {settings.rules_file!r} of target {name!r} is not tracked by git."
+        )
+    if (root / path).resolve() != root.resolve() / path:
+        raise PublishReviewError(
+            f"The rules_file {settings.rules_file!r} of target {name!r} is behind a symbolic link."
+        )
+    return load_publish_rules(root, name, settings)
+
+
+def _refuse_public_rules(
+    settings: PublishTarget, spec: SnapshotSpec, published: PublishedState
+) -> None:
+    """Refuse to publish the ``rules_file`` itself.
+
+    A snapshot leaves it out. A finished tree must not hold it, and a single commit must
+    not add or change it.
+
+    Raises:
+        PublishReviewError: When it would become public.
+    """
+    if settings.rules_file is None:
+        return
+    path = PurePosixPath(settings.rules_file).as_posix()
+    entry = spec.files.get(path)
+    if entry is None or (spec.kind == COMMIT and entry == published.files.get(path)):
+        return
+    raise PublishReviewError(f"This would publish the rules file {path!r}. Leave it out.")
+
+
 def resolve_request(
     root: Path,
     *,
@@ -238,6 +283,7 @@ def resolve_request(
             raise PublishReviewError(
                 f"No publish target named {target!r} in [tool.rrt.publish_targets]."
             )
+        settings = _with_private_rules(root, target, settings)
     else:
         targets = load_publish_targets(root)
     chosen = remote or (settings.remote if settings else "")
@@ -393,6 +439,7 @@ def review_request(root: Path, request: PublishRequest) -> Review:
         else:
             spec = _build(root, request, push_url)
         published = read_published(root, push_url, request.branch, request.target)
+    _refuse_public_rules(settings, spec, published)
     with BlobReader(root) as read_blob:
         return evaluate(
             read_blob,

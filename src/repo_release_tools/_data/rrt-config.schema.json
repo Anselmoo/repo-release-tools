@@ -375,6 +375,11 @@
             "minLength": 1,
             "description": "Repo-relative path of a custom HTML template for the review page."
           },
+          "rules_file": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Repo-relative path of a private TOML file that holds include, exclude, content_rules and exceptions at its top level, instead of this public table. It must be tracked by git and is never published. Needs require_approval."
+          },
           "content_rules": {
             "type": "array",
             "description": "Search rules for the published lines, paths, commit message and identity. The config is published too, unless it is excluded.",

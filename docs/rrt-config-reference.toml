@@ -386,6 +386,11 @@ require_approval_for_changes = false
 # Repo-relative path of a custom HTML template for the review page.
 review_template = "..."
 
+# Repo-relative path of a private TOML file that holds include, exclude,
+# content_rules and exceptions at its top level, instead of this public table.
+# It must be tracked by git and is never published. Needs require_approval.
+rules_file = "..."
+
 # Search rules for the published lines, paths, commit message and identity.
 # The config is published too, unless it is excluded.
 [[tool.rrt.publish_targets.example.content_rules]]
