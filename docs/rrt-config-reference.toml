@@ -379,6 +379,10 @@ remote = "..."
 # has approved them.
 require_approval = false
 
+# Ask for the approval of every changed file too, also of one without a
+# finding. Needs require_approval. A removed file needs none.
+require_approval_for_changes = false
+
 # Repo-relative path of a custom HTML template for the review page.
 review_template = "..."
 

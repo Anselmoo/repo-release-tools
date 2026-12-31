@@ -414,6 +414,11 @@ def _print_review(review: Review, stream: IO[str]) -> None:
     )
     paths = (
         ("New files", [change.path for change in review.new]),
+        *(
+            [("Changed files", [change.path for change in review.changes_to_approve])]
+            if review.approve_changes
+            else []
+        ),
         ("Not checked", review.unchecked),
     )
     for title, names in paths:

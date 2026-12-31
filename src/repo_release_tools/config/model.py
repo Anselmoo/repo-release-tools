@@ -533,6 +533,8 @@ class PublishTarget:
         history: ``replace`` force-pushes a single commit, ``keep`` adds one commit to
             the mirror and names the source commit in it.
         require_approval: Whether a person has to approve what becomes public.
+        require_approval_for_changes: Whether that includes every changed file, also one
+            without a finding.
         approval_sources: Accepted sources, see :data:`VALID_APPROVAL_SOURCES`.
         approval_environment: GitHub environment whose approval counts.
         review_template: Repo-relative path of a custom review page.
@@ -552,6 +554,7 @@ class PublishTarget:
     exceptions: tuple[ContentException, ...] = ()
     include: tuple[str, ...] | None = None
     history: str = "replace"
+    require_approval_for_changes: bool = False
 
     def validate(self) -> None:
         """Validate publish target configuration."""
@@ -562,6 +565,8 @@ class PublishTarget:
         if self.history not in VALID_PUBLISH_HISTORIES:
             allowed = ", ".join(VALID_PUBLISH_HISTORIES)
             raise ValueError(f"unknown history {self.history!r} (allowed: {allowed})")
+        if self.require_approval_for_changes and not self.require_approval:
+            raise ValueError("require_approval_for_changes needs require_approval = true")
         self._validate_include()
         self._validate_sources()
         self._validate_rules()

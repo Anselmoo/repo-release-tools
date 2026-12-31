@@ -1631,6 +1631,12 @@ def _publish_target_fields(where: str, history: object) -> list[FieldSpec]:
             default=False,
             error=f"{where}.require_approval must be true or false",
         ),
+        FieldSpec(
+            "require_approval_for_changes",
+            bool,
+            default=False,
+            error=f"{where}.require_approval_for_changes must be true or false",
+        ),
         _str_list_field(
             "approval_sources",
             f"{where}.approval_sources must be a list of non-empty strings",
@@ -1713,6 +1719,7 @@ def _load_publish_target(name: str, raw_entry: object) -> PublishTarget:
         message=cast("str", fields["message"]),
         exclude=tuple(cast("list[str]", fields["exclude"])),
         require_approval=cast("bool", fields["require_approval"]),
+        require_approval_for_changes=cast("bool", fields["require_approval_for_changes"]),
         approval_sources=tuple(cast("list[str]", fields["approval_sources"])),
         approval_environment=cast("str", fields["approval_environment"]),
         review_template=cast("str | None", fields["review_template"]),

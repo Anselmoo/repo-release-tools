@@ -66,6 +66,7 @@ def print_review(printer: Printer, review: Review, *, stream: IO[str] | None = N
     )
     groups = (
         ("New files", [change.path for change in review.new]),
+        ("Changed files", [change.path for change in review.changes_to_approve]),
         ("Not checked", review.unchecked),
         ("Findings", [f"{f.rule}: {_place(f)} [{f.fingerprint}]" for f in review.findings]),
         ("Excepted findings", [f"{f.rule}: {_place(f)} ({f.reason})" for f in review.excepted]),

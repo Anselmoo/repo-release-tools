@@ -238,3 +238,13 @@ def test_include_and_history_are_read() -> None:
 def test_a_wrong_include_or_history_is_refused(entry: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         _load(**entry)
+
+
+def test_approval_for_changes_is_read_and_needs_the_gate() -> None:
+    assert _load(require_approval=True).require_approval_for_changes is False
+    target = _load(require_approval=True, require_approval_for_changes=True)
+    assert target.require_approval_for_changes is True
+    with pytest.raises(ValueError, match="demo.*needs require_approval = true"):
+        _load(require_approval_for_changes=True)
+    with pytest.raises(ValueError, match="require_approval_for_changes must be true or false"):
+        _load(require_approval=True, require_approval_for_changes="yes")

@@ -59,8 +59,9 @@ def fingerprint(rule: str, text: str) -> str:
 def policy_hash(target: PublishTarget, *, extra_exclude: Iterable[str] = ()) -> str:
     """Return the hash of the settings an approval depends on.
 
-    Covers rules, exceptions, approval sources, environment, history, includes and
-    excludes. Their order has no meaning and does not change the hash.
+    Covers rules, exceptions, approval sources, environment, history, includes, excludes
+    and whether changes need an approval. Their order has no meaning and does not change
+    the hash. The last one counts only when it is on, so older approvals stay valid.
 
     Args:
         target: The publish target.
@@ -75,6 +76,7 @@ def policy_hash(target: PublishTarget, *, extra_exclude: Iterable[str] = ()) -> 
             "exclude": sorted({*target.exclude, *extra_exclude}),
             "include": None if target.include is None else sorted(set(target.include)),
             "history": target.history,
+            **({"changes": True} if target.require_approval_for_changes else {}),
         }
     )
 
@@ -233,6 +235,8 @@ def _pending(
     published: PublishedState,
     undecided: Iterable[str],
     findings: Iterable[Finding],
+    *,
+    approve_changes: bool,
 ) -> dict[str, str]:
     """Return the digest of everything a person has to decide on, by path.
 
@@ -241,7 +245,7 @@ def _pending(
 
     The review of a commit shows a changed file only as the difference to the parent. Its
     digest holds the parent's version too, so that approval never counts where the whole file
-    would become public.
+    would become public. With *approve_changes* the same holds for the version on the mirror.
     """
     marks: dict[str, list[tuple[str, str, str]]] = {path: [] for path in undecided}
     for finding in findings:
@@ -253,7 +257,7 @@ def _pending(
         IDENTITY_PATH: ("", spec.identity),
     }
     mirror = [spec.target, normalize_remote_url(spec.remote_url), spec.branch]
-    parent = published.files if spec.kind == COMMIT else {}
+    parent = published.files if approve_changes or spec.kind == COMMIT else {}
     shown = {path: ["changed from", *astuple(entry)] for path, entry in parent.items()}
     return {
         path: _hash(
@@ -272,6 +276,7 @@ def evaluate(
     rules: Sequence[ContentRule],
     exceptions: Sequence[ContentException],
     policy_hash: str,
+    approve_changes: bool = False,
 ) -> Review:
     """Compare a snapshot with the mirror and apply the content rules.
 
@@ -282,6 +287,7 @@ def evaluate(
         rules: Content rules of the target.
         exceptions: Accepted findings of the target.
         policy_hash: Result of :func:`policy_hash`; it becomes part of the digest.
+        approve_changes: Whether every changed file needs a decision.
 
     Raises:
         PublishReviewError: When a rule is invalid or the reader cannot read a blob.
@@ -308,6 +314,7 @@ def evaluate(
             unchecked.append(path)
         (new if old is None else changed).append(FileChange(path, diff))
     open_findings = tuple(f for f in findings if f.reason is None)
+    undecided = [change.path for change in (*new, *(changed if approve_changes else ()))]
     return Review(
         spec=spec,
         published=published,
@@ -319,6 +326,11 @@ def evaluate(
         excepted=tuple(f for f in findings if f.reason is not None),
         digest=_digest(spec, published, open_findings, policy_hash),
         pending=_pending(
-            spec, published, [*(change.path for change in new), *unchecked], open_findings
+            spec,
+            published,
+            [*undecided, *unchecked],
+            open_findings,
+            approve_changes=approve_changes,
         ),
+        approve_changes=approve_changes,
     )

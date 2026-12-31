@@ -1023,6 +1023,31 @@ def test_file_approval_needs_an_open_file_and_a_note(tmp_path: Path, run: Run) -
     assert _review(run, repo)["approved_files"] == []
 
 
+def test_a_changed_file_waits_for_an_approval_when_the_target_asks_for_it(
+    tmp_path: Path, run: Run
+) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE + "\nrequire_approval_for_changes = true")
+    _published_once(run, repo)
+    repo.commit({"sub/open.txt": "changed\n"})
+    page = tmp_path / "page.html"
+    review = _review(run, repo, "--output", str(page))
+    assert (review["needs_approval"], review["approved"]) == (True, False)
+    assert review["open_files"] == ["sub/open.txt"]
+    assert "Changed files (1)" in page.read_text().partition("<h2>")[2]
+    refused = _publish(run, repo)
+    assert refused.code == 1
+    assert "Changed files (1)" in refused.out
+    assert "sub/open.txt" in refused.out
+
+    code, shown = _approve(run, repo, "--file", "sub/open.txt")
+    assert code == 0
+    assert "Changed files (1)" in shown
+    # The approval outlives a commit that leaves the file alone.
+    repo.commit({"internal/plain.txt": "other\n"})
+    assert _publish(run, repo).code == 0
+    assert run_git(repo.mirror, "show", "main:sub/open.txt") == "changed"
+
+
 # --- a finished tree or a single commit ----------------------------------------
 
 

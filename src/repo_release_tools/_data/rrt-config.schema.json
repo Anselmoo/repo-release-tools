@@ -342,6 +342,11 @@
             "default": false,
             "description": "Refuse to publish new files, findings and unchecked content until a person has approved them."
           },
+          "require_approval_for_changes": {
+            "type": "boolean",
+            "default": false,
+            "description": "Ask for the approval of every changed file too, also of one without a finding. Needs require_approval. A removed file needs none."
+          },
           "approval_sources": {
             "type": "array",
             "items": {

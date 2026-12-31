@@ -396,6 +396,7 @@ def review_request(root: Path, request: PublishRequest) -> Review:
             rules=settings.content_rules,
             exceptions=settings.exceptions,
             policy_hash=policy_hash(settings, extra_exclude=request.extra_exclude),
+            approve_changes=settings.require_approval_for_changes,
         )
 
 

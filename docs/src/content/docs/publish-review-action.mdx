@@ -11,7 +11,8 @@ make public, before `publish-snapshot` pushes it.
 
 A publish target with `require_approval = true` has a gate. New files, matches
 of a content rule and files no rule could read need the approval of a person.
-Changes to files that are public already pass without one.
+Changes to files that are public already pass without one, unless the target sets
+`require_approval_for_changes = true`.
 
 This Action compares the snapshot with the mirror and uploads a review page.
 It passes a digest to the publish job. The publish is refused when the result
@@ -49,6 +50,18 @@ finding. Paste it into the configuration to accept that finding for good.
 Once one target has the gate, `--remote` without a target is refused in this
 repository. So is a target without a gate that goes to the same mirror, whatever
 its branch. Give that target the gate as well.
+
+### Approve every change
+
+```toml
+require_approval = true
+require_approval_for_changes = true
+```
+
+Every changed file then waits for an approval as well, also without a finding. The
+review page shows its difference to the mirror. With `--file` the approval counts
+for that difference only. It ends when the file on either side changes. A removed
+file needs no approval, because nothing becomes public with it.
 
 ## Examples
 

@@ -145,15 +145,19 @@ def _path_items(paths: Iterable[str], approved: Mapping[str, str]) -> list[str]:
 def _decisions_html(review: Review, approved: Mapping[str, str]) -> str:
     """Return everything a person has to decide, and every exception to it."""
     diffs = {change.path: change.diff for change in (*review.new, *review.changed)}
-    new = [
-        f"<li><details{'' if change.path in approved else ' open'}><summary>"
-        f"<code>{_text(change.path)}</code>{_approved_note(change.path, approved)}</summary>"
-        f"{_diff_html(change)}</details></li>"
-        for change in review.new
-    ]
+    new, changed = (
+        [
+            f"<li><details{'' if change.path in approved else ' open'}><summary>"
+            f"<code>{_text(change.path)}</code>{_approved_note(change.path, approved)}</summary>"
+            f"{_diff_html(change)}</details></li>"
+            for change in changes
+        ]
+        for changes in (review.new, review.changes_to_approve)
+    )
     sections = (
         _section("Findings", [_finding_html(f, diffs.get(f.path)) for f in review.findings]),
         _section("New files", new),
+        _section("Changed files", changed),
         _section("Not checked", _path_items(review.unchecked, approved)),
         _section(
             "Excepted findings", [_finding_html(f, diffs.get(f.path)) for f in review.excepted]
@@ -169,9 +173,9 @@ def _top_folder(path: str) -> str:
 
 
 def _changes_html(review: Review) -> str:
-    """Return changed and removed files, grouped by their top folder."""
+    """Return changed files that need no decision and removed ones, by their top folder."""
     groups: dict[str, list[str]] = {}
-    for change in review.changed:
+    for change in () if review.approve_changes else review.changed:
         groups.setdefault(_top_folder(change.path), []).append(
             f"<li><details><summary><code>{_text(change.path)}</code></summary>"
             f"{_diff_html(change)}</details></li>"

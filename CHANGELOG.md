@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Added
+- **publish**: ask for approval of every changed file with require_approval_for_changes
+
 ## [2.2.0] - 2026-12-30
 ### Added
 - **publish**: add `include` to a publish target, so that a new file stays private until it is named
