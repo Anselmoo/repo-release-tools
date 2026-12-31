@@ -1335,3 +1335,10 @@ def test_other_commands_work_without_the_private_file(tmp_path: Path) -> None:
     repo = _private_repo(tmp_path)
     (repo.root / RULES_FILE).unlink()
     assert load_config(repo.root).publish_targets["mirror"].rules_file == RULES_FILE
+
+
+def test_the_approval_of_a_commit_offers_no_publish(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    repo.commit({"sub/new.txt": "new\n"})
+    code, out = _approve(run, repo, "--commit", "HEAD")[:2]
+    assert (code, "Share the approval" in out, "publish-snapshot" in out) == (0, True, False)
