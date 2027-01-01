@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 MESSAGE_PATH = "<message>"
 IDENTITY_PATH = "<identity>"
+TREE_PATH = "<tree>"
 
 SOURCE_TRAILER = "Rrt-Source-Commit"
 """Trailer of a snapshot commit that names the commit it was taken from."""
@@ -138,7 +139,8 @@ class Review:
         digest: Hash that an approval is bound to.
         pending: Path to digest for everything that needs a decision. Unlike *digest*, the
             digest of a path stays the same while its content, its findings and the mirror
-            do. Includes :data:`MESSAGE_PATH` and :data:`IDENTITY_PATH` with a finding.
+            do. Includes :data:`MESSAGE_PATH` and :data:`IDENTITY_PATH` with a finding,
+            and :data:`TREE_PATH` for a finished tree as a whole.
         approve_changes: Whether every changed file needs a decision, also without a finding.
     """
 
@@ -162,7 +164,13 @@ class Review:
     @property
     def needs_approval(self) -> bool:
         """Whether a person has to decide before this snapshot may be published."""
-        return bool(self.new or self.changes_to_approve or self.unchecked or self.findings)
+        return bool(
+            self.new
+            or self.changes_to_approve
+            or self.unchecked
+            or self.findings
+            or TREE_PATH in self.pending
+        )
 
 
 @dataclass(frozen=True)
@@ -192,7 +200,7 @@ class FileApproval:
 
     Attributes:
         digest: Digest of the file from :attr:`Review.pending`.
-        path: File path, :data:`MESSAGE_PATH` or :data:`IDENTITY_PATH`.
+        path: File path, :data:`MESSAGE_PATH`, :data:`IDENTITY_PATH` or :data:`TREE_PATH`.
         target: Publish target name.
         approver: Who approved.
         at: ISO 8601 time.

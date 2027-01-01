@@ -392,7 +392,7 @@ def register_publish_review(git_sub: argparse._SubParsersAction[argparse.Argumen
         default=None,
         metavar="PATH",
         help="With --approve: approve only this file, until its content changes. Repeatable. "
-        "Also takes <message> and <identity>.",
+        "Also takes <message>, <identity> and <tree>.",
     )
     mode = parser.add_mutually_exclusive_group()
     add_json_flag(mode)

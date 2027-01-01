@@ -194,7 +194,7 @@ for a person to look at.
 | `rrt_bump` | versioning | Semver bump — preview or apply; `base` picks the pre-release core like `rrt bump --base`; `scheme` names the version grammar like `rrt bump --scheme` |
 | `rrt_branch_new` | git | Create conventionally-named branch |
 | `rrt_init_run` | init, config | Run `rrt init` with selected target |
-| `rrt_publish_snapshot` | git, publishing | Force-push a single-commit snapshot of tracked content to a secondary remote; `target` names a configured publish target; `exclude` drops specific glob patterns from the snapshot |
+| `rrt_publish_snapshot` | git, publishing | Force-push a single-commit snapshot of tracked content to a secondary remote; `target` names a configured publish target; `exclude` drops specific glob patterns from the snapshot; `tree` publishes a reviewed finished tree instead |
 | `rrt_git_land` | git, branching | Fast-forward `onto`, remove the branch's worktree and delete the branch in one call; local only, never pushes |
 | `rrt_git_catch_up` | git, branching | Merge the default branch into this branch and regenerate rrt-owned files in the merge commit; refuses conflicts rrt cannot resolve, aborting with the worktree as before; local only, never pushes |
 | `rrt_gate_run` | ci, checks | Run `[[tool.rrt.gates]]` lines; returns `exit`, `expected_exit` and `ok` per line |

@@ -5,6 +5,12 @@
 - **publish**: publish a finished tree that was reviewed with publish-snapshot --tree
 - **publish**: ask for approval of every changed file with require_approval_for_changes
 
+### Changed
+- **publish**: a finished tree always needs an approval, because its message and identity are new, and approvals of `--tree` reviews recorded by 2.2 may no longer count
+
+### Fixed
+- **publish**: close ways past the review of a finished tree and the rules file
+
 ## [2.2.0] - 2026-12-30
 ### Added
 - **publish**: add `include` to a publish target, so that a new file stays private until it is named

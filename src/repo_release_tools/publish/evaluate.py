@@ -21,6 +21,7 @@ from repo_release_tools.publish.models import (
     COMMIT,
     IDENTITY_PATH,
     MESSAGE_PATH,
+    TREE_PATH,
     FileChange,
     Finding,
     PublishedState,
@@ -255,6 +256,7 @@ def _pending(
         **{path: astuple(entry) for path, entry in spec.files.items()},
         MESSAGE_PATH: ("", spec.message),
         IDENTITY_PATH: ("", spec.identity),
+        TREE_PATH: (spec.tree, spec.message, spec.identity),
     }
     mirror = [spec.target, normalize_remote_url(spec.remote_url), spec.branch]
     parent = published.files if approve_changes or spec.kind == COMMIT else {}
@@ -277,6 +279,7 @@ def evaluate(
     exceptions: Sequence[ContentException],
     policy_hash: str,
     approve_changes: bool = False,
+    approve_tree: bool = False,
 ) -> Review:
     """Compare a snapshot with the mirror and apply the content rules.
 
@@ -288,10 +291,15 @@ def evaluate(
         exceptions: Accepted findings of the target.
         policy_hash: Result of :func:`policy_hash`; it becomes part of the digest.
         approve_changes: Whether every changed file needs a decision.
+        approve_tree: Whether the tree, its message and its identity need one as a whole.
 
     Raises:
-        PublishReviewError: When a rule is invalid or the reader cannot read a blob.
+        PublishReviewError: When a rule is invalid, a file has the name of a special entry,
+            or the reader cannot read a blob.
     """
+    for name in (MESSAGE_PATH, IDENTITY_PATH, TREE_PATH):
+        if name in spec.files:
+            raise PublishReviewError(f"The file name {name!r} is reserved for the review.")
     scanner = _Scanner(rules, exceptions)
     findings = [
         *scanner.scan(MESSAGE_PATH, enumerate(_lines(spec.message), 1)),
@@ -328,7 +336,7 @@ def evaluate(
         pending=_pending(
             spec,
             published,
-            [*undecided, *unchecked],
+            [*undecided, *unchecked, *([TREE_PATH] if approve_tree else [])],
             open_findings,
             approve_changes=approve_changes,
         ),

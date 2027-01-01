@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from repo_release_tools.commands._common import describe_config_load_error
-from repo_release_tools.publish.models import Finding, PublishReviewError, Review
+from repo_release_tools.publish.models import TREE_PATH, Finding, PublishReviewError, Review
 from repo_release_tools.publish.service import Decision, PublishRequest
 from repo_release_tools.publish.text import visible
 from repo_release_tools.ui import DryRunPrinter, VerbosePrinter
@@ -94,6 +94,9 @@ def print_decision(
         printer.line("This target requires no approval", stream=stream)
     else:
         printer.warn("Not approved", stream=stream)
+        if TREE_PATH in decision.open_files:
+            text = f"A finished tree always needs an approval, as {TREE_PATH} with --file"
+            printer.list_item(text, stream=stream)
         if decision.approved_files:
             printer.action(f"Still open ({len(decision.open_files)})", stream=stream)
             for path in decision.open_files:

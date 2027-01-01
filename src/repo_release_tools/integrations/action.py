@@ -473,12 +473,17 @@ pattern = "corp\\.example"
 ```
 
 The file takes `include`, `exclude`, `content_rules` and `exceptions`. None of them may
-stay in the public table then. rrt never publishes the file, so it needs no exclude.
+stay in the public table then. Every target leaves the file out by itself, so it needs
+no exclude. A finished tree that holds the committed version is refused, also under another path.
+An older version is not recognized, so look at new files in a tree.
 Only its path stays visible in the public configuration.
 
 Commit the file in the private repository. A missing, untracked or broken file stops
-the publish. A changed file ends the approval of the whole result. Other commands do
+the publish, also the one of the other targets. A changed file ends the approval of the whole result. Other commands do
 not read the file, so they also work in a clone of the mirror.
+
+The preview, error messages and the review page can show names from the file. Keep the
+logs and artifacts of the review private too.
 
 ## Examples
 
@@ -521,7 +526,8 @@ rrt git publish-snapshot mirror --tree build/mirror \
 
 The mirror gets exactly this tree, without `include` and `exclude`. The message and
 identity come from the reviewed commit, and the history of that commit stays private.
-Another tree needs its own approval. Without `require_approval` the publish is refused.
+A tree always needs an approval, also one without a new file. `<tree>` stands for the
+tree with its message and identity when you approve with `--file`. Without `require_approval` the publish is refused.
 Uncommitted changes block it too, because the rules are read from the checkout.
 
 With `history = "keep"` the message also gets the `Rrt-Source-Commit` trailer. It names

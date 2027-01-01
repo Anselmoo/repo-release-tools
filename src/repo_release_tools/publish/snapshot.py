@@ -395,6 +395,38 @@ def _commit_texts(root: Path, commit: str) -> tuple[str, str]:
     return message.rstrip("\n"), f"{author}\n{committer}"
 
 
+def _refuse_hidden_content(root: Path, tree: str) -> None:
+    """Refuse a *tree* that holds something a list of its files does not show.
+
+    That is an empty folder, whose name would become public, or a path that occurs twice.
+    Neither survives the way through an index, so git writes another tree then.
+
+    Raises:
+        PublishReviewError: When it does, or git cannot read the tree.
+    """
+    with tempfile.TemporaryDirectory(prefix="rrt-publish-") as directory:
+        env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
+        # After read-tree, write-tree would return the remembered id and compare nothing.
+        listed = _git(root, "ls-tree", "-r", "-z", "--full-tree", tree)
+        _git(root, "update-index", "-z", "--index-info", data=listed, env=env)
+        written = os.fsdecode(_git(root, "write-tree", env=env)).strip()
+    if written != tree:
+        raise PublishReviewError(
+            f"The tree {tree} holds something a review cannot show, such as an empty folder or "
+            "an invalid entry."
+        )
+
+
+def head_blobs(root: Path, paths: Iterable[str]) -> set[str]:
+    """Return the object ids that *paths* have in ``HEAD``; a missing path has none.
+
+    Raises:
+        PublishReviewError: When git fails.
+    """
+    files = _read_tree(root, "HEAD")
+    return {files[path].blob for path in paths if path in files}
+
+
 def describe_tree(
     root: Path,
     *,
@@ -422,7 +454,8 @@ def describe_tree(
         name_source: Whether the message gets a trailer with the source commit.
 
     Raises:
-        PublishReviewError: When *name* is no tree, the tree is empty or git fails.
+        PublishReviewError: When *name* is no tree, the tree is empty or holds something a
+            review cannot show, or git fails.
     """
     root = _top_level(root)
     tree = _object_id(root, name, "tree")
@@ -433,6 +466,7 @@ def describe_tree(
     files = _read_tree(root, tree)
     if not files:
         raise PublishReviewError(f"There is nothing to publish: {name!r} holds no file.")
+    _refuse_hidden_content(root, tree)
     source = _git_line(root, "rev-parse", "--verify", "HEAD^{commit}")
     text = message or text
     return SnapshotSpec(
@@ -521,8 +555,7 @@ def commit_snapshot(root: Path, spec: SnapshotSpec, *, parent: str | None = None
             cannot create or sign the commit.
     """
     finished = spec.kind == TREE
-    identity = _identity(root)
-    if not finished and identity != spec.identity:
+    if not finished and (identity := _identity(root)) != spec.identity:
         raise PublishReviewError(
             f"The commit identity changed since the review:\n{spec.identity}\nis now\n{identity}"
         )
