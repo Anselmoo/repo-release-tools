@@ -1939,7 +1939,7 @@ default_install_hook_types: [pre-commit, commit-msg]
 
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v2.2.0
+    rev: v2.3.0
     hooks:
       - id: rrt-branch-name
       - id: rrt-update-unreleased
@@ -1966,7 +1966,7 @@ default_install_hook_types: [pre-commit, commit-msg]
 
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v2.2.0
+    rev: v2.3.0
     hooks:
       - id: rrt-branch-name
       - id: rrt-commit-subject
@@ -2028,7 +2028,7 @@ clean repository before publishing work:
 ```yaml
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v2.2.0
+    rev: v2.3.0
     hooks:
       - id: rrt-dirty-tree
         stages: [pre-push]
@@ -2072,7 +2072,7 @@ layout changes before they reach the remote:
 ```yaml
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v2.2.0
+    rev: v2.3.0
     hooks:
       - id: rrt-tree-check
         stages: [pre-push]
@@ -2126,7 +2126,7 @@ so the manifest sets `verbose: true`. Without it pre-commit hides the board on s
 ```yaml
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v2.2.0
+    rev: v2.3.0
     hooks:
       - id: rrt-tree-board
 ```
@@ -2145,7 +2145,7 @@ Lefthook prints a command's output by default, so a `run: rrt-hooks tree-board -
 ```yaml
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v2.2.0
+    rev: v2.3.0
     hooks:
       - id: rrt-arch-check
         args: [--check-templates]
@@ -2162,7 +2162,7 @@ Pair it with `pre-push` to prevent publishing stale agent interfaces:
 ```yaml
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v2.2.0
+    rev: v2.3.0
     hooks:
       - id: rrt-drift-check
         stages: [pre-push]
@@ -2501,7 +2501,7 @@ default_install_hook_types: [pre-commit, commit-msg]
 
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v2.2.0
+    rev: v2.3.0
     hooks:
       - id: rrt-branch-name
       - id: rrt-update-unreleased

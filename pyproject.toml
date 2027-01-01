@@ -1,6 +1,6 @@
 [project]
 name = "repo-release-tools"
-version = "2.2.0"
+version = "2.3.0"
 description = "Config-driven branch and release helpers for Git repositories"
 readme = "README.md"
 license = "MIT"

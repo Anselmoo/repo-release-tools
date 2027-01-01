@@ -21,7 +21,7 @@ for it when CI has to be the gate, not just the contributor's machine.
   with:
     fetch-depth: 0
 
-- uses: Anselmoo/repo-release-tools@v2.2.0
+- uses: Anselmoo/repo-release-tools@v2.3.0
   with:
     check-branch-name: "true"
     check-commit-subject: "true"
@@ -75,7 +75,7 @@ hooks with CI `changelog-strategy: "unreleased"`.
 ### Default CI setup
 
 ```yaml
-- uses: Anselmoo/repo-release-tools@v2.2.0
+- uses: Anselmoo/repo-release-tools@v2.3.0
   with:
     check-changelog: "true"
     changelog-strategy: "auto"
@@ -84,7 +84,7 @@ hooks with CI `changelog-strategy: "unreleased"`.
 ### Hook-managed `[Unreleased]` workflow
 
 ```yaml
-- uses: Anselmoo/repo-release-tools@v2.2.0
+- uses: Anselmoo/repo-release-tools@v2.3.0
   with:
     check-changelog: "true"
     changelog-strategy: "unreleased"
@@ -93,7 +93,7 @@ hooks with CI `changelog-strategy: "unreleased"`.
 ### Release-time changelog workflow
 
 ```yaml
-- uses: Anselmoo/repo-release-tools@v2.2.0
+- uses: Anselmoo/repo-release-tools@v2.3.0
   with:
     check-changelog: "true"
     changelog-strategy: "release-only"
@@ -116,7 +116,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: Anselmoo/repo-release-tools@v2.2.0
+      - uses: Anselmoo/repo-release-tools@v2.3.0
         id: rrt
         with:
           release-plan: "true"
@@ -345,7 +345,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: Anselmoo/repo-release-tools/actions/publish-snapshot@v2.2.0
+      - uses: Anselmoo/repo-release-tools/actions/publish-snapshot@v2.3.0
         with:
           target: public-preview
           confirm: "true"
@@ -580,7 +580,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: Anselmoo/repo-release-tools/actions/publish-review@v2.2.0
+      - uses: Anselmoo/repo-release-tools/actions/publish-review@v2.3.0
         id: review
         with:
           target: mirror
@@ -600,7 +600,7 @@ jobs:
           git config --global \
             url."https://x-access-token:${MIRROR_TOKEN}@github.com/acme/mirror".insteadOf \
             "https://github.com/acme/mirror"
-      - uses: Anselmoo/repo-release-tools/actions/publish-snapshot@v2.2.0
+      - uses: Anselmoo/repo-release-tools/actions/publish-snapshot@v2.3.0
         with:
           target: mirror
           confirm: "true"
