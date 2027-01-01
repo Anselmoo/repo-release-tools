@@ -19,6 +19,11 @@ inputs:
   confirm:
     description: Set "true" to actually force-push (otherwise a dry-run preview only)
     default: "false"
+  tree:
+    description: >-
+      Finished tree or commit to publish as it is, instead of a snapshot of HEAD. Needs a
+      target with require_approval and the same tree in the publish-review Action.
+    default: ""
   expect-digest:
     description: >-
       Digest from the publish-review Action. The publish is refused when the result is
@@ -47,6 +52,7 @@ runs:
       env:
         TARGET: ${{ inputs.target }}
         CONFIRM: ${{ inputs.confirm }}
+        TREE: ${{ inputs.tree }}
         EXPECT_DIGEST: ${{ inputs.expect-digest }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
@@ -54,6 +60,9 @@ runs:
         options=(--dry-run)
         if [ "$CONFIRM" = "true" ]; then
           options=(--yes-i-know-this-overwrites-remote-history)
+        fi
+        if [ -n "${TREE:-}" ]; then
+          options+=("--tree=$TREE")
         fi
         if [ -n "$EXPECT_DIGEST" ]; then
           options+=(--expect-digest "$EXPECT_DIGEST")

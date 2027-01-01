@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from repo_release_tools.commands._common import describe_config_load_error
-from repo_release_tools.publish.models import Finding, PublishReviewError, Review
+from repo_release_tools.publish.models import TREE_PATH, Finding, PublishReviewError, Review
 from repo_release_tools.publish.service import Decision, PublishRequest
 from repo_release_tools.publish.text import visible
 from repo_release_tools.ui import DryRunPrinter, VerbosePrinter
@@ -66,6 +66,7 @@ def print_review(printer: Printer, review: Review, *, stream: IO[str] | None = N
     )
     groups = (
         ("New files", [change.path for change in review.new]),
+        ("Changed files", [change.path for change in review.changes_to_approve]),
         ("Not checked", review.unchecked),
         ("Findings", [f"{f.rule}: {_place(f)} [{f.fingerprint}]" for f in review.findings]),
         ("Excepted findings", [f"{f.rule}: {_place(f)} ({f.reason})" for f in review.excepted]),
@@ -93,6 +94,9 @@ def print_decision(
         printer.line("This target requires no approval", stream=stream)
     else:
         printer.warn("Not approved", stream=stream)
+        if TREE_PATH in decision.open_files:
+            text = f"A finished tree always needs an approval, as {TREE_PATH} with --file"
+            printer.list_item(text, stream=stream)
         if decision.approved_files:
             printer.action(f"Still open ({len(decision.open_files)})", stream=stream)
             for path in decision.open_files:
@@ -109,17 +113,21 @@ def _toml_string(text: str) -> str:
     return f'"{escaped}"'
 
 
-def exception_blocks(target: str, findings: Sequence[Finding]) -> str:
+def exception_blocks(
+    target: str, findings: Sequence[Finding], *, rules_file: str | None = None
+) -> str:
     """Return the TOML that would accept *findings*, one table per distinct finding.
 
-    A path that is not valid UTF-8 cannot be written in TOML and is left out.
+    A path that is not valid UTF-8 cannot be written in TOML and is left out. With a
+    *rules_file* the tables are written for that file, where they stand at the top level.
     """
     key = target if _BARE_KEY_RE.fullmatch(target) else _toml_string(target)
+    table = "exceptions" if rules_file else f"tool.rrt.publish_targets.{key}.exceptions"
     distinct = dict.fromkeys(
         (f.rule, f.path, f.fingerprint) for f in findings if not _SURROGATE_RE.search(f.path)
     )
     return "\n\n".join(
-        f"[[tool.rrt.publish_targets.{key}.exceptions]]\n"
+        f"[[{table}]]\n"
         f"rule = {_toml_string(rule)}\n"
         f"path = {_toml_string(path)}\n"
         f'finding = "{mark}"\n'

@@ -395,8 +395,48 @@ def _commit_texts(root: Path, commit: str) -> tuple[str, str]:
     return message.rstrip("\n"), f"{author}\n{committer}"
 
 
+def _refuse_hidden_content(root: Path, tree: str) -> None:
+    """Refuse a *tree* that holds something a list of its files does not show.
+
+    That is an empty folder, whose name would become public, or a path that occurs twice.
+    Neither survives the way through an index, so git writes another tree then.
+
+    Raises:
+        PublishReviewError: When it does, or git cannot read the tree.
+    """
+    with tempfile.TemporaryDirectory(prefix="rrt-publish-") as directory:
+        env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
+        # After read-tree, write-tree would return the remembered id and compare nothing.
+        listed = _git(root, "ls-tree", "-r", "-z", "--full-tree", tree)
+        _git(root, "update-index", "-z", "--index-info", data=listed, env=env)
+        written = os.fsdecode(_git(root, "write-tree", env=env)).strip()
+    if written != tree:
+        raise PublishReviewError(
+            f"The tree {tree} holds something a review cannot show, such as an empty folder or "
+            "an invalid entry."
+        )
+
+
+def head_blobs(root: Path, paths: Iterable[str]) -> set[str]:
+    """Return the object ids that *paths* have in ``HEAD``; a missing path has none.
+
+    Raises:
+        PublishReviewError: When git fails.
+    """
+    files = _read_tree(root, "HEAD")
+    return {files[path].blob for path in paths if path in files}
+
+
 def describe_tree(
-    root: Path, *, target: str, push_url: str, branch: str, name: str, message: str, default: str
+    root: Path,
+    *,
+    target: str,
+    push_url: str,
+    branch: str,
+    name: str,
+    message: str,
+    default: str,
+    name_source: bool = False,
 ) -> SnapshotSpec:
     """Return what a push of a finished tree would make public.
 
@@ -411,9 +451,11 @@ def describe_tree(
         name: A tree, or a commit whose message and identity become public with it.
         message: Commit message; empty for the one of the commit.
         default: Message for a tree without a commit.
+        name_source: Whether the message gets a trailer with the source commit.
 
     Raises:
-        PublishReviewError: When *name* is no tree, the tree is empty or git fails.
+        PublishReviewError: When *name* is no tree, the tree is empty or holds something a
+            review cannot show, or git fails.
     """
     root = _top_level(root)
     tree = _object_id(root, name, "tree")
@@ -424,13 +466,16 @@ def describe_tree(
     files = _read_tree(root, tree)
     if not files:
         raise PublishReviewError(f"There is nothing to publish: {name!r} holds no file.")
+    _refuse_hidden_content(root, tree)
+    source = _git_line(root, "rev-parse", "--verify", "HEAD^{commit}")
+    text = message or text
     return SnapshotSpec(
         target=target,
         remote_url=strip_credentials(push_url),
         branch=branch,
-        message=message or text,
+        message=with_source_trailer(root, text, source) if name_source else text,
         identity=identity,
-        commit=_git_line(root, "rev-parse", "--verify", "HEAD^{commit}"),
+        commit=source,
         tree=tree,
         files=files,
         kind=TREE,
@@ -480,11 +525,25 @@ def describe_commit(
     return spec, PublishedState(commit=parent, files=_read_tree(root, parent))
 
 
+def _identity_environment(identity: str) -> dict[str, str]:
+    """Return environment variables that make git commit with the reviewed *identity*."""
+    variables = {}
+    for line in identity.splitlines():
+        role, _, person = line.partition(" ")
+        name, _, email = person.removesuffix(">").rpartition(" <")
+        variables[f"GIT_{role.upper()}_NAME"] = name
+        variables[f"GIT_{role.upper()}_EMAIL"] = email
+    return variables
+
+
 def commit_snapshot(root: Path, spec: SnapshotSpec, *, parent: str | None = None) -> str:
     """Create the snapshot commit and return its id.
 
     No branch points to it; push the id itself. It is signed when ``commit.gpgsign`` is
     set, which ``git commit-tree`` would ignore otherwise.
+
+    A finished tree gets the author and committer that were reviewed with it, because it may
+    come from a commit that somebody else made.
 
     Args:
         root: Directory inside the repository.
@@ -492,11 +551,11 @@ def commit_snapshot(root: Path, spec: SnapshotSpec, *, parent: str | None = None
         parent: Commit it is added to; ``None`` for a commit without history.
 
     Raises:
-        PublishReviewError: When the current identity is not the one in *spec*, or git
+        PublishReviewError: When the commit would not get the identity in *spec*, or git
             cannot create or sign the commit.
     """
-    identity = _identity(root)
-    if identity != spec.identity:
+    finished = spec.kind == TREE
+    if not finished and (identity := _identity(root)) != spec.identity:
         raise PublishReviewError(
             f"The commit identity changed since the review:\n{spec.identity}\nis now\n{identity}"
         )
@@ -505,7 +564,14 @@ def commit_snapshot(root: Path, spec: SnapshotSpec, *, parent: str | None = None
     if parent is not None:
         options += ["-p", parent]
     message = os.fsencode(spec.message.rstrip("\n") + "\n")
-    return os.fsdecode(_git(root, "commit-tree", *options, spec.tree, data=message)).strip()
+    env = _identity_environment(spec.identity) if finished else None
+    commit = os.fsdecode(_git(root, "commit-tree", *options, spec.tree, data=message, env=env))
+    commit = commit.strip()
+    if finished and (written := _commit_texts(root, commit)[1]) != spec.identity:
+        raise PublishReviewError(
+            f"Git writes another identity than the reviewed one:\n{spec.identity}\nis now\n{written}"
+        )
+    return commit
 
 
 def push_snapshot(

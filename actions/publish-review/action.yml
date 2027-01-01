@@ -14,6 +14,9 @@ inputs:
   target:
     description: Named [tool.rrt.publish_targets.<name>] entry to review
     required: true
+  tree:
+    description: Finished tree or commit to review as it is, instead of a snapshot of HEAD
+    default: ""
 
 outputs:
   digest:
@@ -46,12 +49,16 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         TARGET: ${{ inputs.target }}
+        TREE: ${{ inputs.tree }}
       run: |
         set -euo pipefail
         result="$RUNNER_TEMP/rrt-publish-review.json"
         status=0
-        rrt git publish-review --json --output "$RUNNER_TEMP/rrt-publish-review.html" \
-          -- "$TARGET" > "$result" || status=$?
+        options=(--json --output "$RUNNER_TEMP/rrt-publish-review.html")
+        if [ -n "${TREE:-}" ]; then
+          options+=("--tree=$TREE")
+        fi
+        rrt git publish-review "${options[@]}" -- "$TARGET" > "$result" || status=$?
         if [ "$status" -gt 1 ] || [ ! -s "$result" ]; then
           echo "::error::The publish review failed (exit $status)."
           exit "$(( status > 0 ? status : 1 ))"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tomllib
+from fnmatch import fnmatch
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from repo_release_tools.config import (
     ContentException,
     ContentRule,
     PublishTarget,
+    load_publish_rules,
     load_publish_targets,
 )
 from repo_release_tools.config.core import _load_publish_targets
@@ -238,3 +240,106 @@ def test_include_and_history_are_read() -> None:
 def test_a_wrong_include_or_history_is_refused(entry: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         _load(**entry)
+
+
+def test_approval_for_changes_is_read_and_needs_the_gate() -> None:
+    assert _load(require_approval=True).require_approval_for_changes is False
+    target = _load(require_approval=True, require_approval_for_changes=True)
+    assert target.require_approval_for_changes is True
+    with pytest.raises(ValueError, match="demo.*needs require_approval = true"):
+        _load(require_approval_for_changes=True)
+    with pytest.raises(ValueError, match="require_approval_for_changes must be true or false"):
+        _load(require_approval=True, require_approval_for_changes="yes")
+
+
+_GATED = {"require_approval": True, "rules_file": "private/rules.toml"}
+
+
+def test_a_rules_file_is_only_a_path_until_it_is_needed() -> None:
+    """A public clone holds the setting without the file, and other commands work there."""
+    target = _load(**_GATED)
+    assert target.rules_file == "private/rules.toml"
+    assert (target.exclude, target.include, target.content_rules) == ((), None, ())
+    assert _load().rules_file is None
+
+
+@pytest.mark.parametrize(
+    ("entry", "message"),
+    [
+        ({"rules_file": "r.toml"}, "rules_file needs require_approval"),
+        ({**_GATED, "rules_file": ""}, "rules_file must be a non-empty string"),
+        ({**_GATED, "rules_file": "/r.toml"}, "rules_file must be a path inside"),
+        ({**_GATED, "rules_file": "../r.toml"}, "rules_file must be a path inside"),
+        ({**_GATED, "rules_file": "."}, "rules_file must be a path inside"),
+        ({**_GATED, "exclude": []}, "exclude belongs in the rules_file"),
+        ({**_GATED, "include": ["a"]}, "include belongs in the rules_file"),
+        ({**_GATED, "content_rules": [_RULE]}, "content_rules belongs in the rules_file"),
+        ({"rule_file": "r.toml"}, "unknown key"),
+    ],
+)
+def test_a_wrong_rules_file_setting_is_refused(entry: dict[str, object], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _load(**entry)
+
+
+def _with_rules(tmp_path: Path, text: str) -> PublishTarget:
+    (tmp_path / "private").mkdir()
+    (tmp_path / "private" / "rules.toml").write_text(text, encoding="utf-8")
+    return load_publish_rules(tmp_path, "demo", _load(**_GATED))
+
+
+def test_the_rules_file_fills_the_target_and_stays_private_itself(tmp_path: Path) -> None:
+    text = f"""
+include = ["docs/", "private/"]
+exclude = ["docs/internal/*"]
+
+[[content_rules]]
+name = "host"
+pattern = 'internal\\.example\\.com'
+
+[[exceptions]]
+rule = "host"
+path = "docs/example.md"
+finding = "{_FINGERPRINT}"
+reason = "Placeholder"
+"""
+    target = _with_rules(tmp_path, text)
+    assert target.include == ("docs/", "private/")
+    assert target.exclude == ("docs/internal/*", "private/rules.toml")
+    assert target.content_rules == (ContentRule("host", r"internal\.example\.com"),)
+    assert target.exceptions[0].reason == "Placeholder"
+
+
+def test_a_rules_file_name_with_glob_characters_is_excluded_literally(tmp_path: Path) -> None:
+    (tmp_path / "r[1].toml").write_text('exclude = ["a"]\n', encoding="utf-8")
+    loaded = load_publish_rules(
+        tmp_path, "demo", _load(require_approval=True, rules_file="r[1].toml")
+    )
+    assert fnmatch("r[1].toml", loaded.exclude[-1])
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("", "holds none of"),
+        ('excludes = ["a"]\n', "unknown key"),
+        ('exclude = ["a"]\nrequire_approval = false\n', "unknown key"),
+        ("exclude = [\n", "private/rules.toml"),
+        ('exclude = "a"\n', "exclude must be a list"),
+        ("include = []\n", "include must name"),
+        ('[[exceptions]]\nrule = "x"\npath = "a"\nfinding = "0"\nreason = "r"\n', "unknown rule"),
+    ],
+)
+def test_a_wrong_rules_file_is_refused(tmp_path: Path, text: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _with_rules(tmp_path, text)
+
+
+def test_a_missing_rules_file_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r"private/rules\.toml cannot be read"):
+        load_publish_rules(tmp_path, "demo", _load(**_GATED))
+
+
+def test_a_target_without_a_rules_file_is_left_alone(tmp_path: Path) -> None:
+    target = _load(exclude=["a"])
+    assert load_publish_rules(tmp_path, "demo", target) is target

@@ -110,6 +110,28 @@ def test_review_then_publish(tmp_path: Path) -> None:
     assert (code, outputs["needs-approval"]) == (0, "false"), log
 
 
+def test_both_actions_take_a_finished_tree(tmp_path: Path) -> None:
+    repo = PublishRepo(tmp_path, gate=_GATE)
+    tree = repo.git("rev-parse", "HEAD:internal")
+    code, outputs, log = _run_step(tmp_path, repo, "publish-review", TARGET="mirror", TREE=tree)
+    assert code == 0, log
+    env = {
+        "TARGET": "mirror",
+        "CONFIRM": "true",
+        "EXPECT_DIGEST": outputs["digest"],
+        "GITLAB_CI": "true",
+        "CI_COMMIT_SHA": repo.git("rev-parse", "HEAD"),
+        "CI_JOB_MANUAL": "true",
+        "CI_COMMIT_REF_PROTECTED": "true",
+        "GITLAB_USER_LOGIN": "ann",
+    }
+    code, _, log = _run_step(tmp_path, repo, "publish-snapshot", **env)
+    assert (code, repo.published()) == (1, []), log
+    code, _, log = _run_step(tmp_path, repo, "publish-snapshot", TREE=tree, **env)
+    assert code == 0, log
+    assert repo.published() == ["geheim-ä.txt", "plain.txt"]
+
+
 @pytest.mark.parametrize("target", ["nope", "--help", "x$(touch ran)"])
 def test_a_failed_review_fails_the_job(tmp_path: Path, target: str) -> None:
     repo = PublishRepo(tmp_path, gate=_GATE)

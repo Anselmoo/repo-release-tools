@@ -12,17 +12,21 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from glob import escape
+from pathlib import Path, PurePosixPath
 
 from repo_release_tools.config import (
     PublishTarget,
     load_or_autodetect_config,
     load_primary_remote,
+    load_publish_rules,
     load_publish_targets,
 )
 from repo_release_tools.publish.approval import file_approvals, find_approval
 from repo_release_tools.publish.evaluate import evaluate, policy_hash
 from repo_release_tools.publish.models import (
+    COMMIT,
+    TREE,
     Approval,
     PublishedState,
     PublishReviewError,
@@ -36,6 +40,7 @@ from repo_release_tools.publish.snapshot import (
     commits_after_snapshot,
     describe_commit,
     describe_tree,
+    head_blobs,
     push_snapshot,
     push_urls,
     read_published,
@@ -60,8 +65,9 @@ class PublishRequest:
         target: Name of the publish target; empty without one.
         settings: Configuration of the target; ``None`` without one.
         extra_exclude: Excludes that add to those of the target.
-        tree: Finished tree to review instead of a snapshot; such a request is not published.
-        commit: Single commit to review instead of a snapshot; not published either.
+        tree: Finished tree to review and publish instead of a snapshot of ``HEAD``.
+        commit: Single commit to review instead of a snapshot; it is not published.
+        private_files: The ``rules_file`` of every target. None of them is ever published.
     """
 
     remote: str
@@ -72,6 +78,7 @@ class PublishRequest:
     extra_exclude: tuple[str, ...] = ()
     tree: str = ""
     commit: str = ""
+    private_files: tuple[str, ...] = ()
 
     @property
     def gated(self) -> bool:
@@ -81,7 +88,9 @@ class PublishRequest:
     @property
     def exclude(self) -> tuple[str, ...]:
         """All excludes, those of the target first."""
-        return (*(self.settings.exclude if self.settings else ()), *self.extra_exclude)
+        private = map(escape, self.private_files)
+        own = self.settings.exclude if self.settings else ()
+        return tuple(dict.fromkeys((*own, *self.extra_exclude, *private)))
 
     @property
     def include(self) -> tuple[str, ...] | None:
@@ -194,6 +203,47 @@ def _refuse_a_way_around(
             )
 
 
+def _check_rules_file(root: Path, name: str, rules_file: str) -> None:
+    """Refuse a ``rules_file`` whose content another path holds.
+
+    Only the configured path is excluded, so that other file could become public.
+
+    Raises:
+        PublishReviewError: When git does not track the file under exactly this name, or a
+            symbolic link leads to it.
+    """
+    path = PurePosixPath(rules_file)
+    if path.as_posix() not in (git.tracked_paths(root) or ()):
+        raise PublishReviewError(
+            f"The rules_file {rules_file!r} of target {name!r} is not tracked by git."
+        )
+    if (root / path).resolve() != root.resolve() / path:
+        raise PublishReviewError(
+            f"The rules_file {rules_file!r} of target {name!r} is behind a symbolic link."
+        )
+
+
+def _refuse_public_rules(
+    root: Path, request: PublishRequest, spec: SnapshotSpec, published: PublishedState
+) -> None:
+    """Refuse to publish a ``rules_file``, also under another path.
+
+    A snapshot leaves it out. A finished tree must not hold it, and a single commit must
+    not add or change it.
+
+    Raises:
+        PublishReviewError: When it would become public.
+    """
+    if not request.private_files:
+        return
+    blobs = head_blobs(root, request.private_files)
+    for path, entry in spec.files.items():
+        if spec.kind == COMMIT and entry == published.files.get(path):
+            continue
+        if path in request.private_files or entry.blob in blobs:
+            raise PublishReviewError(f"This would publish the rules file {path!r}. Leave it out.")
+
+
 def resolve_request(
     root: Path,
     *,
@@ -214,7 +264,7 @@ def resolve_request(
         branch: Branch; replaces the one of the target.
         message: Commit message; replaces the one of the target.
         exclude: Globs that add to those of the target.
-        tree: Finished tree to review; a commit brings its own message.
+        tree: Finished tree instead of a snapshot; a commit brings its own message.
         commit: Single commit to review; it brings its own message.
 
     Raises:
@@ -224,10 +274,12 @@ def resolve_request(
         ValueError: When the configuration cannot be loaded. Whether it asks for an
             approval is unknown then, so this also stops a publish without a target.
     """
+    if "" in (tree, commit):
+        raise PublishReviewError("The name of the tree or commit is empty.")
     if tree and commit:
         raise PublishReviewError("Review either a tree or a commit, not both.")
     if exclude and (tree or commit):
-        raise PublishReviewError("A finished tree or commit is reviewed whole, without excludes.")
+        raise PublishReviewError("A finished tree or commit is taken whole, without excludes.")
     if message and commit:
         raise PublishReviewError("A commit has a message already.")
     settings = None
@@ -238,6 +290,10 @@ def resolve_request(
             raise PublishReviewError(
                 f"No publish target named {target!r} in [tool.rrt.publish_targets]."
             )
+        for name, entry in targets.items():
+            if entry.rules_file is not None:
+                _check_rules_file(root, name, entry.rules_file)
+        settings = load_publish_rules(root, target, settings)
     else:
         targets = load_publish_targets(root)
     chosen = remote or (settings.remote if settings else "")
@@ -252,6 +308,11 @@ def resolve_request(
         extra_exclude=tuple(exclude),
         tree=tree or "",
         commit=commit or "",
+        private_files=tuple(
+            PurePosixPath(entry.rules_file).as_posix()
+            for entry in targets.values()
+            if entry.rules_file is not None
+        ),
     )
     if not request.gated:
         _refuse_a_way_around(root, request, remote, targets)
@@ -271,7 +332,8 @@ def check_repository(root: Path, request: PublishRequest) -> str | None:
 
     Returns:
         Why uncommitted changes block a publish, or ``None``. A preview only warns about
-        them; :func:`publish` refuses.
+        them; :func:`publish` refuses. That holds for a finished tree as well,
+        because the rules come from the work tree.
 
     Raises:
         PublishReviewError: When the remote is the primary one, or a merge or rebase is in
@@ -300,6 +362,8 @@ def check_repository(root: Path, request: PublishRequest) -> str | None:
 def excluded_paths(root: Path, request: PublishRequest) -> tuple[str, ...]:
     """Return the tracked paths that *request* keeps out of a snapshot, sorted.
 
+    Nothing is kept out of a finished tree.
+
     Args:
         root: Top of the work tree; the patterns are relative to it.
         request: The resolved request.
@@ -308,7 +372,7 @@ def excluded_paths(root: Path, request: PublishRequest) -> tuple[str, ...]:
         PublishReviewError: When git cannot list the tracked files. Without that list an
             exclude would silently match nothing.
     """
-    if not request.exclude and request.include is None:
+    if request.tree or (not request.exclude and request.include is None):
         return ()
     tracked = git.tracked_paths(root)
     if tracked is None:
@@ -384,10 +448,15 @@ def review_request(root: Path, request: PublishRequest) -> Review:
     else:
         if request.tree:
             text = {"message": request.message, "default": settings.message}
-            spec = describe_tree(root, **place, name=request.tree, **text)
+            spec = describe_tree(
+                root, **place, name=request.tree, **text, name_source=request.keeps_history
+            )
         else:
             spec = _build(root, request, push_url)
         published = read_published(root, push_url, request.branch, request.target)
+    _refuse_public_rules(root, request, spec, published)
+    # A mirror that keeps its history gets no commit when it holds the files already.
+    nothing_to_push = request.keeps_history and spec.files == published.files
     with BlobReader(root) as read_blob:
         return evaluate(
             read_blob,
@@ -395,7 +464,9 @@ def review_request(root: Path, request: PublishRequest) -> Review:
             published,
             rules=settings.content_rules,
             exceptions=settings.exceptions,
-            policy_hash=policy_hash(settings, extra_exclude=request.extra_exclude),
+            policy_hash=policy_hash(settings, extra_exclude=request.exclude),
+            approve_changes=settings.require_approval_for_changes,
+            approve_tree=spec.kind == TREE and not nothing_to_push,
         )
 
 
@@ -444,6 +515,21 @@ def authorize(
     return Decision(review, allowed, None, () if allowed else tuple(reasons), approved)
 
 
+def _refuse_unreviewed(request: PublishRequest) -> None:
+    """Refuse to publish a single commit, or a finished tree that nobody has to review.
+
+    Raises:
+        PublishReviewError: With the reason.
+    """
+    if request.commit:
+        raise PublishReviewError("A single commit can only be reviewed here.")
+    if request.tree and not request.gated:
+        raise PublishReviewError(
+            "A finished tree is only published after a review. Name a publish target with "
+            "require_approval = true."
+        )
+
+
 def decide(
     root: Path,
     request: PublishRequest,
@@ -461,9 +547,10 @@ def decide(
 
     Raises:
         MirrorUnreadableError: When the mirror gives no answer.
-        PublishReviewError: When the review fails, or a digest is expected although
-            nothing is reviewed.
+        PublishReviewError: When the review fails, a finished tree goes to a target
+            without a gate, or a digest is expected although nothing is reviewed.
     """
+    _refuse_unreviewed(request)
     if not request.gated:
         if expected_digest:
             raise PublishReviewError(
@@ -503,8 +590,7 @@ def publish(root: Path, request: PublishRequest, decision: Decision | None = Non
         PublishReviewError: When the repository has uncommitted changes, a gated request is
             not allowed, or git fails.
     """
-    if request.tree or request.commit:
-        raise PublishReviewError("A finished tree or commit can only be reviewed here.")
+    _refuse_unreviewed(request)
     dirty = check_repository(root, request)
     if dirty is not None:
         raise PublishReviewError(f"Refusing to publish: {dirty}")

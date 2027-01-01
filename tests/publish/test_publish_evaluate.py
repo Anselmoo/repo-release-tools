@@ -73,6 +73,7 @@ def _review(
     rules: tuple[ContentRule, ...] = (HOST,),
     exceptions: tuple[ContentException, ...] = (),
     policy: str = "policy",
+    approve_changes: bool = False,
     **changes: str,
 ) -> Review:
     store = Store()
@@ -82,7 +83,15 @@ def _review(
         else PublishedState(commit="p" * 40, files=store.tree(published))
     )
     spec = _spec(store.tree(files), **changes)
-    return evaluate(store, spec, state, rules=rules, exceptions=exceptions, policy_hash=policy)
+    return evaluate(
+        store,
+        spec,
+        state,
+        rules=rules,
+        exceptions=exceptions,
+        policy_hash=policy,
+        approve_changes=approve_changes,
+    )
 
 
 SUBMODULE = TreeEntry("160000", "1" * 40)
@@ -493,3 +502,38 @@ def test_a_finding_in_the_file_name_hides_none_inside_the_file() -> None:
         ("internal.example.zip", 0),
         ("internal.example.zip!/cfg.txt", 1),
     ]
+
+
+def test_changed_files_need_an_approval_when_the_target_asks_for_it() -> None:
+    files: dict[str, bytes | str | TreeEntry] = {"a.txt": "new", "same.txt": "same"}
+    published: dict[str, bytes | str | TreeEntry] = {
+        "a.txt": "old",
+        "same.txt": "same",
+        "gone.txt": "x",
+    }
+    assert not _review(files, published).needs_approval
+    review = _review(files, published, approve_changes=True)
+    assert review.needs_approval
+    assert list(review.pending) == ["a.txt"]
+    # Removing a file makes nothing public.
+    assert not _review({"same.txt": "same"}, published, approve_changes=True).needs_approval
+
+
+def test_the_approval_of_a_change_ends_when_the_published_version_moves() -> None:
+    """A person saw only the difference to one published version."""
+    seen = _review({"a": "new"}, {"a": "old"}, approve_changes=True).pending["a"]
+    assert _review({"a": "new"}, {"a": "old"}, approve_changes=True, commit="d" * 40).pending == {
+        "a": seen
+    }
+    assert _review({"a": "new"}, {"a": "other"}, approve_changes=True).pending["a"] != seen
+    assert _review({"a": "new"}, {}, approve_changes=True).pending["a"] != seen
+
+
+def test_the_policy_hash_changes_only_when_changes_need_an_approval() -> None:
+    """Approvals recorded before the option existed stay valid without it."""
+    target = PublishTarget("public", require_approval=True)
+    strict = replace(target, require_approval_for_changes=True)
+    assert policy_hash(target) == (
+        "b94ae2b15406882dea46a44acc51fa0d3e4a84149b8f5494c61cfe6e6d5d6b4b"
+    )
+    assert policy_hash(strict) != policy_hash(target)

@@ -533,11 +533,16 @@ class PublishTarget:
         history: ``replace`` force-pushes a single commit, ``keep`` adds one commit to
             the mirror and names the source commit in it.
         require_approval: Whether a person has to approve what becomes public.
+        require_approval_for_changes: Whether that includes every changed file, also one
+            without a finding.
         approval_sources: Accepted sources, see :data:`VALID_APPROVAL_SOURCES`.
         approval_environment: GitHub environment whose approval counts.
         review_template: Repo-relative path of a custom review page.
         content_rules: Search rules for the published content.
         exceptions: Findings that are accepted.
+        rules_file: Repo-relative path of a private TOML file that holds ``include``,
+            ``exclude``, ``content_rules`` and ``exceptions`` instead. It is read only for a
+            review or a publish, by ``load_publish_rules``.
     """
 
     remote: str
@@ -552,6 +557,8 @@ class PublishTarget:
     exceptions: tuple[ContentException, ...] = ()
     include: tuple[str, ...] | None = None
     history: str = "replace"
+    require_approval_for_changes: bool = False
+    rules_file: str | None = None
 
     def validate(self) -> None:
         """Validate publish target configuration."""
@@ -562,6 +569,15 @@ class PublishTarget:
         if self.history not in VALID_PUBLISH_HISTORIES:
             allowed = ", ".join(VALID_PUBLISH_HISTORIES)
             raise ValueError(f"unknown history {self.history!r} (allowed: {allowed})")
+        if self.require_approval_for_changes and not self.require_approval:
+            raise ValueError("require_approval_for_changes needs require_approval = true")
+        if self.rules_file is not None:
+            # Without the gate, an rrt that does not know the key would publish every file.
+            if not self.require_approval:
+                raise ValueError("rules_file needs require_approval = true")
+            rules = PurePosixPath(self.rules_file)
+            if rules.is_absolute() or ".." in rules.parts or not rules.parts:
+                raise ValueError("rules_file must be a path inside the repository")
         self._validate_include()
         self._validate_sources()
         self._validate_rules()

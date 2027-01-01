@@ -9,8 +9,9 @@ directory, readable only for its owner.
 note counts for this commit, this target and this result only. With `--file` it covers single
 files instead, and then it counts in later commits too, until the file changes.
 
-`--tree` reviews a finished tree and `--commit` one commit, for a project that pushes to its
-mirror by other means. Exit code 0 is then the permission to push.
+`--tree` reviews a finished tree, which `publish-snapshot --tree` then publishes as it is.
+`--commit` reviews one commit, for a project that pushes to its mirror by other means. Exit
+code 0 is then the permission to push.
 
 The exit code is 0 when nothing is left to decide, 1 when an approval is missing or the
 review failed, and 3 when the mirror gave no usable answer.
@@ -249,7 +250,7 @@ def _approve(
     printer.action("Share the approval, for example with CI:")
     remote = shlex.join(["git", "push", load_primary_remote(root), NOTES_REF])
     printer.list_item(visible(remote))
-    if opts.tree or opts.commit:
+    if opts.commit:
         return 0
     printer.action("Publish:")
     confirm = "--yes-i-know-this-overwrites-remote-history"
@@ -268,9 +269,11 @@ def _print_text(
         return
     printer.action("Approve it after reading the page:")
     printer.list_item(opts.command("publish-review", "--approve", review.spec.commit))
-    blocks = exception_blocks(request.target, review.findings)
+    rules_file = request.settings.rules_file if request.settings else None
+    blocks = exception_blocks(request.target, review.findings, rules_file=rules_file)
     if blocks:
-        printer.action("Or accept a finding for good in the rrt configuration:")
+        place = visible(rules_file) if rules_file else "the rrt configuration"
+        printer.action(f"Or accept a finding for good in {place}:")
         sys.stdout.write(f"\n{blocks}\n\n")
 
 
@@ -290,8 +293,9 @@ def _run(opts: PublishReviewOptions) -> int:
     if opts.files and opts.approve is None:
         raise PublishReviewError("--file needs --approve.")
     dirty = check_repository(root, request)
-    if dirty is not None and not (opts.tree or opts.commit):
-        printer.warn(f"The review covers the last commit only. {dirty}", stream=sys.stderr)
+    if dirty is not None and not opts.commit:
+        scope = "" if opts.tree else "The review covers the last commit only. "
+        printer.warn(f"{scope}{dirty}", stream=sys.stderr)
     page = _page_path(root, request.target, opts.output)
     template = _template(root, request)
     review = review_request(root, request)
@@ -340,7 +344,8 @@ def register_publish_review(git_sub: argparse._SubParsersAction[argparse.Argumen
             "mirror and write a review page: new files, matches of the content rules and "
             "files no rule could read. Nothing is pushed. Exits 0 when nothing is left to "
             "decide, 1 when an approval is missing or the review failed, and 3 when the "
-            "mirror cannot be read. --tree and --commit review what other tools push."
+            "mirror cannot be read. --tree reviews a finished tree for publish-snapshot --tree, "
+            "--commit what another tool pushes."
         ),
         epilog=GIT_PUBLISH_REVIEW_EXAMPLES,
     )
@@ -387,7 +392,7 @@ def register_publish_review(git_sub: argparse._SubParsersAction[argparse.Argumen
         default=None,
         metavar="PATH",
         help="With --approve: approve only this file, until its content changes. Repeatable. "
-        "Also takes <message> and <identity>.",
+        "Also takes <message>, <identity> and <tree>.",
     )
     mode = parser.add_mutually_exclusive_group()
     add_json_flag(mode)

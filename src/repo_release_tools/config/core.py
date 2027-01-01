@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import difflib
+import glob
 import json
 import tomllib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from glob import has_magic
-from pathlib import Path
-from typing import cast
+from pathlib import Path, PurePosixPath
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 from repo_release_tools.conventions import TypeRegistry, build_registry
@@ -1601,6 +1602,73 @@ def _load_string_tables(raw: object, keys: tuple[str, ...], where: str) -> list[
     return entries
 
 
+_PUBLISH_RULE_KEYS = ("include", "exclude", "content_rules", "exceptions")
+"""What ``rules_file`` may hold: the settings that tell what is private."""
+
+
+def _load_publish_rule_fields(entry: dict[str, object], where: str) -> dict[str, Any]:
+    """Parse :data:`_PUBLISH_RULE_KEYS` of *entry* into ``PublishTarget`` arguments."""
+    include_error = f"{where}.include must be a list of non-empty strings"
+    specs = [
+        replace(_str_list_field("include", include_error, default=None), allow_none_default=True),
+        _str_list_field(
+            "exclude", f"{where}.exclude must be a list of non-empty strings", default=[]
+        ),
+    ]
+    fields = _walk_fields(entry, specs)
+    include = cast("list[str] | None", fields["include"])
+    rules = _load_string_tables(
+        entry.get("content_rules", []), ("name", "pattern"), f"{where}.content_rules"
+    )
+    exceptions = _load_string_tables(
+        entry.get("exceptions", []), ("rule", "path", "finding", "reason"), f"{where}.exceptions"
+    )
+    return {
+        "include": None if include is None else tuple(include),
+        "exclude": tuple(cast("list[str]", fields["exclude"])),
+        "content_rules": tuple(ContentRule(**rule) for rule in rules),
+        "exceptions": tuple(ContentException(**exception) for exception in exceptions),
+    }
+
+
+def load_publish_rules(root: Path, name: str, target: PublishTarget) -> PublishTarget:
+    """Return *target* with the content of its ``rules_file``, or as it is without one.
+
+    The file is not read with the rest of the configuration. A public copy of the
+    repository has the setting but not the file, and other commands have to work there.
+    The file itself is added to the excludes.
+
+    Args:
+        root: Directory that ``rules_file`` is relative to.
+        name: Name of the target, for messages.
+        target: The publish target.
+
+    Raises:
+        ValueError: When the file cannot be read or holds something else than the four
+            settings.
+    """
+    if target.rules_file is None:
+        return target
+    where = f"rules_file of publish_targets.{name}"
+    try:
+        with (root / target.rules_file).open("rb") as handle:
+            entry = cast("dict[str, object]", tomllib.load(handle))
+    except (OSError, ValueError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) else exc
+        raise ValueError(f"{where}: {target.rules_file} cannot be read: {reason}") from exc
+    _refuse_unknown_keys(entry, _PUBLISH_RULE_KEYS, where)
+    if not entry:
+        raise ValueError(f"{where} holds none of: {', '.join(_PUBLISH_RULE_KEYS)}")
+    fields = _load_publish_rule_fields(entry, where)
+    fields["exclude"] += (glob.escape(PurePosixPath(target.rules_file).as_posix()),)
+    loaded = replace(target, **fields)
+    try:
+        loaded.validate()
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from exc
+    return loaded
+
+
 def _publish_target_fields(where: str, history: object) -> list[FieldSpec]:
     """Return the scalar and string-list fields of the publish target *where*.
 
@@ -1616,20 +1684,17 @@ def _publish_target_fields(where: str, history: object) -> list[FieldSpec]:
         text("branch", "main"),
         text("message", DEFAULT_SNAPSHOT_MESSAGES.get(str(history), "Initial commit")),
         text("history", "replace"),
-        replace(
-            _str_list_field(
-                "include", f"{where}.include must be a list of non-empty strings", default=None
-            ),
-            allow_none_default=True,
-        ),
-        _str_list_field(
-            "exclude", f"{where}.exclude must be a list of non-empty strings", default=[]
-        ),
         FieldSpec(
             "require_approval",
             bool,
             default=False,
             error=f"{where}.require_approval must be true or false",
+        ),
+        FieldSpec(
+            "require_approval_for_changes",
+            bool,
+            default=False,
+            error=f"{where}.require_approval_for_changes must be true or false",
         ),
         _str_list_field(
             "approval_sources",
@@ -1643,6 +1708,12 @@ def _publish_target_fields(where: str, history: object) -> list[FieldSpec]:
         ),
         replace(
             _str_field("review_template", template_error, default=None), allow_none_default=True
+        ),
+        replace(
+            _str_field(
+                "rules_file", f"{where}.rules_file must be a non-empty string", default=None
+            ),
+            allow_none_default=True,
         ),
     ]
 
@@ -1676,11 +1747,11 @@ def _is_about_approval(key: str) -> bool:
 def _is_about_scope(key: str) -> bool:
     """Return whether *key* belongs to, or misspells, the settings that limit a publish.
 
-    A misspelled ``include`` would make every file public.
+    A misspelled ``include`` or ``rules_file`` would make every file public.
     """
     name = key.casefold()
     return "includ" in name or bool(
-        difflib.get_close_matches(name, ["include", "history"], cutoff=0.8)
+        difflib.get_close_matches(name, ["include", "history", "rules_file"], cutoff=0.8)
     )
 
 
@@ -1700,26 +1771,22 @@ def _load_publish_target(name: str, raw_entry: object) -> PublishTarget:
         _is_about_approval(key) or _is_about_scope(key) for key in entry
     ):
         _refuse_unknown_keys(entry, PublishTarget.__dataclass_fields__, where)
-    rules = _load_string_tables(
-        entry.get("content_rules", []), ("name", "pattern"), f"{where}.content_rules"
-    )
-    exceptions = _load_string_tables(
-        entry.get("exceptions", []), ("rule", "path", "finding", "reason"), f"{where}.exceptions"
-    )
-    include = cast("list[str] | None", fields["include"])
+    if fields["rules_file"] is not None:
+        for key in _PUBLISH_RULE_KEYS:
+            if key in entry:
+                raise ValueError(f"{where}: {key} belongs in the rules_file when there is one")
     target = PublishTarget(
         remote=cast("str", fields["remote"]),
         branch=cast("str", fields["branch"]),
         message=cast("str", fields["message"]),
-        exclude=tuple(cast("list[str]", fields["exclude"])),
         require_approval=cast("bool", fields["require_approval"]),
+        require_approval_for_changes=cast("bool", fields["require_approval_for_changes"]),
         approval_sources=tuple(cast("list[str]", fields["approval_sources"])),
         approval_environment=cast("str", fields["approval_environment"]),
         review_template=cast("str | None", fields["review_template"]),
-        content_rules=tuple(ContentRule(**rule) for rule in rules),
-        exceptions=tuple(ContentException(**exception) for exception in exceptions),
-        include=None if include is None else tuple(include),
         history=cast("str", fields["history"]),
+        rules_file=cast("str | None", fields["rules_file"]),
+        **_load_publish_rule_fields(entry, where),
     )
     try:
         target.validate()
@@ -2076,6 +2143,7 @@ __all__ = [
     "load_git_config",
     "load_or_autodetect_config",
     "load_primary_remote",
+    "load_publish_rules",
     "load_publish_targets",
     "recommend_init_config",
     "recommend_init_config_for_go",

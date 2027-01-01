@@ -357,6 +357,7 @@ jobs:
 |---|---|---|
 | `target` | — (required) | Named `[tool.rrt.publish_targets.<name>]` entry with the remote, branch, message, path lists and history mode |
 | `confirm` | `"false"` | Set `"true"` to actually force-push; otherwise this only previews with `--dry-run` |
+| `tree` | `""` | Finished tree or commit to publish instead of a snapshot of `HEAD`; needs `require_approval = true` |
 | `expect-digest` | `""` | Digest from the publish-review Action; another result now is refused |
 | `github-token` | `${{ github.token }}` | Reads the approvals of the run; needs `actions: read` |
 | `python-version` | `"3.12"` | Python version used to run repo-release-tools |
@@ -398,7 +399,8 @@ make public, before `publish-snapshot` pushes it.
 
 A publish target with `require_approval = true` has a gate. New files, matches
 of a content rule and files no rule could read need the approval of a person.
-Changes to files that are public already pass without one.
+Changes to files that are public already pass without one, unless the target sets
+`require_approval_for_changes = true`.
 
 This Action compares the snapshot with the mirror and uploads a review page.
 It passes a digest to the publish job. The publish is refused when the result
@@ -437,6 +439,54 @@ Once one target has the gate, `--remote` without a target is refused in this
 repository. So is a target without a gate that goes to the same mirror, whatever
 its branch. Give that target the gate as well.
 
+### Approve every change
+
+```toml
+require_approval = true
+require_approval_for_changes = true
+```
+
+Every changed file then waits for an approval as well, also without a finding. The
+review page shows its difference to the mirror. With `--file` the approval counts
+for that difference only. It ends when the file on either side changes. A changed file
+with a finding needs one more approval after the publish, unless you add an exception. A removed
+file needs no approval, because nothing becomes public with it.
+
+### Keep the rules private
+
+The names in an exclude list or a rule can tell something themselves. Move them to a
+file of their own when `pyproject.toml` is public:
+
+```toml
+[tool.rrt.publish_targets.mirror]
+remote = "https://github.com/acme/mirror"
+require_approval = true
+rules_file = "private/publish-rules.toml"
+```
+
+```toml
+# private/publish-rules.toml
+exclude = ["internal/**"]
+
+[[content_rules]]
+name = "internal-host"
+pattern = "corp\\.example"
+```
+
+The file takes `include`, `exclude`, `content_rules` and `exceptions`. None of them may
+stay in the public table then. Every target leaves the file out by itself, so it needs
+no exclude. A finished tree that holds the committed version is refused, also under another path.
+An older version is not recognized, so look at new files in a tree.
+Only its path stays visible in the public configuration.
+
+Commit the file in the private repository. An untracked file or a wrong path stops the
+publish of every target, because rrt could not leave the file out then. A file with an
+error stops its own target only. A changed file ends the approval of the whole result.
+Other commands do not read the file, so they also work in a clone of the mirror.
+
+The preview, error messages and the review page can show names from the file. Keep the
+logs and artifacts of the review private too.
+
 ## Examples
 
 ### Approve in a terminal
@@ -465,18 +515,34 @@ This records the named files instead of the whole result. Such an approval count
 in later commits as well. It ends when the content of the file changes or a rule finds something else in it.
 `<message>` and `<identity>` stand for findings in the commit message and identity.
 
+### Publish a finished tree
+
+A build step may prepare the public files itself. Commit its result, for example on
+a branch `build/mirror`. Then review and publish that tree:
+
+```bash
+rrt git publish-review mirror --tree build/mirror --approve HEAD
+rrt git publish-snapshot mirror --tree build/mirror \
+  --yes-i-know-this-overwrites-remote-history
+```
+
+The mirror gets exactly this tree, without `include` and `exclude`. The message and
+identity come from the reviewed commit, and the history of that commit stays private.
+A tree always needs an approval, also one without a new file. `<tree>` stands for the
+tree with its message and identity when you approve with `--file`. Without `require_approval` the publish is refused.
+Uncommitted changes block it too, because the rules are read from the checkout.
+
+With `history = "keep"` the message also gets the `Rrt-Source-Commit` trailer. It names
+`HEAD`, not the reviewed commit. Both Actions take the tree as their `tree` input.
+
 ### Review what another tool pushes
 
 ```bash
-rrt git publish-review mirror --tree build/mirror   # a finished tree or commit
-rrt git publish-review mirror --commit HEAD         # one commit against its parent
+rrt git publish-review mirror --commit HEAD   # one commit against its parent
 ```
 
-`--tree` compares the tree with the mirror as it is, without `include` and
-`exclude`. `--commit` does not read the mirror. Push only after exit code 0.
-
-Push exactly what was reviewed. A reviewed tree says nothing about the history of
-a commit, so publish it as a commit of its own. `--commit` shows a changed file as
+`--commit` does not read the mirror. Push only after exit code 0, and push exactly
+what was reviewed. rrt does not publish a single commit itself. The review shows a changed file as
 the difference to the parent. The approval of such a file counts for this commit
 only, never for a snapshot that would publish the whole file.
 
@@ -607,6 +673,7 @@ The JSON has no matched text, but the page has. Keep the page out of job logs.
 | Input | Default | Description |
 |---|---|---|
 | `target` | — (required) | Named `[tool.rrt.publish_targets.<name>]` entry to review |
+| `tree` | `""` | Finished tree or commit to review instead of a snapshot of `HEAD` |
 | `python-version` | `"3.12"` | Python version used to run repo-release-tools |
 | `working-directory` | `"."` | Repository path to run repo-release-tools in |
 
@@ -657,7 +724,7 @@ What the platforms need:
 What becomes public by the way:
 
 - The configuration with its rules is part of the snapshot unless you exclude
-  its file.
+  its file or use `rules_file`.
 - The review page quotes findings. Artifacts of a public source repository can
   be downloaded by everyone. The Action deletes the page after 7 days.
 

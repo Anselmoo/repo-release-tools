@@ -92,7 +92,8 @@ registration in dependency order.
   `origin`, or when a git operation (rebase, merge, etc.) is already in progress.
   Always defaults to `dry_run=True`. Returns a `PublishSnapshotResult`. A `target` with
   `history = "keep"` gets one commit on top of its own history. A `target` with
-  `require_approval` is only published with the approval of a person.
+  `require_approval` is only published with the approval of a person. `tree` publishes
+  a finished tree that was reviewed.
 - **`rrt_publish_review`** — Compares the snapshot of a publish target with its mirror.
   Lists new files, findings without their text, and whether an approval exists.
   `tree` or `commit` reviews a finished tree or a single commit instead.
