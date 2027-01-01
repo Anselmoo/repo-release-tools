@@ -9,6 +9,7 @@
 - **publish**: a finished tree always needs an approval, because its message and identity are new, and approvals of `--tree` reviews recorded by 2.2 may no longer count
 
 ### Fixed
+- **publish**: show a waiting tree on the review page and keep approvals after a publish
 - **publish**: close ways past the review of a finished tree and the rules file
 
 ## [2.2.0] - 2026-12-30

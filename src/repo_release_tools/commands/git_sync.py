@@ -675,11 +675,14 @@ def _publish_snapshot(opts: PublishSnapshotOptions) -> int:
     where = f"{request.shown_remote}:{request.branch}"
     p = DryRunPrinter(dry_run, verbose=opts.verbose)
     p.blank_line()
+    message = request.message
+    if decision is not None and request.tree:
+        message = decision.review.spec.message.partition("\n")[0]
     p.header(
         "Publish snapshot",
         Remote=visible(request.shown_remote),
         Branch=visible(request.branch),
-        Message=visible(request.message if decision is None else decision.review.spec.message),
+        Message=visible(message),
         **({"Tree": visible(request.tree)} if request.tree else {}),
     )
     if not confirmed:

@@ -1470,3 +1470,50 @@ def test_a_tree_with_only_changes_says_why_it_waits(tmp_path: Path, run: Run) ->
     repo.commit()
     out = run(repo.root, "publish-review", "mirror", "--tree", "HEAD").out
     assert "finished tree always needs an approval" in out
+
+
+def test_a_published_file_keeps_its_approval_when_changes_need_one(
+    tmp_path: Path, run: Run
+) -> None:
+    """The finding stays open in an unchanged file, and so does its approval."""
+    repo = PublishRepo(tmp_path, gate=f"{GATE}\nrequire_approval_for_changes = true", more=RULE)
+    repo.commit({"sub/open.txt": SECRET})
+    files = ("--file", "sub/open.txt", "--file", "pyproject.toml")
+    assert _approve(run, repo, *files)[0] == 0
+    assert _publish(run, repo).code == 0
+    data = _review(run, repo)
+    assert [finding["path"] for finding in data["findings"]] == ["sub/open.txt"]
+    assert data["open_files"] == []
+
+
+def test_the_page_shows_that_a_tree_waits_for_approval(tmp_path: Path, run: Run) -> None:
+    repo = PublishRepo(tmp_path, gate=GATE)
+    _published_once(run, repo)
+    repo.git("rm", "-rq", "internal")
+    repo.commit()
+    page = tmp_path / "page.html"
+    run(repo.root, "publish-review", "mirror", "--tree", "HEAD", "--output", str(page))
+    text = page.read_text(encoding="utf-8")
+    assert "Nothing to decide" not in text
+    assert "&lt;tree&gt;" in text
+
+
+@pytest.mark.parametrize("argv", [(), ("--tree", "HEAD")])
+def test_the_preview_shows_the_message_without_the_trailer(
+    tmp_path: Path, run: Run, argv: tuple[str, ...]
+) -> None:
+    repo = PublishRepo(tmp_path, gate=f'{GATE}\nhistory = "keep"')
+    out = run(repo.root, "publish-snapshot", "mirror", "--dry-run", *argv).out
+    assert ("change" if argv else "Update snapshot") in out
+    assert "Rrt-Source-Commit" not in out
+
+
+def test_an_error_in_a_rules_file_stops_only_its_own_target(tmp_path: Path, run: Run) -> None:
+    repo = _private_repo(tmp_path, rules="exclude = [\n")
+    other = PublishRepo.bare(tmp_path / "other.git")
+    config = (repo.root / "pyproject.toml").read_text(encoding="utf-8")
+    table = f'\n[tool.rrt.publish_targets.other]\nremote = "{other.as_posix()}"\n'
+    repo.commit({"pyproject.toml": config + table})
+    assert run(repo.root, "publish-review", "mirror").code == 1
+    assert run(repo.root, "publish-snapshot", "other", CONFIRM).code == 0
+    assert RULES_FILE not in run_git(other, "ls-tree", "-r", "--name-only", "main").splitlines()

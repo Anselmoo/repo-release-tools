@@ -448,7 +448,8 @@ require_approval_for_changes = true
 
 Every changed file then waits for an approval as well, also without a finding. The
 review page shows its difference to the mirror. With `--file` the approval counts
-for that difference only. It ends when the file on either side changes. A removed
+for that difference only. It ends when the file on either side changes. A changed file
+with a finding needs one more approval after the publish, unless you add an exception. A removed
 file needs no approval, because nothing becomes public with it.
 
 ### Keep the rules private
@@ -478,9 +479,10 @@ no exclude. A finished tree that holds the committed version is refused, also un
 An older version is not recognized, so look at new files in a tree.
 Only its path stays visible in the public configuration.
 
-Commit the file in the private repository. A missing, untracked or broken file stops
-the publish, also the one of the other targets. A changed file ends the approval of the whole result. Other commands do
-not read the file, so they also work in a clone of the mirror.
+Commit the file in the private repository. An untracked file or a wrong path stops the
+publish of every target, because rrt could not leave the file out then. A file with an
+error stops its own target only. A changed file ends the approval of the whole result.
+Other commands do not read the file, so they also work in a clone of the mirror.
 
 The preview, error messages and the review page can show names from the file. Keep the
 logs and artifacts of the review private too.

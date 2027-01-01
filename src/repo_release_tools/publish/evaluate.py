@@ -246,7 +246,8 @@ def _pending(
 
     The review of a commit shows a changed file only as the difference to the parent. Its
     digest holds the parent's version too, so that approval never counts where the whole file
-    would become public. With *approve_changes* the same holds for the version on the mirror.
+    would become public. With *approve_changes* the same holds for the version on the mirror,
+    as long as it is another one. A published file keeps its approval that way.
     """
     marks: dict[str, list[tuple[str, str, str]]] = {path: [] for path in undecided}
     for finding in findings:
@@ -260,7 +261,11 @@ def _pending(
     }
     mirror = [spec.target, normalize_remote_url(spec.remote_url), spec.branch]
     parent = published.files if approve_changes or spec.kind == COMMIT else {}
-    shown = {path: ["changed from", *astuple(entry)] for path, entry in parent.items()}
+    shown = {
+        path: ["changed from", *astuple(entry)]
+        for path, entry in parent.items()
+        if spec.kind == COMMIT or entry != spec.files.get(path)
+    }
     return {
         path: _hash(
             [DIGEST_VERSION, "file", *mirror, path, entries[path], sorted(found)]

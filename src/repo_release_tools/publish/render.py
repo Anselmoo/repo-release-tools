@@ -13,7 +13,13 @@ from importlib import resources
 from string import Template
 from typing import NamedTuple
 
-from repo_release_tools.publish.models import FileChange, Finding, PublishReviewError, Review
+from repo_release_tools.publish.models import (
+    TREE_PATH,
+    FileChange,
+    Finding,
+    PublishReviewError,
+    Review,
+)
 from repo_release_tools.publish.text import visible
 
 DEFAULT_TEMPLATE = "publish-review.html"
@@ -154,7 +160,9 @@ def _decisions_html(review: Review, approved: Mapping[str, str]) -> str:
         ]
         for changes in (review.new, review.changes_to_approve)
     )
+    whole = [TREE_PATH] if TREE_PATH in review.pending else []
     sections = (
+        _section("Finished tree with its message and identity", _path_items(whole, approved)),
         _section("Findings", [_finding_html(f, diffs.get(f.path)) for f in review.findings]),
         _section("New files", new),
         _section("Changed files", changed),
